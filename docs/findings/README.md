@@ -323,6 +323,7 @@ out of date). New findings: copy `TEMPLATE.md` to the next free number on the la
 | 296 | [DLSS race camera and projection jitter](296-dlss-camera.md) | current |  |
 | 297 | [Independent model resolution for community Neural Rendering](297-nr-scale.md) | current |  |
 | 298 | [graphics experiments in Windows development builds](298-graphics-experiments.md) | current |  |
+| 299 | [PS Vita viability spike (arm32 core + guest memory)](299-vita-port.md) | in progress |  |
 | 075 | no file: the portable-core plan was numbered 075 on its branch and merged as 081 | renumbered | see 081 |
 | 113 | no file: the delta-time clock work was numbered 113 on its branch; the mixer's VBLANK time is in 139 | renumbered | see 139 |
 <!-- index:end -->
