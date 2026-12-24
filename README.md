@@ -8,7 +8,7 @@ a matching decompilation: the game's own code, compiled for the Vita's ARM proce
 hardware replaced by native code. It is not an emulator.
 
 **There is no release yet, and it is not playable on a console yet.** In the Vita3K emulator the port
-starts, shows its menus and enters a race. On a real PS Vita it starts and shows its menus, at about 5 fps.
+starts, shows its menus and enters a race. On a real PS Vita it does too, but far too slowly to play.
 
 ## State
 
@@ -18,7 +18,7 @@ starts, shows its menus and enters a race. On a real PS Vita it starts and shows
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
 | Speed | The goal is a steady 30 fps. Not reached: in Vita3K about 50 to 56 fps in a race's fly-by, 23 to 28 at the starting grid |
-| Real PS Vita | Starts and shows its menus at about 5 fps. Speed in Vita3K says nothing about the console's |
+| Real PS Vita | Menus at 6 to 22 fps, a race at 3 to 5: not playable yet. Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound, memory card saves | Not tested |
 | Movies | Skipped at the start |
@@ -70,6 +70,8 @@ The Vita code is in [`port/vita`](port/vita):
 | `build_vita.py` | Compiles everything with [vitasdk](https://vitasdk.org) and makes `game.vpk` |
 | `gl_render.c`, `shaders/` | The renderer on vitaGL |
 | `mesh_static.inc` | Keeps the geometry that comes again in GPU memory |
+| `unpack_neon.inc` | Unpacks the game's geometry several values at a time |
+| `profile.inc`, `profile.py` | Show where each thread's time goes on a real console |
 | `guest_memory_vita.c`, `host_vita.c` | The PS2's memory and the console's services |
 | `rust_vita.c` | The Vita's default settings |
 | `run_vita3k.py` | Installs a build in Vita3K, runs it and takes pictures |

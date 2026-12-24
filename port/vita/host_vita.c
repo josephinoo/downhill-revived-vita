@@ -166,7 +166,9 @@ int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
     return __real_sceAppMgrAppParamGetString(pid, param, out, size);
 }
 
-/* Each busy thread on a core of its own, the GS thread and the mesh workers wherever there is room: the
+#include "profile.inc"
+
+/* Each busy thread on a core of its own and the GS thread wherever there is room: the
    fourth core too where the CapUnlocker plugin opens it (else the call fails and the wider mask stays off). */
 enum { CORE_ANY = 0x70000, CORE_FOURTH = 0x80000 };
 void vita_thread_place(const char *name)
@@ -175,11 +177,12 @@ void vita_thread_place(const char *name)
     const int core = !strcmp(name, "game") ? 0x10000 : !strcmp(name, "vu") ? 0x20000 : !strcmp(name, "native") ? 0x40000 : 0;
     int fourth = 0;
     if (core) sceKernelChangeThreadCpuAffinityMask(id, core);
-    else if (!strcmp(name, "gs") || !strcmp(name, "mesh")) {
+    else if (!strcmp(name, "gs")) {
         fourth = sceKernelChangeThreadCpuAffinityMask(id, CORE_ANY | CORE_FOURTH) >= 0;
         if (!fourth) sceKernelChangeThreadCpuAffinityMask(id, CORE_ANY);
     } else return;
     fprintf(stderr, "vita: thread %s on cores %x\n", name, core ? core >> 16 : (CORE_ANY | (fourth ? CORE_FOURTH : 0)) >> 16);
+    prof_thread(name);
 }
 
 /* The most a retail console gives a game; an overclock plugin's own setting wins over it. */

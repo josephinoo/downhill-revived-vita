@@ -102,7 +102,18 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   lit, highlighted and environment loops and a batch across the near bound are still built. In Vita3K, against the
   same build with `DHD_VITA_NO_STATIC=1`: 46 fps for 36, 53 for 45 and 53 for 47 in the menus' first scenes; the
   pictures look the same. A race's fly-by runs at 49 to 56 fps there, the starting
-  grid at 23 to 28 (VU thread 30 to 38 ms). Not yet timed on the console.
+  grid at 23 to 28 (VU thread 30 to 38 ms).
+- On the console that brought nothing: the title stays at 6 fps, a race runs at 3.3 to 5.4. Telling that a batch is the
+  one of before costs 14 us, as much as building it. Vita3K's timings do not say where the console's time goes.
+- Measured on the console in a race (about 3.7 fps), the VU thread's 250 ms a picture are: UNPACKs 55, the emulated
+  program 0040 37, the lit loops 13A0 and 1110 35, the rest spread. `unpack_neon.inc` does a whole UNPACK of the common
+  forms at a time (`test_unpack.c` compares it with the rules): from 3.0 to 3.3 us to 2.2 to 2.8 a command there, with
+  0.7 us of clock in each.
+- `DHD_VITA_PROF=1` samples where the four busy threads are, on the console itself (`profile.inc`; `profile.py` names the
+  functions). The game thread in a race: 26 % in the system (waits in it), 14 % mixing sound (`render`, `reverb_sample`,
+  `snd_adsr_tick`), about 20 % VU0 programs, the rest flat over hundreds of functions. The GS thread: about 35 % turning
+  textures' pixels one by one (`gs_pixel_address`, `gs_image_pixel`, with a software division each).
+- The GL memory is full in a race (163 of 164 MB): textures of 256 KiB were refused.
 - The console showed solid things half transparent. Colours, which go up to 2, now leave the vertex shader as a
   TEXCOORD, not a COLOR (which may be held to 1). Not yet confirmed on the console.
 - Vita3K copies the range of vertices a draw names, and those of a picture's meshes overran its ring (garbage). There,

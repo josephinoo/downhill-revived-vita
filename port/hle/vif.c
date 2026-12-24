@@ -886,11 +886,27 @@ static uint32_t unpack_stream(Vif *v, uint32_t cmd, const uint32_t *words, uint3
     return stream_form(v, cmd, words, n, num, (int)v->mode);
 }
 
+#ifdef __vita__
+#include "../vita/unpack_neon.inc"
+#endif
 static void unpack_run(Vif *v, const uint32_t *words, uint32_t n)
 {
     uint32_t cmd = v->code >> 24 & 0x1F, num = v->code >> 16 & 0xFF, pos = 0;
     if (!num)
         num = 256;
+#ifdef __vita__
+    if (!(v->written | v->buf_words | v->bit | v->mode) && (v->wl == 1 || (v->wl == v->cl && !(cmd & 0x10)))) {
+        const uint32_t stride = v->wl == 1 ? v->cl : 1;
+        int bits, count;
+        unpack_format(cmd, &bits, &count);
+        if (n * 32 >= num * (uint32_t)(bits * count) &&
+            unpack_neon(data_mem(v->unit), data_qwords(v->unit), v->addr, stride, cmd, v->code >> 14 & 1, v->mask, words, num)) {
+            v->written = num;
+            v->addr += num * stride;
+            return;
+        }
+    }
+#endif
     while (v->written < num) {
         uint32_t cycle = v->written % (v->wl ? v->wl : 1);
         int from_stream = v->wl <= v->cl || cycle < v->cl;

@@ -18,7 +18,7 @@ LIBS = """SDL3 vitaGL vitashark SceShaccCgExt SceShaccCg_stub mathneon taihen_st
 SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceMotion_stub SceAudio_stub SceAudioIn_stub
 SceCamera_stub SceHid_stub SceIme_stub SceCommonDialog_stub SceAppMgr_stub SceAppUtil_stub SceSysmodule_stub
 ScePower_stub SceIofilemgr_stub SceProcessmgr_stub SceKernelThreadMgr_stub SceRtc_stub SceNet_stub
-SceNetCtl_stub ScePspnetAdhoc_stub SceVshBridge_stub""".split()
+SceNetCtl_stub ScePspnetAdhoc_stub SceVshBridge_stub SceLibKernel_stub""".split()
 
 
 def own_picture(path):
