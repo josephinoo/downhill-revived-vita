@@ -8,8 +8,7 @@ a matching decompilation: the game's own code, compiled for the Vita's ARM proce
 hardware replaced by native code. It is not an emulator.
 
 **There is no release yet, and it is not playable on a console yet.** In the Vita3K emulator the port
-starts, shows its menus and enters a race. On a real PS Vita it starts and runs the menus, at 3 to 5 fps
-and with a black screen (cause found, the fix is waiting for its test on the console).
+starts, shows its menus and enters a race. On a real PS Vita it starts and shows its menus, at about 5 fps.
 
 ## State
 
@@ -19,7 +18,7 @@ and with a black screen (cause found, the fix is waiting for its test on the con
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
 | Speed | The goal is a steady 30 fps. Not reached: about 16 to 44 fps in a race, lowest at the starting grid |
-| Real PS Vita | Starts and runs the menus at 3.5 to 5.4 fps, with a black screen. Speed in Vita3K says nothing about the console's |
+| Real PS Vita | Starts and shows its menus at about 5 fps. Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound, memory card saves | Not tested |
 | Movies | Skipped at the start |

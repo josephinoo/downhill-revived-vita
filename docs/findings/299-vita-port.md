@@ -91,9 +91,10 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 
 - `off_t` is 32 bits in vitasdk and the disc image is 2.5 GB: seeks past 2 GB went wrong. `host_vita.c` has 64-bit ones.
 - vitaGL's precompiled vertex shader takes a float3 position and sets w to 1. Three bytes of it were changed so
-  that clip-space positions go through. Vita3K drew with it; the real GPU drew nothing (a self-test that reads a
-  small target back, `program_draws`, and a black screen). The shaders are now our own, compiled from Cg
-  (`port/vita/shaders/README.md`).
+  that clip-space positions go through. The shaders are now our own, compiled from Cg (`port/vita/shaders/README.md`).
+- The console's screen stayed black, whatever the shaders. vitaGL's Z format is DF32M: a word's top bit says whether
+  its pixel may be drawn. `gl_render.c` made every scene load its Z buffer, so the first one loaded zeros and hid all
+  pixels; Vita3K ignores the bit. A buffer is loaded only once it was stored. Seen working on the console.
 - The first run on a console ended at once (C2-12828-1): the fibers ran on stacks from malloc, and the kernel kills
   a system call made with a stack pointer outside the thread's own stack. They live in the game thread's stack now
   (`port/vita/fiber_stacks.h`).

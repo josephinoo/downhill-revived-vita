@@ -122,6 +122,18 @@ static void memory(const char *when)
 
 /* The GPU keeps Z in its tiles: a target drawn to again (after a rider's shadow) has it only when its scene
    loads what the last one stored, and vitaGL asks for the store alone. */
+/* The Z format is DF32M: each word's top bit says whether its pixel may be drawn at all. A buffer not stored yet
+   is zeros, so loading it hides everything on a console (Vita3K draws all the same): the first scene starts
+   from the surface's background, which allows every pixel. */
+static void *stored_z[SURFACES + 1];
+static unsigned stored_count;
+static int z_was_stored(void *z)
+{
+    for (unsigned i = 0; i < stored_count; i++) if (stored_z[i] == z) return 1;
+    if (stored_count == SURFACES + 1) stored_count = 0;
+    stored_z[stored_count++] = z;
+    return 0;
+}
 int __real_sceGxmBeginScene(SceGxmContext *, unsigned, const SceGxmRenderTarget *, const SceGxmValidRegion *, SceGxmSyncObject *,
                             SceGxmSyncObject *, const SceGxmColorSurface *, const SceGxmDepthStencilSurface *);
 int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxmRenderTarget *target, const SceGxmValidRegion *region,
@@ -131,7 +143,8 @@ int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxm
     SceGxmDepthStencilSurface kept;
     if (depth) {
         kept = *depth;
-        sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, z_was_stored(kept.depthData) ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED
+                                                                                      : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&kept, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     }
     return __real_sceGxmBeginScene(context, flags, target, region, vertex, fragment, colour, depth ? &kept : NULL);
@@ -441,6 +454,7 @@ static void fill(uint32_t w, uint32_t h, float grey, float alpha, int depth)
 static GLuint frame_of(GLuint texture, uint32_t w, uint32_t h, int depth)
 {
     GLuint frame;
+    stored_count = 0;   /* its Z buffer may be in memory that another one had */
     glGenFramebuffers(1, &frame);
     glBindFramebuffer(GL_FRAMEBUFFER, frame);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
