@@ -1,69 +1,76 @@
-# Downhill Revived
+# Downhill Revived for PS Vita
 
-A PC port of Downhill Domination.
+A work-in-progress PS Vita port of *Downhill Domination* (PlayStation 2, Incognito Entertainment /
+SCEA, 2003), drawn with [vitaGL](https://github.com/Rinnegatamante/vitaGL).
 
-Downhill Revived is a native 64-bit Windows port of *Downhill Domination* (PlayStation 2, Incognito
-Entertainment / SCEA, 2003), with experimental builds for Macs with Apple silicon and for 64-bit
-Linux. It is built on a matching decompilation: C/C++ source that compiles back to the original
-game program byte for byte, built for the PC with the PS2 hardware replaced by native code.
+It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived), the PC port made from
+a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
+hardware replaced by native code. It is not an emulator.
 
-**[Download](https://github.com/skuza-oss/downhill-revived/releases/latest)** ·
-**[Discord](https://discord.gg/XrSeTyzfr2)** (news, help and races) ·
-**[Players' guide](docs/PLAYING.md)** (controls, online, texture packs, settings) ·
-**[Support on Ko-fi](https://ko-fi.com/skuza)**
+**There is no release yet.** The port starts, shows its menus and enters a race in the Vita3K
+emulator. It has not been confirmed on a real console.
 
-<a href="https://recomplauncher.com/game/downhill-revived"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+## State
 
-## Features
+| Area | State (Vita3K, December 2026) |
+|---|---|
+| Menus, rider and bike selection | Work with the console's buttons |
+| Races | Load and can be ridden; a whole race has not been tested |
+| Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
+| Speed | The goal is a steady 30 fps. Not reached: about 16 to 44 fps in a race, lowest at the starting grid |
+| Real PS Vita | Not confirmed. Speed in Vita3K says nothing about the console's |
+| L2, R2, L3, R3 | Not assigned yet (the Vita does not have them) |
+| Sound, memory card saves | Not tested |
+| Movies | Skipped at the start |
+| Online | Not planned for the Vita |
 
-- A launcher with the settings, updates, release notes and the public online races.
-- A native renderer (Direct3D 12, Vulkan or Metal), 60 fps or more (up to 240) with even frame
-  pacing, 1x to 8x resolution, Hor+ widescreen at any shape, windowed, borderless or fullscreen.
-- Online races for 2 to 10 players (experimental), public or private with a code; after your
-  finish you watch the others ride to the line.
-- REVIVED SETTINGS in the game's own OPTIONS menu, a sharp font, Unlock All, the movies, memory
-  card saves, PCSX2 texture packs, mouse in the menus, Discord Rich Presence.
-- Controllers (Xbox, DualSense, DualShock 4, Switch Pro, 8BitDo and most others) and full
-  keyboard play, with your own keys and buttons (in the game or the launcher).
-- Automatic updates that never touch your settings or saves.
+Shadows and the sun's lens flare are off, to save time on the console.
 
-The full list and the known gaps: [docs/PLAYING.md](docs/PLAYING.md).
+## Installing a test build
 
-## Getting started
+You need a PS Vita that runs homebrew, [VitaShell](https://github.com/TheOfficialFloW/VitaShell),
+about 2.6 GB free and your own dump of the **USA disc (SCUS-97177)**.
 
-1. Download the installer `DownhillRevived-<version>-win-setup.exe` from the
-   [Releases](https://github.com/skuza-oss/downhill-revived/releases/latest) page and run it (no
-   administrator rights needed). It isn't code-signed, so SmartScreen may ask: **More info** >
-   **Run anyway**. Or take `DownhillRevived-<version>-win.zip` and unzip it into a folder you can
-   write to (not Program Files) for a portable copy.
-2. Start Downhill Revived and press PLAY.
-3. The first time, choose your `.iso` of the **USA disc (SCUS-97177)**. It is checked and
-   remembered.
+1. Copy your disc image to `ux0:data/downhill/game.iso`. In VitaShell USB is much faster than FTP.
+2. Copy `game.vpk` to `ux0:` and install it from VitaShell.
+3. Start **Downhill Revived**. If it fails, its log is `ux0:data/downhill/dhd.log`.
 
-Mac and Linux (experimental): the `-mac-experimental.dmg` (drag the app to Applications) or the
-`-linux-experimental.AppImage` (one file, with the launcher's libraries inside; Steam Deck too),
-or their zips. None of the downloads is signed by a developer certificate:
-[docs/PLAYING.md](docs/PLAYING.md#installing) says how to allow them and where your files go. You
-need Windows 10/11 64-bit (or an Apple silicon Mac, or Linux with glibc 2.35+ and Vulkan) and a
-Direct3D 12 or Vulkan graphics card: minimum and recommended specs for every platform are in
-[docs/PLAYING.md](docs/PLAYING.md#system-requirements).
+The shaders are in the package, so the port does not ask for `libshacccg.suprx`.
 
-Android (experimental): the `-android-experimental.apk` for arm64 phones and tablets on Android 10
-or later (minimum: a Helio G80 / Snapdragon 680 class phone with 4 GB RAM), with touch controls;
-every online race, as on the PC. The release page says how to install it.
+Settings are optional lines in `ux0:data/downhill/vita.txt`:
+
+```
+DHD_FPS=30
+DHD_SHADOWS=1
+DHD_PARTICLES=0
+```
+
+## Building
+
+The Vita code is in [`port/vita`](port/vita):
+
+| File | What it does |
+|---|---|
+| `build_vita.py` | Compiles everything with [vitasdk](https://vitasdk.org) and makes `game.vpk` |
+| `gl_render.c`, `shaders/` | The renderer on vitaGL |
+| `mesh_jobs.inc` | Shares the geometry work between threads |
+| `guest_memory_vita.c`, `host_vita.c` | The PS2's memory and the console's services |
+| `rust_vita.c` | The Vita's default settings |
+| `run_vita3k.py` | Installs a build in Vita3K, runs it and takes pictures |
+
+`build_vita.py` uses the core that `port/tools/build_host64.py` prepares from your own disc
+([docs/BUILDING.md](docs/BUILDING.md)), and the variables `VITASDK`, `WABT_DIR`, `SIMDE_DIR` and
+`CLANG`. How it works, what was decided and what went wrong:
+[docs/findings/299-vita-port.md](docs/findings/299-vita-port.md).
 
 ## Legal notice
 
 - This is a fan project. It is not made, endorsed or supported by Sony Interactive
   Entertainment, Incognito Entertainment or anyone who holds rights to the game.
-- This repository and its releases contain **no game data**: no disc image, no game executable
-  or data from it, no IOP modules, no textures, sound, music or movies, and no BIOS. `dhd.exe` is
-  the translated code only; at every start it reads the game's data from your disc image, after
-  checking it is the unchanged original.
+- This repository contains **no game data**: no disc image, no game executable or data from it, no
+  IOP modules, no textures, sound, music or movies, and no BIOS.
 - To play you need your own dump of the USA disc. Other regions and modified images are not
   supported (why: [docs/findings/100-other-releases.md](docs/findings/100-other-releases.md)).
-- The project sells nothing. Donations on Ko-fi are voluntary and unlock nothing: every release
-  is free and the same for everyone.
 
 ## Decompilation progress
 
@@ -81,19 +88,15 @@ every online race, as on the PC. The release page says how to install it.
 | **total** | whole executable, libraries included | **85.76%** | **4527 / 5690** |
 <!-- progress:end -->
 
-A function counts only when a tool confirms its compiled bytes are identical to retail; what
+This is the PC project's decompilation, which this port uses. A function counts only when a tool confirms its compiled bytes are identical to retail; what
 "matching" means and how it is checked: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
-
-## Building and contributing
-
-Building needs the original game executable from your own disc; nothing here builds without it.
-How to build: [docs/BUILDING.md](docs/BUILDING.md). How to help (decompiling, port fixes,
-testing): [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
 ## Credits and licence
 
-Built on the work of PCSX2, ps2sdk, SDL, wgpu, WABT, libmpeg2, OpenGOAL, splat, objdiff,
-decomp.me and many others: the full list is in [docs/CREDITS.md](docs/CREDITS.md).
+The decompilation and the port this one is built on are
+[Downhill Revived](https://github.com/skuza-oss/downhill-revived)'s. The Vita version also uses
+vitaGL and its precompiled shaders (LGPL-3.0, [port/vita/shaders](port/vita/shaders/README.md)),
+vitasdk and SDL. The full list for the rest is in [docs/CREDITS.md](docs/CREDITS.md).
 
 [GPL-3.0-or-later](LICENSE). The original game, its data, names and trademarks belong to their
 owners and are not covered by this licence. Code adapted from other projects keeps its own
