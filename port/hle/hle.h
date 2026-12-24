@@ -150,6 +150,7 @@ typedef struct {
     uint8_t trigger[2];
     int16_t axis[4];
 } GamepadRaw;  /* 16 bytes */
+void gamepad_right_stick_buttons(GamepadRaw *raw);   /* the PS Vita's L2, R2, L3, R3 */
 int gamepad_start(void);
 void gamepad_set_multiplayer(int local_multiplayer); /* game thread publishes setup before reading pads */
 int gamepad_raw(int player, GamepadRaw *out);  /* 0: no controller for that player */

@@ -97,6 +97,18 @@ static int input_id(const char *name)
     return 0;
 }
 
+/* The PS Vita has no L2, R2, L3 and R3, and the game nothing on the right stick: its left, right, down
+   (powerslide) and up (sprint) are those buttons, two at once on a diagonal. */
+void gamepad_right_stick_buttons(GamepadRaw *raw)
+{
+    enum { PUSHED = 16384 };
+    if (raw->axis[2] < -PUSHED) raw->trigger[0] = 255;
+    if (raw->axis[2] > PUSHED) raw->trigger[1] = 255;
+    if (raw->axis[3] > PUSHED) raw->buttons |= 1u << input_id("ls");
+    if (raw->axis[3] < -PUSHED) raw->buttons |= 1u << input_id("rs");
+    raw->axis[2] = raw->axis[3] = 0;
+}
+
 static void read_gamepad(SDL_Gamepad *g, GamepadRaw *raw)
 {
     for (int i = 0; i < CONTROL_PAD_INPUTS; i++) {
@@ -109,6 +121,9 @@ static void read_gamepad(SDL_Gamepad *g, GamepadRaw *raw)
     raw->axis[1] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY);
     raw->axis[2] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX);
     raw->axis[3] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY);
+#ifdef __vita__
+    gamepad_right_stick_buttons(raw);
+#endif
 }
 
 /* The default mapping for a joystick without a gamepad mapping (see the top). */

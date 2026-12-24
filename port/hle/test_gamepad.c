@@ -296,8 +296,27 @@ static void run_room_code_devices(void)
           "post-IME pad buttons and stick survive the shared layout", out.buttons, PAD_LEFT | PAD_CROSS);
 }
 
+/* The PS Vita's right stick as L2, R2, L3 and R3: each side its own, a diagonal two, the middle none. */
+static void run_right_stick(void)
+{
+    static const struct { int16_t x, y; int l2, r2; uint16_t bits; } cases[] = {
+        {0, 0, 0, 0, 0}, {9000, -9000, 0, 0, 0}, {-32768, 0, 255, 0, 0x0100}, {32767, 0, 0, 255, 0x0200},
+        {0, 32767, 0, 0, 0x0002}, {0, -32768, 0, 0, 0x0004}, {-30000, 30000, 255, 0, 0x0102}};
+    for (int i = 0; i < (int)(sizeof cases / sizeof *cases); i++) {
+        GamepadRaw raw = {.axis = {1, 2, cases[i].x, cases[i].y}};
+        HostPad pad = {0};
+        gamepad_right_stick_buttons(&raw);
+        gamepad_apply(&control_defaults[CONTROL_PAD1], &raw, STICK_GAME, &pad);
+        if (raw.trigger[0] != cases[i].l2 || raw.trigger[1] != cases[i].r2 || pad.buttons != cases[i].bits || raw.axis[2] || raw.axis[3] || raw.axis[0] != 1) {
+            printf("test_gamepad: right stick case %d gives buttons %04X\n", i, pad.buttons);
+            exit(1);
+        }
+    }
+}
+
 static int run_mapping(void)
 {
+    run_right_stick();
     run_device_slots();
     run_room_code_devices();
     static const struct { const char *name; int type, label, want; } kinds[] = {
