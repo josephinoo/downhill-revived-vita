@@ -93,6 +93,12 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   differences' signs; and a batch reaching behind the near bound put every triangle through the clipper's three
   transforms, mostly to draw nothing, so `mesh_planes_neon` tests each vertex once and drops a batch that is all off
   one plane. In Vita3K such a batch went from 27-40 us to 3 us. Not yet timed on the console.
+- On the console a batch alone then takes 14 to 17 us (42 to 50 for the two lit loops), a semaphore's signal 4 us and
+  a sleep of 20 us really 464 us. The title still runs at 6.9 fps with 118 ms for the VU thread: what is left is the
+  number of batches, 1,300 to 2,100 a picture, 1.6 MB of VIF stream unpacked and transformed again every time.
+- Nearly all of them come again unchanged (same strip and pool): 97 to 98 % in a race's fly-by, 75 to 92 % in the
+  menus, under only 50 to 250 different matrices a picture (counted in Vita3K). Next: keep them in GPU memory and send
+  the matrix alone.
 - `DHD_VITA_TRY=1` logs one batch's time alone, a signal's and a sleep's, and changes the number of batches handed to
   other threads (0, 16, 128) every 3 s, to choose it on a console.
 - The console showed solid things half transparent. Colours, which go up to 2, now leave the vertex shader as a
