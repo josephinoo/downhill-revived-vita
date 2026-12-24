@@ -183,6 +183,10 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   (`gs_image_rect`), and a picture of at most 256 colours takes a byte a pixel in both memories (`gl_render.c`).
 - `DHD_VU1_PROFILE` reads the clock around every VU1 program: on the console that alone slows the VU thread. Its
   numbers rank the programs; the frame rate of such a run says nothing.
+- The VU0 programs' native code spent much of its time on the status and MAC flags of every operation (NEON to core
+  moves, which stall a Cortex-A9) and on clearing a 1.4 KB structure each call. The game's executable has no `cfc2` of
+  those flags and its 17 VU0 programs read only what they just set, so the Vita leaves the rest out
+  (`PS2_VU0_NO_STICKY`; `port/vita/test_vu0_flags.py`). State traces differ from other builds in those bits.
 
 ## Result
 

@@ -9,11 +9,23 @@
    remain. Masks preserve every untouched VF lane. No guest code is embedded. */
 static unsigned native0_mac(__m128 v, unsigned mask)
 {
-    Upper up; fmac_flags4(&up, v, mask); return up.mac;
+#ifdef PS2_VU_IEEE
+    v = ieee_clamp4(v);
+#endif
+    return fmac_mac4(v, mask);
 }
 static unsigned native0_status(unsigned mac)
 {
     return (mac & 15 ? 1 : 0) | (mac & 240 ? 2 : 0);
+}
+static unsigned native0_sticky(unsigned sticky)
+{
+#ifdef PS2_VU0_NO_STICKY
+    (void)sticky;
+    return 0;
+#else
+    return sticky << 6;
+#endif
 }
 static __m128 native0_add(__m128 a, __m128 b) { return _mm_add_ps(operand4(a), operand4(b)); }
 static __m128 native0_sub(__m128 a, __m128 b) { return _mm_sub_ps(operand4(a), operand4(b)); }
@@ -22,7 +34,7 @@ static __m128 native0_madd(__m128 a, __m128 b, __m128 acc)
 { return _mm_add_ps(operand4(acc), native0_mul(a,b)); }
 static void native0_cull(ps2_cpu *cpu)
 {
-    Vu view; view.c=cpu;
+    Vu view PS2_NO_AUTO_INIT; view.c=cpu;  /* only c is used */
     unsigned sticky=0, mac, sx, sy;
     __m128 v31=native0_add(vf4(&view,5),vf4(&view,4));
     store_fields(cpu->vf[31].f,_mm_castps_si128(v31),14);
@@ -69,7 +81,7 @@ static void native0_cull(ps2_cpu *cpu)
     cpu->vi[2]=sx | (native0_mac(v27,14)&0xc0) | cpu->vi[3];
     cpu->vi[5]=sy | cpu->vi[4];
     cpu->i=1.0f;
-    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u) | native0_status(mac) | (sticky<<6);
+    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u) | native0_status(mac) | native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
     cpu->vu0_ctrl[1]=mac; cpu->vu0_ctrl[10]=0xc0;
 }
@@ -77,11 +89,19 @@ static void native0_cull(ps2_cpu *cpu)
 /* 05E8..0758: transpose the local basis, then transform its three axes by
    each of four matrices. There are no flag reads, branches, memory accesses
    or divider operations. Retain the intermediate ACC and every sticky FMAC. */
-static void native0_record(__m128 value, unsigned mask, unsigned *sticky, unsigned *mac)
+#ifdef PS2_VU0_NO_STICKY   /* (vu0_interp.c); inlined, a MAC nobody reads is not worked out */
+#define NATIVE0_INLINE static inline __attribute__((always_inline))
+#else
+#define NATIVE0_INLINE static
+#endif
+NATIVE0_INLINE void native0_record(__m128 value, unsigned mask, unsigned *sticky, unsigned *mac)
 {
-    *mac=native0_mac(value,mask); *sticky |= native0_status(*mac);
+    *mac=native0_mac(value,mask);
+#ifndef PS2_VU0_NO_STICKY
+    *sticky |= native0_status(*mac);
+#endif
 }
-static __m128 native0_transform(Vu *view, unsigned first, unsigned second, unsigned third,
+NATIVE0_INLINE __m128 native0_transform(Vu *view, unsigned first, unsigned second, unsigned third,
                                __m128 axis, unsigned mask, unsigned *sticky, unsigned *mac)
 {
     __m128 acc=native0_mul(vf4(view,first),lane4(axis,0));
@@ -95,7 +115,7 @@ static __m128 native0_transform(Vu *view, unsigned first, unsigned second, unsig
 }
 static void native0_transform_basis(ps2_cpu *cpu)
 {
-    Vu view;view.c=cpu;unsigned sticky=0,mac=0;
+    Vu view PS2_NO_AUTO_INIT;view.c=cpu;unsigned sticky=0,mac=0;
     __m128 origin=native0_add(vf4(&view,4),vf4(&view,5));
     native0_record(origin,14,&sticky,&mac);
     store_fields(cpu->vf[31].f,_mm_castps_si128(origin),14);
@@ -128,12 +148,12 @@ static void native0_transform_basis(ps2_cpu *cpu)
         v=native0_transform(&view,matrices[m][0],matrices[m][1],matrices[m][2],axis[j],15,&sticky,&mac);
         store_fields(cpu->vf[matrices[m][3]+j].f,_mm_castps_si128(v),15);
     }
-    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|(sticky<<6);
+    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
     cpu->vu0_ctrl[1]=mac;cpu->vu0_ctrl[10]=0x760;
 }
 
-static __m128 native0_dot3(Vu *view, unsigned first, unsigned second, unsigned third,
+NATIVE0_INLINE __m128 native0_dot3(Vu *view, unsigned first, unsigned second, unsigned third,
                           unsigned a, unsigned b, unsigned c, unsigned *sticky, unsigned *mac)
 {
     __m128 acc=native0_mul(vf4(view,first),vf4(view,a));
@@ -151,7 +171,7 @@ static __m128 native0_dot3(Vu *view, unsigned first, unsigned second, unsigned t
    separate 04A0/04A8/04B0/04B8 producers, not just the last MAC. */
 static void native0_bounds(ps2_cpu *cpu)
 {
-    Vu view;view.c=cpu;unsigned sticky=0,mac=0;
+    Vu view PS2_NO_AUTO_INIT;view.c=cpu;unsigned sticky=0,mac=0;
     __m128 loaded=_mm_loadu_ps(cpu->vu0_mem[0].f);
     __m128 point=vf4(&view,4);
     __m128 v=native0_transform(&view,7,8,9,point,15,&sticky,&mac);
@@ -209,7 +229,7 @@ static void native0_bounds(ps2_cpu *cpu)
     native0_record(v,14,&sticky,&mac);store_fields(cpu->vf[28].f,_mm_castps_si128(v),14);
     cpu->vi[6]=mac&0xe0;cpu->vi[9]=0xe0;cpu->vi[10]=0xc0;
     cpu->vi[2]=cpu->vi[3]|cpu->vi[4];cpu->vi[5]|=cpu->vi[6];
-    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|(sticky<<6);
+    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
     cpu->vu0_ctrl[1]=mac;cpu->vu0_ctrl[10]=0x4f0;
 }
@@ -218,7 +238,7 @@ static void native0_bounds(ps2_cpu *cpu)
    VF6.x gets its separate final addition of z*z. Other ACC/VF6 lanes survive. */
 static void native0_length_squared(ps2_cpu *cpu)
 {
-    Vu view;view.c=cpu;unsigned sticky=0,mac=0;
+    Vu view PS2_NO_AUTO_INIT;view.c=cpu;unsigned sticky=0,mac=0;
     __m128 point=native0_add(vf4(&view,1),vf4(&view,4));
     native0_record(point,14,&sticky,&mac);store_fields(cpu->vf[3].f,_mm_castps_si128(point),14);
     __m128 one=native0_add(_mm_setzero_ps(),_mm_set1_ps(1.0f));
@@ -231,7 +251,7 @@ static void native0_length_squared(ps2_cpu *cpu)
     native0_record(acc,8,&sticky,&mac);store_fields(cpu->vacc,_mm_castps_si128(acc),8);
     __m128 result=native0_madd(one,lane4(squared,2),acc);
     native0_record(result,8,&sticky,&mac);store_fields(cpu->vf[6].f,_mm_castps_si128(result),8);
-    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|(sticky<<6);
+    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
     cpu->vu0_ctrl[1]=mac;cpu->vu0_ctrl[10]=0x808;
 }
@@ -239,12 +259,12 @@ static void native0_length_squared(ps2_cpu *cpu)
 /* 0808..0828: a direction transformed by three rows, with homogeneous W=1. */
 static void native0_transform_direction(ps2_cpu *cpu)
 {
-    Vu view;view.c=cpu;unsigned sticky=0,mac=0;
+    Vu view PS2_NO_AUTO_INIT;view.c=cpu;unsigned sticky=0,mac=0;
     __m128 one=native0_add(_mm_set1_ps(1.0f),_mm_setzero_ps());
     native0_record(one,1,&sticky,&mac);store_fields(cpu->vf[6].f,_mm_castps_si128(one),1);
     __m128 result=native0_transform(&view,1,2,3,vf4(&view,4),14,&sticky,&mac);
     store_fields(cpu->vf[6].f,_mm_castps_si128(result),14);
-    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|(sticky<<6);
+    cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
     cpu->vu0_ctrl[1]=mac;cpu->vu0_ctrl[10]=0x830;
 }

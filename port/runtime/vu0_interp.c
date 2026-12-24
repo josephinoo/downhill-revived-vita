@@ -530,6 +530,17 @@ static void drain_flags(Vu *u)
 /* The MAC flags of an FMAC result written to the fields in d. Every caller passes the result of
    an operation on clamped operands under the VU MXCSR, which is finite and normal or zero
    (operand4), so the underflow (nonzero below FLT_MIN) and overflow (exponent 255) bits are 0. */
+static inline __attribute__((always_inline)) unsigned fmac_mac4(__m128 v, int d)
+{
+#if defined(__aarch64__)
+    return (vu_neon_lanes(vu_neon_cmpeq(v, vdupq_n_f32(0.0f))) & d) |
+           (vu_neon_lanes(vcltzq_s32(vreinterpretq_s32_f32(v))) & d) << 4;
+#else
+    static const unsigned reverse[16] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
+    __m128 zero = _mm_cmpeq_ps(v, _mm_setzero_ps());
+    return (reverse[_mm_movemask_ps(zero)] & d) | (reverse[_mm_movemask_ps(v)] & d) << 4;
+#endif
+}
 static inline __attribute__((always_inline)) void fmac_flags4(Upper *out, __m128 v, int d)
 {
 #ifdef PS2_VU_IEEE_PROBE
@@ -538,21 +549,9 @@ static inline __attribute__((always_inline)) void fmac_flags4(Upper *out, __m128
 #ifdef PS2_VU_IEEE  /* FTZ and the overflow clamp of plain IEEE results (ieee_clamp4) */
     v = ieee_clamp4(v);
 #endif
-#if defined(__aarch64__)
-    out->mac = (vu_neon_lanes(vu_neon_cmpeq(v, vdupq_n_f32(0.0f))) & d) |
-               (vu_neon_lanes(vcltzq_s32(vreinterpretq_s32_f32(v))) & d) << 4;
+    out->mac = fmac_mac4(v, d);
     out->flags = 1;
     _mm_storeu_ps(out->v, v);  /* an operation on operand4 values needs no result clamp */
-#else
-    {
-        static const unsigned reverse[16] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
-        __m128 zero = _mm_cmpeq_ps(v, _mm_setzero_ps());
-        out->mac = (reverse[_mm_movemask_ps(zero)] & d) |
-                   (reverse[_mm_movemask_ps(v)] & d) << 4;
-        out->flags = 1;
-        _mm_storeu_ps(out->v, v);  /* an operation on operand4 values needs no result clamp */
-    }
-#endif
 }
 
 static inline __attribute__((always_inline)) void fmac_flags(Vu *u, Upper *out, const float r[4], int d)
@@ -1498,20 +1497,28 @@ VU0C_INLINE uint32_t vu0c_lane_bits(__m128 v, int comp)
    they imply. */
 VU0C_INLINE unsigned vu0c_mac(__m128 v, int d)
 {
-    Upper up;
-    fmac_flags4(&up, v, d);
-    return up.mac;
+#ifdef PS2_VU_IEEE
+    v = ieee_clamp4(v);
+#endif
+    return fmac_mac4(v, d);
 }
 VU0C_INLINE unsigned vu0c_status(unsigned mac)
 {
     return (mac & 0xF ? 1u : 0) | (mac & 0xF0 ? 2u : 0) | (mac & 0xF00 ? 4u : 0) | (mac & 0xF000 ? 8u : 0);
 }
-/* Every FMAC's sticky Z and S bits, which the end of the run folds into the status flag. */
+/* Every FMAC's sticky Z and S bits, which the end of the run folds into the status flag.
+   PS2_VU0_NO_STICKY leaves them out: the game has no cfc2 of the status, MAC or clip flags, and each of its
+   VU0 programs reads only flags its own FMACs just set. */
+#ifdef PS2_VU0_NO_STICKY
+#define VU0C_STICKY(v, d) ((void)0)
+#define VU0C_STICKY_BITS() 0u
+#else
 #define VU0C_STICKY(v, d) \
     (sticky_zero = _mm_or_ps(sticky_zero, _mm_and_ps(_mm_cmpeq_ps((v), _mm_setzero_ps()), vu0c_lanes(d))), \
      sticky_sign = _mm_or_ps(sticky_sign, _mm_and_ps((v), vu0c_lanes(d))))
 #define VU0C_STICKY_BITS() \
     ((_mm_movemask_ps(sticky_zero) ? 0x40u : 0u) | (_mm_movemask_ps(sticky_sign) ? 0x80u : 0u))
+#endif
 #include "vu0_aot.inc"
 #ifdef PS2_VU_AOT_EMBED
 static int vu0c_loaded = 1;
