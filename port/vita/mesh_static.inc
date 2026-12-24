@@ -1,8 +1,9 @@
 /* The Vita's static meshes (finding 299), included by port/hle/vu1_mesh.inc: nearly every batch of a picture has
    the strip and the pool it had in the last one, under another matrix. The second time one comes its vertices are
    kept in GPU memory, as the pool and the strip give them; from then on the queue gets a GsMeshObject, the batch's
-   box says whether it is seen, and the shader does the loop's maths. The lit, highlighted and environment loops, a
-   batch that reaches behind the near bound and one that changes every picture stay with mesh_build. */
+   box says whether it is seen, and the shader does the loop's maths, the cut at the near bound too (DHD_VITA_NEAR=0:
+   mesh_build's). The lit, highlighted and environment loops and a batch that changes every picture stay with
+   mesh_build. */
 enum { STATIC_SETS = 1024, STATIC_WAYS = 16, STATIC_INDICES = 1 << 20 };
 typedef struct {
     uint32_t key[4];
@@ -16,11 +17,12 @@ extern GsMeshVertex *vita_static_vertices;   /* gl_render.c, once it has them */
 uint16_t *vita_static_indices;
 unsigned vita_static_counts[4];            /* sent, kept, unseen, times emptied: gl_render.c's log */
 
-/* The batch's strip and pool entries in four words; the pool entries it names, in *entries. */
+/* The batch's strip and pool entries in four words, whichever of the five prelit loops draws it: the game changes the
+   loop with the object's place and light. The pool entries it names, in *entries. */
 static void mesh_static_key(const ps2_q128 *m, unsigned base, unsigned n, uint32_t key[4], unsigned *entries)
 {
     const uint32x4_t index = {0, 0, 0, 0xFFFF}, place = {~0u, ~0u, ~0u, 0}, by = vdupq_n_u32(0x01000193u);
-    uint32x4_t a = {n, (uint32_t)mesh.object, m[base].w[3] & 0x8000, 1}, b = vdupq_n_u32(2), c = vdupq_n_u32(3), most = vdupq_n_u32(0);
+    uint32x4_t a = {n, 0, m[base].w[3] & 0x8000, 1}, b = vdupq_n_u32(2), c = vdupq_n_u32(3), most = vdupq_n_u32(0);
     for (unsigned k = 0; k < n; k++) {
         const uint32_t *r = m[base + 1 + 3 * k].w;
         const uint32x4_t at = vandq_u32(vld1q_u32(r), index);
@@ -41,7 +43,7 @@ static void mesh_static_key(const ps2_q128 *m, unsigned base, unsigned n, uint32
 }
 
 /* A batch's vertices, triangles and box into e; 0 for a form the shader does not have. */
-static int mesh_static_keep(MeshStatic *e, const MeshProgram *prog, const ps2_q128 *m, unsigned base, unsigned n)
+static int mesh_static_keep(MeshStatic *e, const ps2_q128 *m, unsigned base, unsigned n)
 {
     static uint32_t vertices, indices;
     if (vertices + n > VITA_STATIC_VERTICES || indices + 3 * n > STATIC_INDICES) {
@@ -70,7 +72,7 @@ static int mesh_static_keep(MeshStatic *e, const MeshProgram *prog, const ps2_q1
         out[k] = (GsMeshVertex){p[0], p[1], p[2], 1, r[2].sw[0] / 4096.0f, r[2].sw[1] / 4096.0f, r[2].sw[2] / 4096.0f,
                               r[1].w[0] | r[1].w[1] << 8 | r[1].w[2] << 16 | r[1].w[3] << 24};
         if (k < 2 || r[2].w[3]) continue;
-        const int keep_order = !prog->backface || !flip == !(k & 1);
+        const int keep_order = !flip == !(k & 1);   /* for the culling loop; the others draw both sides */
         list[count++] = (uint16_t)(keep_order ? k - 2 : k - 1);
         list[count++] = (uint16_t)(keep_order ? k - 1 : k - 2);
         list[count++] = (uint16_t)k;
@@ -107,7 +109,6 @@ static int mesh_static_seen(const MeshStatic *e, const ps2_q128 *matrix, const f
 
 static MeshStatic *block_batch, *mesh_static_last;   /* mesh_blocks.inc: the batch when already known; the last one's */
 static unsigned mesh_static_base;
-static int block_object;
 static void block_break(void);
 static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q128 *m, unsigned base, unsigned n);
 
@@ -121,14 +122,17 @@ static int mesh_static_send(void)
     const unsigned base = vu1.vi[2] & 1023, n = m[base].w[0] & 0x7FFF;
     if (!on || mesh.mode != MESH_SKIP || (prog->colour != MESH_COLOUR_SCALED && prog->colour != MESH_COLOUR_RAW) ||
         prog->st > MESH_ST_OFFSET || prog->ortho || prog->tag_loi || n < 3 || n > GS_MESH_MAX_VERTICES || base + 1 + 3 * n > 1024 ||
-        !__atomic_load_n(&vita_static_vertices, __ATOMIC_ACQUIRE)) return 0;
+        !__atomic_load_n(&vita_static_vertices, __ATOMIC_ACQUIRE)) {
+        if (block_batch) block_break();
+        return 0;
+    }
     if (!mesh_statics) {
         mesh_statics = calloc(STATIC_SETS * STATIC_WAYS, sizeof *mesh_statics);
         vita_static_indices = malloc(STATIC_INDICES * sizeof *vita_static_indices);
         if (!mesh_statics || !vita_static_indices) { on = 0; return 0; }
     }
     if (block_batch) {
-        if (mesh.object == block_object && mesh_static_draw(block_batch, prog, m, base, n)) return 1;
+        if (mesh_static_draw(block_batch, prog, m, base, n)) return 1;
         block_break();
         return 0;
     }
@@ -148,7 +152,7 @@ static int mesh_static_send(void)
         return 0;
     }
     if (e->state == 1) {
-        e->state = 181 + entries <= 1024 && mesh_static_keep(e, prog, m, base, n) ? 2 : 3;
+        e->state = 181 + entries <= 1024 && mesh_static_keep(e, m, base, n) ? 2 : 3;
         vita_static_counts[1] += e->state == 2;
     }
     if (e->state != 2) return 0;
@@ -165,7 +169,9 @@ static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q1
         for (unsigned i = 0; i < 4; i++) if (!((item.o.tint[i] = vu1.vf[31].f[i]) >= 0)) return 0;
     if (!mesh_header(&in, prog, &item.h)) return 0;
     const int seen = mesh_static_seen(e, &vu1.vf[1], item.h.clip);
-    if (seen == 2) return 0;
+    static int near_cut = -1;
+    if (near_cut < 0) { const char *s = getenv("DHD_VITA_NEAR"); near_cut = !s || atoi(s); }
+    if (seen == 2 && (!near_cut || !prog->clip)) return 0;   /* (without CLIP the VU kicks it as it comes) */
     unsigned words = sizeof item.h / 4;
     if (seen && e->indices) {
         item.h.flags |= GS_MESH_STATIC;

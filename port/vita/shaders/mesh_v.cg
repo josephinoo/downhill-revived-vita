@@ -5,21 +5,24 @@ void main(float4 position, float3 texcoord, float4 color, uniform float4 wvp[4],
           uniform float4 object[4], uniform float4 tint, uniform float2 shift,
           float4 out vPosition : POSITION, float2 out vTexcoord : TEXCOORD0, float out vFog : TEXCOORD1,
           float4 out vColor : TEXCOORD2, float out left : CLP0, float out top : CLP1, float out right : CLP2,
-          float out bottom : CLP3)
+          float out bottom : CLP3, float out front : CLP4)
 {
     /* a static mesh's pool position by its object's matrix; the identity for the others */
     position = object[0] * position.x + object[1] * position.y + object[2] * position.z + object[3] * position.w;
     color = min(color * tint, 1.f);
     texcoord.xy += shift;
     float w = position.w;
-    /* pixels and depth, still times w */
-    float4 at = float4(position.xy + place.xy * w, clamp(position.z, 0.f, place.z * w) * place.w, w);
+    /* pixels and depth, still times w. Before the near bound (fog.w; 0: the VU thread clipped there) the depth stays
+       as it is, so that the cut at the bound gets the line's own */
+    float depth = w < fog.w ? position.z : clamp(position.z, 0.f, place.z * w);
+    float4 at = float4(position.xy + place.xy * w, depth * place.w, w);
     float over = look.y > 0.5f ? 1.f / texcoord.z : 1.f;
     at *= over;
     left = at.x - box.x * at.w; top = at.y - box.y * at.w;   /* the scissor */
     right = box.z * at.w - at.x; bottom = box.w * at.w - at.y;
+    front = at.w - fog.w * over;
     vPosition = float4(dot(wvp[0], at), dot(wvp[1], at), dot(wvp[2], at), dot(wvp[3], at));
     vTexcoord = texcoord.xy * over * texmat.xy + texmat.zw;
-    vFog = clamp(fog.x + fog.y / w, 0.f, fog.z);
+    vFog = clamp(fog.x + fog.y / max(w, fog.w), 0.f, fog.z);
     vColor = float4(look.x > 0.5f ? color.aaa : color.rgb, color.a) * by + add;
 }

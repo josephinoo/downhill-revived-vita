@@ -530,6 +530,7 @@ static void blocks_before(uint32_t addr, int mscnt);
 static void block_ran(const Vif *v);
 static void block_refuse(void);
 static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num);
+static void blocks_settle(void);
 #endif
 
 static void run_micro(Vif *v, uint32_t addr)
@@ -601,6 +602,9 @@ static void run_micro(Vif *v, uint32_t addr)
         if (mesh_start) mesh_timed(host_wall_seconds() - mesh_start);
     } else {
         graphics_provenance.shadow = mesh_batch == 2;
+#ifdef __vita__
+        if ((v->code >> 24 & 0x7f) == MSCNT) blocks_settle();   /* a batch that left it owed (block_apart) and runs after all */
+#endif
         if (mesh.state == MESH_ON && !mesh_batch) mesh_emulated(addr, (v->code >> 24 & 0x7f) == MSCNT);
         if (ps2_vu1_run(&vu1, addr, v->top, v->itop, kick, NULL)) {
             hle_log("vif1: microprogram at 0x%X failed\n", addr);

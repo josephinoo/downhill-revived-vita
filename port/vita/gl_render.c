@@ -755,7 +755,8 @@ static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], c
     const DhdrNativeConstants *k = &c->constants;
     const int fogs = (k->flags & F_FOG) != 0;
     const float place[4] = {0.5f - k->mesh_offset[0] * 0.0625f, 0.5f - k->mesh_offset[1] * 0.0625f, k->mesh_offset[2], k->mesh_offset[3]};
-    const float fog[4] = {fogs ? k->mesh_fog[0] / 255 : 1, fogs ? k->mesh_fog[1] / 255 : 0, fogs ? k->mesh_fog[2] / 255 : 1, 0};
+    const float fog[4] = {fogs ? k->mesh_fog[0] / 255 : 1, fogs ? k->mesh_fog[1] / 255 : 0, fogs ? k->mesh_fog[2] / 255 : 1,
+                          k->flags & F_STATIC ? -fabsf(k->mesh_clip[3]) - k->mesh_clip[2] : 0};   /* the near bound: mesh_static_seen's */
     const float fog_colour[4] = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 1};
     float scale[4];
     for (int i = 0; i < 4; i++) scale[i] = by[i] * 255;

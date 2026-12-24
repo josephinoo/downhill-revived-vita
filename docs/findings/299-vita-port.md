@@ -149,6 +149,15 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 
 ## Surprises
 
+- The kept VIF1 blocks were hardly ever kept: 120 to 250 of about 300 a picture were given up half way and unpacked
+  again, and the log's "sent whole" counted them all the same. The game draws one object with any of the five prelit
+  loops, by its place and light, and a kept batch answered only to the loop it was kept under. Its vertices are the same
+  for all five, so the key leaves the loop out (17,700 kept batches became 10,600). With it: a batch across the near
+  bound stays kept, the shader's fifth clip plane being that bound (w = 1, the game's clipper's own; `DHD_VITA_NEAR=0`
+  builds it as before); a batch that reads nothing of what is owed does not have it made; a block refused is tried
+  again every 64th time. Counted in Vita3K's race: none given up, 98 blocks made after all a picture became 19 to 33;
+  `DHD_VITA_BLOCKS=2` finds no wrong key. What is still unpacked is mostly the riders' (their skinning programs): about
+  65,000 words a picture at the start. Not timed on the console.
 - Native code compiled without a word and then failed in a race, for three reasons, each found by counting Vita3K's
   "Invalid" accesses (0 now). ARM aligns 16-byte integers to 8, so structures with one were 8 bytes shorter than the
   game's: the pass now turns such offsets into bytes first. A table of labels (`goto *table[i]`) left an empty function:
