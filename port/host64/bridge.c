@@ -9,7 +9,17 @@
 static wasm_rt_memory_t *memory;
 static uint32_t next;
 void host64_bridge_bind(wasm_rt_memory_t *m) { memory=m; next=0x07000000; }
+/* The Vita's program itself: constants of the game's units compiled straight to ARM (port/vita/arm_pass.cpp),
+   at the console's addresses, where no guest memory is. */
+static int own_constant(uint32_t at) {
+#ifdef __vita__
+    return at>=0x81000000u;
+#else
+    (void)at; return 0;
+#endif
+}
 void *host64_bridge_pointer(uint32_t at,uint32_t bytes) {
+    if (own_constant(at)) return GUEST(at);
     if (!memory || (!at && bytes) || (uint64_t)at+bytes>memory->size) wasm_rt_trap(WASM_RT_TRAP_OOB);
 #if HOST64_TWO_PARTS
     /* iOS: the gap between the guest's two parts is not the guest's (guest_memory.c, finding 258) */
@@ -19,6 +29,7 @@ void *host64_bridge_pointer(uint32_t at,uint32_t bytes) {
 }
 const char *host64_bridge_string(uint32_t at) {
     const char *s=host64_bridge_pointer(at,1);
+    if (own_constant(at)) return s;
     if (!memchr(s,0,(size_t)(memory->size-at))) wasm_rt_trap(WASM_RT_TRAP_OOB);
     return s;
 }

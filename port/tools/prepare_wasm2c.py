@@ -172,6 +172,9 @@ def prepare(path, *, minimum_size=True, dispatch=True, hot_functions=()):
     copy_new = 'host64_memory_copy(dest->data, dest_addr, src->data, src_addr, n);'
     if copy_old in text:  # every memory.copy site in the unit uses this template
         text = text.replace(copy_old, copy_new)
+        # the source may be a constant of the Vita's program (memory_access.h)
+        text = text.replace('  RANGE_CHECK(src, src_addr, n);\n  ' + copy_new,
+                            '  if (!host64_own_constant(src_addr)) RANGE_CHECK(src, src_addr, n);\n  ' + copy_new)
     elif copy_new not in text and re.search(r'\bmemmove\(', text):
         # a memmove call that is not the memory.copy template: refuse rather than guess
         raise ValueError(f'{path}: unsupported wasm2c memory.copy template')

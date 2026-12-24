@@ -132,6 +132,14 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   meshes take the NEON loop (`mesh_vertices_neon`). Not yet timed on the console.
 - The game thread's VU0 programs left the recompiled core (`vu0_native.c`, `host_vu0_run`): the same source, compiled
   for ARM itself. `DHD_VITA_VU0=0` runs them in the core. Not yet timed on the console, nor compared with the core's.
+- The game's code goes straight to ARM (`build_arm.py`, `arm_pass.cpp`): each unit's LLVM IR, as the wasm build has it,
+  passes an LLVM pass that sends guest addresses through `vita_pages` and gives the functions wasm2c's names, and clang
+  compiles it for the Cortex-A9. The native ones win at the link; what the pass refuses stays in the recompiled core.
+  15,425 functions are native and 265 are not. In Vita3K a race's start went from 22-25 to 38-44 pictures a second,
+  riding from there 32 to 35 (game 24-29 ms, VU 17-19, not on the console yet).
+- Those units add, subtract and multiply floats with the console's FPU (toward zero, denormals flushed), not with the
+  wasm core's exact detour through doubles: an addition keeps all its guard bits, the EE one, so the last bit can
+  differ. `DHD_ARM_EXACT=1` for `build_arm.py` compiles the exact arithmetic.
 - The console showed solid things half transparent. Colours, which go up to 2, now leave the vertex shader as a
   TEXCOORD, not a COLOR (which may be held to 1). Not yet confirmed on the console.
 - Vita3K copies the range of vertices a draw names, and those of a picture's meshes overran its ring (garbage). There,
@@ -140,6 +148,12 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `gl_render.c` does not have: it was drawn through the hills.
 
 ## Surprises
+
+- Native code compiled without a word and then failed in a race, for three reasons, each found by counting Vita3K's
+  "Invalid" accesses (0 now). ARM aligns 16-byte integers to 8, so structures with one were 8 bytes shorter than the
+  game's: the pass now turns such offsets into bytes first. A table of labels (`goto *table[i]`) left an empty function:
+  it becomes a switch with its own table. And `port.h` told virtual member functions by the function's low bit, which
+  in wasm is a table index that can be odd. `test_arm_pass.py` checks the first two.
 
 - `off_t` is 32 bits in vitasdk and the disc image is 2.5 GB: seeks past 2 GB went wrong. `host_vita.c` has 64-bit ones.
 - vitaGL's precompiled vertex shader takes a float3 position and sets w to 1. Three bytes of it were changed so

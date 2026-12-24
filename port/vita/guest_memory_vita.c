@@ -10,7 +10,8 @@
 #include "memory_layout.h"
 #include "memory_access_vita.h"
 
-enum { WINDOW = 1 << VITA_PAGE_SHIFT, RAM = 0x02000000, MODULE = 0x70000000, MODULE_BYTES = 0x01800000 };
+enum { WINDOW = 1 << VITA_PAGE_SHIFT, RAM = 0x02000000, MODULE = 0x70000000 };
+static uint32_t module_bytes = 0x01800000;
 enum { BLOCKS = 48 };
 uintptr_t guest_base;   /* only says that the memory exists: addresses go through vita_pages */
 uintptr_t vita_pages[VITA_PAGES];
@@ -80,18 +81,22 @@ int host64_memory_commit_stack(uint32_t sp)
 
 void wasm_rt_allocate_memory(wasm_rt_memory_t *m, uint64_t initial, uint64_t max, bool is64, uint32_t page_size)
 {
+    if (getenv("DHD_STATE_TRACE")) module_bytes += 0x02800000;   /* the trace keeps a copy of the RAM */
     if (owner || is64 || page_size != 65536 || initial * 65536 <= HOST64_MODULE_BASE ||
-        initial * 65536 > (uint64_t)MODULE + MODULE_BYTES)
+        initial * 65536 > (uint64_t)MODULE + module_bytes)
         fail("module memory layout");
     for (uint32_t w = 0; w < VITA_PAGES; w++) vita_pages[w] = (uintptr_t)0 - (w << VITA_PAGE_SHIFT);
-    uintptr_t ram = block(0x08000000, RAM), module = block(MODULE, MODULE_BYTES);
+    /* no guest memory from 0x80000000 on, where the console has the program: the constants of the units compiled
+       straight to ARM (arm_pass.cpp) are read at their own addresses */
+    for (uint32_t w = VITA_PAGES / 2; w < VITA_PAGES; w++) vita_pages[w] = 0;
+    uintptr_t ram = block(0x08000000, RAM), module = block(MODULE, module_bytes);
     if (!ram || !module) fail("guest RAM");
     static const uint32_t whole[] = {0x08000000, 0x28000000, 0x38000000}, low[] = {0, 0x20000000, 0x30000000};
     for (int i = 0; i < 3; i++) {
         map(whole[i], RAM, ram);
         map(low[i] + WINDOW, RAM - WINDOW, ram + WINDOW);
     }
-    map(MODULE, MODULE_BYTES, module);
+    map(MODULE, module_bytes, module);
     guest_base = 1;
     m->data = NULL; m->size = initial * 65536; m->data_end = NULL;
     m->pages = initial; m->max_pages = max; m->is64 = false; m->page_size = page_size;
@@ -103,7 +108,7 @@ void wasm_rt_allocate_memory(wasm_rt_memory_t *m, uint64_t initial, uint64_t max
 uint64_t wasm_rt_grow_memory(wasm_rt_memory_t *m, uint64_t pages)
 {
     uint64_t old = m->pages, end = (old + pages) * 65536;
-    if (m != owner || pages > m->max_pages - m->pages || end > (uint64_t)MODULE + MODULE_BYTES) {
+    if (m != owner || pages > m->max_pages - m->pages || end > (uint64_t)MODULE + module_bytes) {
         fprintf(stderr, "vita memory: growth to 0x%llx refused\n", (unsigned long long)end);
         return UINT32_MAX;
     }

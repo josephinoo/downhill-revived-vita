@@ -93,7 +93,8 @@ template<class R> struct ps2_member {
         struct { unsigned int function; int adjustment; } native;
         __builtin_memcpy(&native, &method, sizeof native);
         /* Virtual declarations are lowered to ordinary methods by the port. */
-        if (native.function & 1 || native.adjustment != (short)native.adjustment) __builtin_trap();
+        /* wasm marks a virtual one in the adjustment: the function is a table index, which may be odd. */
+        if (native.adjustment & 1 || native.adjustment != (short)native.adjustment) __builtin_trap();
         delta = (short)native.adjustment; index = -1; target = native.function;
         return *this;
     }

@@ -46,6 +46,8 @@ def main():
     if not prepared:
         sys.exit("no prepared core: run port/tools/build_host64.py first")
     OUT.mkdir(parents=True, exist_ok=True)
+    arm = ROOT / "build/vita/arm"
+    subprocess.run([sys.executable, str(ROOT / "port/vita/build_arm.py")], check=True)
     wabt = pathlib.Path(env["WABT_DIR"])
     runtime = wabt / "share/wabt/wasm2c"
     includes = [prepared, wabt / "include", runtime, *(ROOT / d for d in (
@@ -59,21 +61,24 @@ def main():
              + " ".join(f"-I{i}" for i in includes))
     # the call depth is one count for all threads: the sound's and the game's would spoil it, so it is not kept
     sources = [(p, "-O2 -UWASM_RT_STACK_DEPTH_COUNT -DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1") for p in sorted((prepared / "chunks").glob("*.c"))]
-    sources += [(ROOT / u, "-O2") for u in UNITS] + [(prepared / "imports_gen.c", "-O2"), (runtime / "wasm-rt-impl.c", f"-O2 -I{ROOT}/port/vita/include")]
+    sources += [(ROOT / u, "-O2") for u in UNITS] + [(prepared / "imports_gen.c", "-O2"), (arm / "arm_tables.c", "-O2"), (runtime / "wasm-rt-impl.c", f"-O2 -I{ROOT}/port/vita/include")]
     cc = f"{env['VITASDK']}/bin/arm-vita-eabi-gcc"
-    lines = [f"cc = {cc}", f"flags = {flags}",
+    lines = [f"cc = {cc}", f"objcopy = {env['VITASDK']}/bin/arm-vita-eabi-objcopy", f"flags = {flags}",
              "rule cc", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out", "  depfile = $out.d", "  deps = gcc",
+             # the core's recompiled functions give way to the ones compiled straight to ARM (build_arm.py)
+             "rule chunk", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out && $objcopy --weaken $out", "  depfile = $out.d", "  deps = gcc",
              "rule link", "  command = $cc -Wl,-q,--gc-sections,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,-Map=$out.map @$out.rsp -o $out",
              "  rspfile = $out.rsp", "  rspfile_content = $in $libs"]
     objects = []
     for source, opt in sources:
         o = OUT / "obj" / ((str(source.relative_to(ROOT)) if source.is_relative_to(ROOT) else source.name).replace("/", "_") + ".o")
         objects.append(str(o))
-        lines += [f"build {o}: cc {source}", f"  opt = {opt}"]
+        lines += [f"build {o}: {'chunk' if source.parent.name == 'chunks' else 'cc'} {source}", f"  opt = {opt}"]
         if source.name in ("vu0_interp.c", "vu0_native.c"):
             # the translated VU programs: gcc does not get through them in 7 minutes, clang does in 3
             lines += [f"  cc = {env['CLANG']}", "  opt = -O1 --target=armv7a-none-eabihf -fno-short-enums -D__vita__ "
                       f"-isystem {env['VITASDK']}/arm-vita-eabi/include -idirafter {ROOT}/build/wasm"]   # vu0_aot.inc
+    objects += (arm / "objects.txt").read_text().split()
     libs = "-Wl,--start-group " + " ".join("-l" + l for l in LIBS) + \
            " -Wl,--end-group -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lstdc++ -lm -lz"
     lines += [f"build {OUT}/game.elf: link {' '.join(objects)}", f"  libs = {libs}"]

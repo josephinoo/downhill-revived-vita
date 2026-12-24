@@ -17,11 +17,14 @@
 #define host64_memory_address(base, address, size) vita_host((uint32_t)(address))
 #define host64_access_address(base, address, size) vita_host((uint32_t)(address))
 #define host64_cold_address(base, address, size) vita_host((uint32_t)(address))
+/* A constant of the units compiled straight to ARM (arm_pass.cpp): in the program, not in guest memory. */
+#define host64_own_constant(address) ((address) >= 0x81000000u)
 static inline void host64_memory_copy(uint8_t *dest, uint64_t d, const uint8_t *src, uint64_t s, uint64_t n) {
     (void)dest; (void)src;
     memmove(vita_host((uint32_t)d), vita_host((uint32_t)s), (size_t)n);
 }
 #else
+#define host64_own_constant(address) 0
 #if WASM_RT_USE_SEGUE || WABT_BIG_ENDIAN
 #error Host64 translation requires little-endian linear memory and Segue disabled
 #endif

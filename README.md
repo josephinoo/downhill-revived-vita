@@ -68,6 +68,7 @@ The Vita code is in [`port/vita`](port/vita):
 | File | What it does |
 |---|---|
 | `build_vita.py` | Compiles everything with [vitasdk](https://vitasdk.org) and makes `game.vpk` |
+| `build_arm.py`, `arm_pass.cpp` | Compile the game's own code straight to ARM, without the recompiled core in between |
 | `gl_render.c`, `shaders/` | The renderer on vitaGL |
 | `mesh_static.inc` | Keeps the geometry that comes again in GPU memory |
 | `mesh_blocks.inc` | Sends the geometry that comes again without unpacking it |
