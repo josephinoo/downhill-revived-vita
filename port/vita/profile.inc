@@ -5,7 +5,7 @@ int sceKernelGetThreadContextForVM(SceUID thread, void *cpu, void *vfp);
 int sceKernelSuspendThreadForVM(SceUID thread);
 int sceKernelResumeThreadForVM(SceUID thread);
 
-enum { PROF_THREADS = 4, PROF_SAMPLES = 8192 };
+enum { PROF_THREADS = 5, PROF_SAMPLES = 8192 };
 static struct { SceUID id; char name[8]; } prof[PROF_THREADS];
 static int prof_count;
 

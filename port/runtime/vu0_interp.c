@@ -1348,6 +1348,7 @@ static inline void trace_pair(Vu *u, unsigned pc)
 #include "vu1_native_clip.inc"
 #include "vu1_native_geometry.h"
 #include "vu1_native_extra.h"
+#include "vu1_native_pass.h"
 #endif
 #endif
 
@@ -1391,6 +1392,24 @@ static int native_code_matches(const uint8_t *code, unsigned kind, unsigned star
         checked[at] = ps2_vu1_code_version + 1;
     }
     return matched[at];
+}
+
+/* The passes of vu1_native_pass.h that start at pc: the pairs run, 0 for none; *end: where it goes on. */
+static unsigned native_pass(Vu *u, unsigned pc, unsigned *end)
+{
+    static uint64_t checked[3];
+    static uint8_t matched[3];
+    static const struct { unsigned start, end; const uint32_t *words; unsigned (*run)(Vu *); } passes[3] = {
+        {0x1280, 0x12d0, native_light1280_words, native_light_1280}, {0x640, 0x6c8, native_pose640_words, native_pose_640},
+        {0x1ae0, 0x1cb0, native_setup1ae0_words, native_setup_1ae0}};
+    const unsigned i = pc == 0x1280 / 8 ? 0 : pc == 0x640 / 8 ? 1 : 2;
+    const uint8_t *code = u->c->vu0_code;
+    if (GADDR(code) != 0x11008000 || checked[i] != ps2_vu1_code_version + 1) {
+        matched[i] = !memcmp(code + passes[i].start, passes[i].words, passes[i].end - passes[i].start);
+        checked[i] = ps2_vu1_code_version + 1;
+    }
+    *end = passes[i].end / 8;
+    return matched[i] ? passes[i].run(u) : 0;
 }
 #endif
 
@@ -1623,6 +1642,7 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
     if (unit && use_aot && (ps2_vu1_native_mode >= 0 ? ps2_vu1_native_mode : native_enabled) && addr == 0xe10) native_kind = 1024;
     if (unit && use_aot && (ps2_vu1_native_mode >= 0 ? ps2_vu1_native_mode : native_enabled) && addr == 0x2e48) native_kind = 2048;
     const int native_geometry = (native_kind & native_mask) != 0;
+    const int passes = unit && use_aot && (ps2_vu1_native_mode >= 0 ? ps2_vu1_native_mode : native_enabled);
     unsigned native_start = native_kind == 8192 ? 0x3140 : native_kind == 4096 ? 0x798 : native_kind == 2048 ? 0x2f90 : native_kind == 1024 ? 0xee0 : native_kind == 512 ? 0x2f00 : native_kind == 256 ? 0x1510 : native_kind == 128 ? 0x468 : native_kind == 64 ? 0x8b0 : native_kind == 16 ? 0x1110 : native_kind == 32 ? 0x13a0 : native_kind == 4 ? 0x1708 : native_kind == 8 ? 0x18b0 : 0x170;
     unsigned native_end = native_kind == 8192 ? 0x3180 : native_kind == 4096 ? 0x7e0 : native_kind == 2048 ? 0x30c0 : native_kind == 1024 ? 0xfd0 : native_kind == 512 ? 0x2fc8 : native_kind == 256 ? 0x1628 : native_kind == 128 ? 0x578 : native_kind == 64 ? 0x938 : native_kind == 16 ? 0x11d8 : native_kind == 32 ? 0x1420 : native_kind == 4 ? 0x17b0 : native_kind == 8 ? 0x1928 : 0x260;
     static unsigned long long native_target_calls;
@@ -1678,6 +1698,16 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
             steps += count - 1;
             pc = native_end / 8;
             continue;
+        }
+        if (passes && (pc == 0x1280 / 8 || pc == 0x640 / 8 || pc == 0x1ae0 / 8) && branch < 0 && !ending && steps < MAX_STEPS - 32768) {
+            unsigned end;
+            const unsigned count = native_pass(&u, pc, &end);
+            if (count) {
+                steps += count - 1;
+                pc = end;
+                if (end == 0x1cb0 / 8) break;   /* the setup's E bit */
+                continue;
+            }
         }
 #endif
         history[dispatched++ & 15] = pc * 8;
@@ -1855,6 +1885,14 @@ static int vu0_native_code(const ps2_cpu *cpu, unsigned which, unsigned at, cons
 
 int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
 {
+#if defined(__wasm__) && defined(PS2_VU0_NATIVE)
+    static int ours;   /* the host has no VU0 of its own (all but the Vita) */
+    if (!ours) {
+        const int result = host_vu0_run(GADDR(cpu), addr, (uint32_t)ps2_vu0_code_version);
+        if (result != -2) return result;
+        ours = 1;
+    }
+#endif
     capture(cpu, addr);
     /* Timing is a launch-time diagnostic. Avoid two timestamp reads around
        short native routines when no statistics have been requested. */

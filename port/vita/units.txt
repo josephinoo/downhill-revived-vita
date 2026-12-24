@@ -48,4 +48,5 @@ port/third_party/libmpeg2/motion_comp.c
 port/third_party/libmpeg2/slice.c
 port/host64/fiber_arm32.c
 port/vita/gl_render.c
+port/vita/vu0_native.c
 port/vita/rust_vita.c

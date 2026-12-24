@@ -149,6 +149,10 @@ void host_service_gs_capture_request(uint32_t name);
 /* Opens the output device once, from the game thread at the first sound tick. Nothing happens
    with DHD_SND_OFF set; the mixer runs either way. */
 void host_sound_open(void);
+/* Runs fn(0) on the host's sound thread, after the ones asked for before, with the guest stack that ends at
+   stack: 1, or 0 where the host has no such thread (all but the Vita) and the module runs it itself. */
+int host_callback_sound(uint32_t fn, uint32_t stack);
+void host_sound_wait(void);  /* until every one asked for has run */
 /* Hands over `frames` rendered stereo frames, in game order. Frames that don't fit in the host's
    queue are dropped and counted (the mixer's state has already advanced). */
 void host_sound_write(const int16_t *stereo, int frames);
@@ -293,6 +297,9 @@ double host_pacing_period(void);
    Consume only after the graphics fence. No native pointers are copied. */
 int host_vu1_snapshot(uint32_t address);
 void host_vu1_file(uint32_t address);
+/* Runs the VU0 program at addr on the ps2_cpu at guest address cpu, natively (port/vita/vu0_native.c): ps2_vu0_run's
+   result, or -2 where the host leaves it to the module. version changes with VU0's micro memory. */
+int host_vu0_run(uint32_t cpu, uint32_t addr, uint32_t version);
 
 /* Once a vsync, from the core: widescreen's shape and card limit (host_widescreen_aspect,
    host_widescreen_flat_limit). Returns 1 when the next field's 2D is to be drawn for a card,

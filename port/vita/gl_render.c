@@ -138,9 +138,7 @@ static void memory(const char *when)
 
 /* The GPU keeps Z in its tiles: a target drawn to again (after a rider's shadow) has it only when its scene
    loads what the last one stored, and vitaGL asks for the store alone. */
-/* The Z format is DF32M: each word's top bit says whether its pixel may be drawn at all. A buffer not stored yet
-   is zeros, so loading it hides everything on a console (Vita3K draws all the same): the first scene starts
-   from the surface's background, which allows every pixel. */
+/* A buffer not stored yet is not loaded: its first scene starts from the surface's background. */
 static void *stored_z[SURFACES + 1];
 static unsigned stored_count;
 static int z_was_stored(void *z)
@@ -158,11 +156,17 @@ int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxm
 {
     SceGxmDepthStencilSurface kept;
     if (depth) {
-        static int load = -1;   /* DHD_VITA_ZLOAD=0: never, to tell whether the race's stripes on a console come from it */
-        if (load < 0) { const char *v = getenv("DHD_VITA_ZLOAD"); load = !v || atoi(v); }
-        kept = *depth;
-        sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, z_was_stored(kept.depthData) && load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED
-                                                                                      : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
+        /* DHD_VITA_ZLOAD: 0 never loads, 2 waits for the GPU before it does (the race's stripes on a console) */
+        static int load = -1;
+        if (load < 0) { const char *v = getenv("DHD_VITA_ZLOAD"); load = v ? atoi(v) : 1; }
+        const int again = z_was_stored(depth->depthData) && load;
+        /* tiled as the GPU has it, without vitaGL's mask bit, and far away (0: this game's Z grows towards the
+           viewer) where nothing was stored. vitaGL's own surface has the same size: whole 32 x 32 tiles of words */
+        sceGxmDepthStencilSurfaceInit(&kept, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
+                                      sceGxmDepthStencilSurfaceGetStrideInSamples(depth), depth->depthData, NULL);
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&kept, 0.0f);
+        if (again && load == 2) sceGxmFinish(context);
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, again ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&kept, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     }
     return __real_sceGxmBeginScene(context, flags, target, region, vertex, fragment, colour, depth ? &kept : NULL);

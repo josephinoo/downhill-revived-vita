@@ -121,8 +121,17 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   meshes it made before, with nothing unpacked. The title's VU thread went from 160 to 175 ms to 112 to 147, a race's
   start only from about 230 to 215: the riders' blocks change. `DHD_VITA_BLOCKS=0` turns it off, 2 compares.
 - Broken horizontal lines over a race, on the console alone, come from loading a stored Z buffer again: they are gone
-  with `DHD_VITA_ZLOAD=0`. That is a switch to find the cause, not the cure: without the load, what is drawn after a
-  shadow has no Z to test against.
+  with `DHD_VITA_ZLOAD=0`. Without the load the race's "freeride" sign was missing, because vitaGL starts a scene's Z at
+  1.0, the nearest there is for this game's Z. `gl_render.c` now gives every scene a tiled DF32 surface (no mask bit)
+  that starts at 0.0, and the sign is there with and without the load (Vita3K; the lines are not yet looked for on the
+  console with the new surface). A white light shows in the fly-by now that did not before: not explained yet.
+- The game's sound is made on a thread of its own ("sound", `sound_tick_job`), with a copy of the core's instance and
+  a stack of its own. On the console the title's game thread went from about 76 to 61 ms a picture.
+- The riders' light (VU1 1280), pose (0640) and shared set-up (1AE0) are native (`vu1_native_pass.h`), 9 to 26 times as
+  fast on a Mac as the translated blocks and with the same results in 9000 random runs (`test_pass.c`). Their lit
+  meshes take the NEON loop (`mesh_vertices_neon`). Not yet timed on the console.
+- The game thread's VU0 programs left the recompiled core (`vu0_native.c`, `host_vu0_run`): the same source, compiled
+  for ARM itself. `DHD_VITA_VU0=0` runs them in the core. Not yet timed on the console, nor compared with the core's.
 - The console showed solid things half transparent. Colours, which go up to 2, now leave the vertex shader as a
   TEXCOORD, not a COLOR (which may be held to 1). Not yet confirmed on the console.
 - Vita3K copies the range of vertices a draw names, and those of a picture's meshes overran its ring (garbage). There,

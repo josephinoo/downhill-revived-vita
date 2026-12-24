@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # arrays. The module calls their guest-safe forms (host_callback_*, host_stack_ranges_copy).
 NATIVE_ONLY = {'host_fiber_create', 'host_thread_detach', 'host_fault_guard',
                'host_heartbeat_start', 'host_stack_ranges'}
+# What the mixer calls: on the sound thread too, where the host has one (host_callback_sound).
+SOUND_THREAD = {'host_sound_open', 'host_sound_write', 'host_sound_tick', 'host_service_movie_playing',
+                'host_service_movie_audio'}
 
 
 def split_args(text):
@@ -220,6 +223,16 @@ static void enqueue(Pending *p) {
     ''' + lock_release + '''
 }
 static void post_start(void *p) { enqueue(p); }
+#ifdef __vita__
+/* The sound thread's own view of the module: the same memory and tables, another stack. */
+int vita_sound_start(void (*run)(void));  /* port/vita/host_vita.c */
+static wasm_rt_funcref_t sound_job; static struct w2c_env *sound_env; static u32 sound_stack;
+static void sound_run(void) {
+    w2c_core core=*sound_env->core;
+    *w2c_core_0x5F_stack_pointer(&core)=sound_stack;
+    ((void (*)(void *,u32))sound_job.func)(&core,0);
+}
+#endif
 static void beat_callback(void) {
     Pending *p=calloc(1,sizeof *p); if (!p) abort();
     p->env=beat_env; p->index=beat_index; p->arg=beat_ctx; enqueue(p);
@@ -251,7 +264,7 @@ static void drain_pending(void) {
         signature = ', '.join([params[0] + ' e'] + [f'{t} a{i}' for i, t in enumerate(params[1:])])
         code.append(f'{ret} {sym}({signature}) {{')
         code.append('    (void)e;')
-        if 'port_disc_validate' in names:
+        if 'port_disc_validate' in names and name not in SOUND_THREAD:
             if linux:
                 code += ['    if (reverse_have && !reverse_is_owner()) wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);',
                          '    reverse_env=e; reverse_claim();']
@@ -319,6 +332,14 @@ static void drain_pending(void) {
                      '    Start *s=malloc(sizeof *s); if (!s) return 0;',
                      '    *s=(Start){e,a0,a1};',
                      '    int id=host_fiber_create(start_callback,s); if (!id) free(s); return (u32)id;']
+        elif name == 'host_callback_sound':
+            code += ['#ifdef __vita__',
+                     '    sound_job=callback(e,a0,wasm2c_core_get_func_type(1,0,WASM_RT_I32));',
+                     '    sound_env=e; sound_stack=a1;',
+                     '    return (u32)vita_sound_start(sound_run);',
+                     '#else',
+                     '    return 0;',
+                     '#endif']
         elif name in ('host_callback_fault_guard', 'host_callback_heartbeat'):
             label, native, shape = {
                 'host_callback_fault_guard': ('fault', 'host_fault_guard', '2,1,WASM_RT_I32,WASM_RT_I32,WASM_RT_I32'),

@@ -1158,4 +1158,7 @@ int host_vu1_snapshot(uint32_t address) {
     return 1;
 }
 void host_vu1_file(uint32_t address) { ps2_vu0_vu1_file(GUEST(address)); }
+#ifndef __vita__
+int host_vu0_run(uint32_t cpu, uint32_t addr, uint32_t version) { (void)cpu; (void)addr; (void)version; return -2; }
+#endif
 #endif

@@ -185,6 +185,42 @@ void vita_thread_place(const char *name)
     prof_thread(name);
 }
 
+/* The sound's ticks (port/hle/sound.c), on the core the renderer mostly waits on, or the fourth. */
+static SceUID sound_asked = -1, sound_done = -1;
+static void (*sound_run)(void);
+static int sound_pending;   /* the game thread's alone: asked for and not waited for */
+static int sound_thread(SceSize size, void *unused)
+{
+    const int id = sceKernelGetThreadId();
+    if (sceKernelChangeThreadCpuAffinityMask(id, 0x40000 | CORE_FOURTH) < 0) sceKernelChangeThreadCpuAffinityMask(id, 0x40000);
+    host_fp_mode(HOST_FP_EE);   /* as the game's thread has it */
+    prof_thread("sound");
+    for (;;) {
+        sceKernelWaitSema(sound_asked, 1, NULL);
+        sound_run();
+        sceKernelSignalSema(sound_done, 1);
+    }
+    return 0;
+}
+int vita_sound_start(void (*run)(void))
+{
+    if (sound_asked < 0) {
+        sound_run = run;
+        sound_asked = sceKernelCreateSema("sound asked", 0, 0, 1 << 20, NULL);
+        sound_done = sceKernelCreateSema("sound done", 0, 0, 1 << 20, NULL);
+        SceUID thread = sceKernelCreateThread("sound", sound_thread, 0x10000100, 256 * 1024, 0, 0, NULL);
+        fprintf(stderr, "vita: thread sound %s\n", thread >= 0 && sceKernelStartThread(thread, 0, NULL) >= 0 ? "started" : "did not start");
+    }
+    sound_pending++;
+    sceKernelSignalSema(sound_asked, 1);
+    return 1;
+}
+void host_sound_wait(void)
+{
+    if (sound_pending) sceKernelWaitSema(sound_done, sound_pending, NULL);
+    sound_pending = 0;
+}
+
 /* The most a retail console gives a game; an overclock plugin's own setting wins over it. */
 __attribute__((constructor)) static void clocks(void)
 {

@@ -605,16 +605,21 @@ static unsigned mesh_planes_neon(const ps2_q128 *m, unsigned base, unsigned n, u
     return vget_lane_u32(all, 0);
 }
 
-/* mesh_build's vertex loop for the loops that only scale or pass the colour and
+/* mesh_build's vertex loop for the loops that scale, pass or light (1110, 13A0: the riders) the colour and
    take the batch's texture coordinates (most of a picture's vertices), whole vectors at a time: the
    Cortex-A9 pays about 20 cycles for each value that goes from NEON to a test. The same values, to
    nearest instead of toward zero. 0: a form for the general loop, which finds the reason. */
 static int mesh_vertices_neon(const MeshInput *in, const MeshProgram *prog, const ps2_q128 *m, unsigned base, unsigned n, const GsMeshHeader *h,
-                              GsMeshVertex *out, uint16_t *pool, uint8_t *join, uint8_t *below, unsigned *any_below)
+                              GsMeshVertex *out, uint16_t *pool, uint8_t *join, uint8_t *below, unsigned *any_below, uint32_t (*words)[4])
 {
     const float *scale = in->vf[31].f, *v19 = in->vf[19].f;
     const int scaled = prog->colour == MESH_COLOUR_SCALED;
-    if ((!scaled && prog->colour != MESH_COLOUR_RAW) || prog->st > MESH_ST_OFFSET || prog->ortho) return 0;
+    const int lit = prog->colour == MESH_COLOUR_LIT_D5 || prog->colour == MESH_COLOUR_LIT;
+    const float32x4_t d5 = prog->colour == MESH_COLOUR_LIT_D5 ? vld1q_f32(m[5].f) : vdupq_n_f32(1), d20 = vld1q_f32(m[20].f);
+    const float32x4_t d1015 = vsetq_lane_f32(0, vld1q_f32(m[1015].f), 3);
+    const uint32x4_t top_exponent = vdupq_n_u32(0x7F800000);
+    uint32x4_t huge = vdupq_n_u32(0);
+    if ((!scaled && !lit && prog->colour != MESH_COLOUR_RAW) || prog->st > MESH_ST_OFFSET || prog->ortho) return 0;
     if (scaled && !(scale[0] >= 0 && scale[1] >= 0 && scale[2] >= 0 && scale[3] >= 0)) return 0;
     const float32x4_t by = scaled ? vld1q_f32(scale) : vdupq_n_f32(1), top = vdupq_n_f32(255);
     const float32x4_t none = vdupq_n_f32(0), move = {v19[0], v19[1], 0, 0};
@@ -632,15 +637,28 @@ static int mesh_vertices_neon(const MeshInput *in, const MeshProgram *prog, cons
         aside = vorrq_u32(aside, vcagtq_f32(vmlaq_f32(cp, shift, cw), vmulq_f32(reach, cw)));
         const int offset = prog->st == MESH_ST_OFFSET || (prog->st == MESH_ST_OFFSET_AFTER_FIRST && k);
         float32x4_t uv = vaddq_f32(vcvtq_n_f32_s32(vld1q_s32(r[2].sw), 12), offset ? move : none);
-        const uint32x4_t rgba = vcvtq_u32_f32(vminq_f32(vmulq_f32(vcvtq_f32_u32(c), by), top));
+        uint32x4_t rgba;
+        if (lit) {   /* the general loop's sum; one past the range is left to it */
+            const float32x4_t L = vld1q_f32(m[(373 + at) & 1023].f);
+            const float32x4_t l2 = vmulq_f32(vdupq_lane_f32(vget_high_f32(L), 1), vdupq_lane_f32(vget_high_f32(L), 1));
+            const float32x4_t f = vmulq_f32(vcvtq_f32_s32(vreinterpretq_s32_u32(c)), d5);
+            const float32x4_t sum = vaddq_f32(vaddq_f32(vmulq_f32(d20, l2), d1015), vmulq_f32(f, vsetq_lane_f32(1, L, 3)));
+            huge = vorrq_u32(huge, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(sum), top_exponent), top_exponent));
+            rgba = vreinterpretq_u32_s32(vcvtq_s32_f32(vminq_f32(sum, top)));
+            vst1q_u32(words[k], rgba);
+        } else {
+            rgba = vcvtq_u32_f32(vminq_f32(vmulq_f32(vcvtq_f32_u32(c), by), top));
+            colours = vorrq_u32(colours, c);
+        }
         const uint8x8_t bytes = vmovn_u16(vcombine_u16(vmovn_u32(rgba), vdup_n_u16(0)));
-        colours = vorrq_u32(colours, c);
         joins |= w & ~0x800000u;
         join[k] = in->join[k] = w != 0;
         pool[k] = (uint16_t)at;
         vst1q_f32(&out[k].u, vreinterpretq_f32_u32(vsetq_lane_u32(0, vreinterpretq_u32_f32(uv), 3)));
         vst1_lane_u32(&out[k].rgba, vreinterpret_u32_u8(bytes), 0);
     }
+    const uint32x2_t past = vorr_u32(vget_low_u32(huge), vget_high_u32(huge));
+    if (vget_lane_u64(vreinterpret_u64_u32(past), 0)) return 0;
     if (joins || (vgetq_lane_u32(colours, 0) | vgetq_lane_u32(colours, 1) | vgetq_lane_u32(colours, 2) | vgetq_lane_u32(colours, 3)) > 255)
         return 0;
     const float bound = vgetq_lane_f32(reach, 0), nearest = vgetq_lane_f32(least, 0);
@@ -766,7 +784,7 @@ static int mesh_build(MeshInput *in)
         if (prog->backface) in->vf[6].f[0] = n & 1 ? -parity : parity;
         return 1;
     }
-    const int done = mesh_vertices_neon(in, prog, m, base, n, h, out, pool, join, below, &any_below);
+    const int done = mesh_vertices_neon(in, prog, m, base, n, h, out, pool, join, below, &any_below, words);
     if (done) memset(aside, 0, n);
     else any_below = 0;
 #else

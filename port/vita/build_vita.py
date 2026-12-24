@@ -57,7 +57,8 @@ def main():
              "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1 -DWASM_RT_SKIP_BOUNDS_CHECKS=1 -DWASM_RT_SKIP_SIGNAL_RECOVERY=1 "
              "-DWASM_RT_TRAP_HANDLER=host64_trap -DHOST64_TWO_PARTS=0 -DPS2_VU_AOT "
              + " ".join(f"-I{i}" for i in includes))
-    sources = [(p, "-O2") for p in sorted((prepared / "chunks").glob("*.c"))]
+    # the call depth is one count for all threads: the sound's and the game's would spoil it, so it is not kept
+    sources = [(p, "-O2 -UWASM_RT_STACK_DEPTH_COUNT -DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1") for p in sorted((prepared / "chunks").glob("*.c"))]
     sources += [(ROOT / u, "-O2") for u in UNITS] + [(prepared / "imports_gen.c", "-O2"), (runtime / "wasm-rt-impl.c", f"-O2 -I{ROOT}/port/vita/include")]
     cc = f"{env['VITASDK']}/bin/arm-vita-eabi-gcc"
     lines = [f"cc = {cc}", f"flags = {flags}",
@@ -69,10 +70,10 @@ def main():
         o = OUT / "obj" / ((str(source.relative_to(ROOT)) if source.is_relative_to(ROOT) else source.name).replace("/", "_") + ".o")
         objects.append(str(o))
         lines += [f"build {o}: cc {source}", f"  opt = {opt}"]
-        if source.name == "vu0_interp.c":
+        if source.name in ("vu0_interp.c", "vu0_native.c"):
             # the translated VU programs: gcc does not get through them in 7 minutes, clang does in 3
             lines += [f"  cc = {env['CLANG']}", "  opt = -O1 --target=armv7a-none-eabihf -fno-short-enums -D__vita__ "
-                      f"-isystem {env['VITASDK']}/arm-vita-eabi/include"]
+                      f"-isystem {env['VITASDK']}/arm-vita-eabi/include -idirafter {ROOT}/build/wasm"]   # vu0_aot.inc
     libs = "-Wl,--start-group " + " ".join("-l" + l for l in LIBS) + \
            " -Wl,--end-group -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lstdc++ -lm -lz"
     lines += [f"build {OUT}/game.elf: link {' '.join(objects)}", f"  libs = {libs}"]

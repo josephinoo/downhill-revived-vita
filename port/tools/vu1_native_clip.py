@@ -39,6 +39,9 @@ def generate(destination, early_flags=True):
         ('loop2dc8',0x2f00,0x2fc8),
         ('tail2dc8',0x2fc8,0x2fd8),
         ('giftail',0xff8,0x1040),
+        ('light1280',0x1280,0x12d0),
+        ('pose640',0x640,0x6c8),
+        ('setup1ae0',0x1ae0,0x1cb0),
         ('clip1',0x1948,0x1ae0),
         ('clip2',0x1cc0,0x2738),
     ]:

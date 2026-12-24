@@ -245,7 +245,7 @@ async function start(m) {
     host_ram_view: (at, offset, n) => +((offset === 0 && n === 0x02000000 && [0x08000000, 0x28000000, 0x38000000].includes(at >>> 0)) ||
       (offset === 0x00400000 && n === 0x01c00000 && [0x00400000, 0x20400000, 0x30400000].includes(at >>> 0))),
     host_mem_commit: (a, n) => +((a >>> 0) + n <= bytes.length), host_mem_reserved: (a, n) => +((a >>> 0) + n <= bytes.length),
-    host_mem_protect: (_a, _n, protection) => +(protection === 2), host_callback_fault_guard: () => 0, host_fault_guard_here: () => 0,
+    host_mem_protect: (_a, _n, protection) => +(protection === 2), host_vu0_run: () => -2, host_callback_fault_guard: () => 0, host_fault_guard_here: () => 0,
     // The disc (read only) and the memory card's files (vfs.js); other paths don't exist.
     host_file_open: (a, mode) => { const name = str(a);
       if (mode & 8) { const id = nextFile++; files.set(id, { sink: true }); return id; }
@@ -331,7 +331,7 @@ async function start(m) {
   Object.assign(impl, createNet({span, str}));
   const noops = `host_sleep_ms host_wait_wall host_dpi_aware host_callbacks_drain host_frame_registers host_frame_video host_capture_name
 host_pacing_wait host_pacing_handoff host_pacing_input host_callback_heartbeat
-host_sound_open host_sound_reset host_sound_tick host_sound_log_stack snd_host_bench
+host_sound_open host_sound_reset host_sound_tick host_sound_log_stack host_callback_sound host_sound_wait snd_host_bench
 host_service_host_init host_service_host_console_init host_service_host_settings_load host_service_host_pad_vibrate
 host_service_movie_prepare host_service_movie_start host_service_movie_audio host_service_graphics_wait host_service_graphics_shutdown
 host_service_gs_pump_messages host_service_gs_window_title host_service_gs_native_view

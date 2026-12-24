@@ -39,6 +39,15 @@ int32_t snd_gaussian_sample(const int16_t samples[4], unsigned phase)
 
 extern volatile int32_t D_004CD380[]; /* disc-read status (iop.c, finding 020) */
 
+/* On the sound thread memory is only put aside, linked through its first word, for the game's to free. */
+static int sound_away;
+static void *sound_dead;
+static void sound_free(void *p)
+{
+    if (!sound_away) free(p);
+    else if (p) { *(void **)p = sound_dead; sound_dead = p; }
+}
+
 static int trace_on(void)
 {
     static int on = -1;
@@ -897,7 +906,7 @@ void state_trace_pcm(const int16_t *samples, size_t frames) { (void)samples; (vo
 
 /* ---------------- game time ---------------- */
 
-void sound_tick(void)
+static void sound_tick_now(void)
 {
     /* 48000 * 1001 / 60000 = 4004/5 samples per vsync, exactly. */
     uint32_t due = (uint32_t)((++vsync_count * 4004) / 5) - rendered_samples;
@@ -916,6 +925,40 @@ void sound_tick(void)
     }
     snd_debug_report();
 }
+
+#ifndef SND_NO_HOST
+/* A tick on the host's sound thread, where it has one (the Vita): the ticks run there in order, and the game
+   waits for them before it touches the sound's state (sound_wait), so the sound is the same either way. The
+   thread must not use this module's malloc, stdio or environment: the first tick, which opens and reads
+   those, movies and every diagnostic stay on the game's thread. */
+static _Alignas(16) uint32_t sound_stack[16384];
+static void sound_tick_job(uint32_t unused)
+{
+    (void)unused;
+    sound_away = 1;
+    sound_tick_now();
+    sound_away = 0;
+}
+static void sound_wait(void)
+{
+    host_sound_wait();
+    while (sound_dead) { void *p = sound_dead; sound_dead = *(void **)p; free(p); }
+}
+void sound_tick(void)
+{
+    static int alone = -1;
+    if (alone < 0 && snd_debug_started)
+        alone = snd_report_path || snd_gain || snd_voice_trace || snd_wav || getenv("DHD_STATE_TRACE") || getenv("DHD_BENCH");
+    if (!alone && !host_service_movie_playing() &&
+        host_callback_sound(HOST_CALLBACK(sound_tick_job), GADDR(sound_stack + 16384)))
+        return;
+    sound_wait();
+    sound_tick_now();
+}
+#else
+static void sound_wait(void) {}
+void sound_tick(void) { sound_tick_now(); }
+#endif
 
 uint64_t snd_test_position(void) { return rendered_samples; }
 int snd_test_active_voices(void)
@@ -1030,10 +1073,10 @@ static void stream_clear(Stream *s)
     Stream *node = s->queue;
     while (node) {
         Stream *next = node->queue;
-        free(node->owned[0]); free(node->owned[1]); free(node); node = next;
+        sound_free(node->owned[0]); sound_free(node->owned[1]); sound_free(node); node = next;
     }
-    free(s->owned[0]);
-    free(s->owned[1]);
+    sound_free(s->owned[0]);
+    sound_free(s->owned[1]);
     memset(s, 0, sizeof *s);
 }
 
@@ -1157,8 +1200,8 @@ static int stream_next(Stream *s)
     uint32_t fraction = s->frac;
     if (!node) return 0;
     remaining = node->queue; tail = s->tail;
-    free(s->owned[0]); free(s->owned[1]);
-    *s = *node; free(node);
+    sound_free(s->owned[0]); sound_free(s->owned[1]);
+    *s = *node; sound_free(node);
     s->handle = handle; s->group = group; s->paused = paused;
     s->env = envelope; /* queued data continues on the same keyed voices */
     s->frac = fraction;
@@ -1657,6 +1700,7 @@ static uint32_t exec_cmd(int cmd, const uint8_t *p, int len)
 
 void sound_rpc(int fno, void *send, int ssize, void *recv, int rsize)
 {
+    sound_wait();
     if (recv && rsize > 0)
         memset(recv, 0, (size_t)rsize);
     if (fno == 0x4D && ssize >= 4) { /* batched queue (func_00202388) */
@@ -1696,6 +1740,7 @@ void sound_rpc(int fno, void *send, int ssize, void *recv, int rsize)
 
 void sound_rpc2(int fno, void *send, int ssize, void *recv, int rsize)
 {
+    sound_wait();
     if (recv && rsize > 0)
         memset(recv, 0, (size_t)rsize);
     if (fno == 3 && ssize >= 8) { /* load bank by LSN (func_00201718) */
