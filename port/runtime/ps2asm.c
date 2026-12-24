@@ -34,6 +34,19 @@ void (*ps2_mmio_write)(uintptr_t address, uint64_t value, unsigned size);
 void (*ps2_graphics_sync)(void);
 void (*ps2_intc_read)(void);
 
+#ifdef PS2_VITA_ARM
+__attribute__((noinline)) uintptr_t ps2_vita_io_address(uintptr_t address)
+{
+    if (ps2_graphics_sync && PS2_FENCED(address)) ps2_graphics_sync();
+    return address;
+}
+__attribute__((noinline)) uintptr_t ps2_vita_io_load(uintptr_t address)
+{
+    if (address == PS2_INTC_STAT && ps2_intc_read) ps2_intc_read();
+    return ps2_vita_io_address(address);
+}
+#endif
+
 void ps2_store32(uintptr_t address, uint32_t value)
 {
     address = ps2_memory_address(address);

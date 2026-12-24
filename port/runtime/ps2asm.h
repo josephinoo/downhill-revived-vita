@@ -53,7 +53,7 @@ extern void (*ps2_graphics_sync)(void);
    builds pass host pointers. */
 static inline uintptr_t ps2_ram_canonical(uintptr_t address)
 {
-#if defined(__wasm__)
+#if defined(__wasm__) && !defined(PS2_VITA_ARM)  /* the Vita's page table has these views (guest_memory_vita.c) */
     /* one bit test for the two 32-MiB windows (0 and 28) that hold these views */
     if (__builtin_expect((0x10000001ull >> ((address >> 25) & 63)) & 1, 0)) {
         if (address - 0x00400000u < 0x01c00000u) return address + 0x08000000u;
@@ -62,9 +62,20 @@ static inline uintptr_t ps2_ram_canonical(uintptr_t address)
 #endif
     return address;
 }
+/* PS2_VITA_ARM (port/vita/build_arm.py): the core's units compiled straight to ARM. A test inlined at every access
+   made a function of the game 15 times its PS2 size, several times the console's 32 KiB instruction cache: here it
+   is one compare, and what it finds is out of line (ps2asm.c). */
+#ifdef PS2_VITA_ARM
+#define PS2_VITA_IO(address) __builtin_expect((uint32_t)(address) - 0x10000000u < 0x04000000u, 0)
+uintptr_t ps2_vita_io_address(uintptr_t address);
+uintptr_t ps2_vita_io_load(uintptr_t address);
+#endif
 /* Fence mapped VU1/VIF1/GS state before the EE reads or changes it. */
 static inline uintptr_t ps2_memory_address(uintptr_t address)
 {
+#ifdef PS2_VITA_ARM
+    return PS2_VITA_IO(address) ? ps2_vita_io_address(address) : address;
+#endif
     /* Every fenced range lies in [0x10000000, 0x12001100); one test rejects
        the RAM and mirror addresses that make up nearly every access. */
     if (address < 0x10000000u || address >= 0x12001100u)
@@ -77,6 +88,11 @@ static inline uintptr_t ps2_memory_address(uintptr_t address)
         ps2_graphics_sync();
     return address;
 }
+#ifdef PS2_VITA_ARM
+#define PS2_FENCED(a) (((a) >= 0x11008000 && (a) < 0x11010000) || ((a) >= 0x10003C00 && (a) < 0x10004000) || \
+                       ((a) >= 0x10005000 && (a) < 0x10005010) || ((a) >= 0x10003000 && (a) < 0x10003030) || \
+                       ((a) >= 0x12001000 && (a) < 0x12001100))
+#endif
 /* INTC_STAT (0x1000F000) holds the EE's pending interrupt causes. The game reads it only to wait
    for VBLANK_START (func_0025AB70, func_0025AC00: sceGsSyncV), so a read lets the kernel run
    time up to the vblank first. */

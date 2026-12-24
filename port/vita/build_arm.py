@@ -31,7 +31,8 @@ def plain(name):
 
 
 def table(prepared):
-    lines, tables = [], {}
+    # ps2asm.c's own for these units (PS2_VITA_ARM): the core, compiled without them, has none
+    lines, tables = ["f ps2_vita_io_address ii", "f ps2_vita_io_load ii"], {}
     for name, kind in (("chunks/core-impl.h", "core"), ("core.h", "env")):
         for ret, f, args in re.findall(rf"^(\w+) w2c_{kind}_(\w+)\(([^)]*)\);", (prepared / name).read_text(), re.M):
             lines.append(f"{'f' if kind == 'core' else 'e'} {plain(f)} {signature(ret, args)}")
@@ -103,7 +104,7 @@ def linked(source):
 
 def units():
     front = ["-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes"]
-    base = [f for f in wasm.BASE if f != "-c"] + front
+    base = [f for f in wasm.BASE if f != "-c"] + front + ["-DPS2_VITA_ARM"] + ["-DPS2_VITA_EXACT"] * bool(os.environ.get("DHD_ARM_EXACT"))
     game = ["-I", wasm.PORT_OUT + "/include", "-I", wasm.INC_OUT, "-I", str(ROOT / "include"), "-I", wasm.SHIM, "-DPS2_ASM_DIRECT",
             "-include", str(OUT / "float/ee_native_float_shim.h")]
     for p in sorted(pathlib.Path(wasm.SRC_OUT).rglob("*.c*")):
@@ -171,7 +172,8 @@ def main():
     prepared = next(p for p in sorted(ROOT.glob("build/host64-*")) if (p / "chunks").is_dir())
     TABLE = "\n".join(table(prepared)) + "\n"
     source = pathlib.Path(__file__).with_name("arm_pass.cpp")
-    key = hashlib.sha256(b"".join([pathlib.Path(__file__).read_bytes(), source.read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes()])).hexdigest()
+    key = hashlib.sha256(b"".join([pathlib.Path(__file__).read_bytes(), source.read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
+                                   *(p.read_bytes() for p in sorted((pathlib.Path(wasm.PORT_OUT) / "runtime").glob("ps2asm*.[ch]")) + [pathlib.Path(wasm.PORT_OUT) / "runtime/recomp.h"])])).hexdigest()
     if (OUT / "key").exists() and (OUT / "key").read_text() == key:
         print("arm: up to date")
         return

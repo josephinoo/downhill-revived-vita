@@ -67,7 +67,7 @@ def main():
              "rule cc", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out", "  depfile = $out.d", "  deps = gcc",
              # the core's recompiled functions give way to the ones compiled straight to ARM (build_arm.py)
              "rule chunk", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out && $objcopy --weaken $out", "  depfile = $out.d", "  deps = gcc",
-             "rule link", "  command = $cc -Wl,-q,--gc-sections,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,-Map=$out.map @$out.rsp -o $out",
+             "rule link", "  command = $cc -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,-Map=$out.map @$out.rsp -o $out",
              "  rspfile = $out.rsp", "  rspfile_content = $in $libs"]
     objects = []
     for source, opt in sources:
@@ -81,7 +81,12 @@ def main():
     objects += (arm / "objects.txt").read_text().split()
     libs = "-Wl,--start-group " + " ".join("-l" + l for l in LIBS) + \
            " -Wl,--end-group -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lstdc++ -lm -lz"
-    lines += [f"build {OUT}/game.elf: link {' '.join(objects)}", f"  libs = {libs}"]
+    # the functions a race runs, side by side: they were spread over 16 MB of code, on 693 of its 4 KiB pages. The
+    # list is from the console's own profile (DHD_VITA_PROF=1), the busiest first
+    order = OUT / "order.ld"
+    names = (ROOT / "port/vita/hot_functions.txt").read_text().split()
+    order.write_text(".text : {\n" + "".join(f"  *(.text.{n})\n" for n in names) + "}\n")
+    lines += [f"build {OUT}/game.elf: link {' '.join(objects)} | {order}", f"  libs = {libs}", f"  order = {order}"]
     (OUT / "build.ninja").write_text("\n".join(lines) + "\n")
     subprocess.run(["ninja", "-C", str(OUT), *sys.argv[1:]], check=True)
     pack(f"{env['VITASDK']}/bin/")

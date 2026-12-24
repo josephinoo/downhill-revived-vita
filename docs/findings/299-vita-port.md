@@ -187,6 +187,12 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   moves, which stall a Cortex-A9) and on clearing a 1.4 KB structure each call. The game's executable has no `cfc2` of
   those flags and its 17 VU0 programs read only what they just set, so the Vita leaves the rest out
   (`PS2_VU0_NO_STICKY`; `port/vita/test_vu0_flags.py`). State traces differ from other builds in those bits.
+- The game's code was 9 to 19 times its PS2 size on the console, whose instruction cache is 32 KiB: every access
+  carried the browser build's address tests and every float operation its exactness steps. The console's page table and
+  FPU do both already, so `PS2_VITA_ARM` leaves one compare per access: the busiest functions are 2.2 to 2.7 times
+  smaller, the program 1 MB. In a race the game thread's samples were on 693 pages of 4 KiB spread over 16 MB;
+  `port/vita/hot_functions.txt` (the console's own profile) now puts the busy functions side by side, an idea from
+  NFSCVita (GPL-3, no code taken). Runs in Vita3K; its gain on the console is not measured yet.
 
 ## Result
 

@@ -20,6 +20,9 @@
    [0x10000000, 0x12001100), the only addresses where it does more than ps2_ram_canonical. */
 static inline uintptr_t rc_load_address(uintptr_t address)
 {
+#ifdef PS2_VITA_ARM
+    return PS2_VITA_IO(address) ? ps2_vita_io_load(address) : address;
+#endif
     if (__builtin_expect((uint32_t)address - 0x10000000u < 0x02001100u, 0))
         return ps2_load_address(address);
     return ps2_ram_canonical(address);
@@ -55,23 +58,28 @@ static inline int32_t rc_opaque32(int32_t x) { __asm__("" : "+r"(x)); return x; 
 /* ps2_store32/64/128 without the call where they are only the store: outside
    [0x10000000, 0x13000000) nothing is fenced and nothing is MMIO, and ps2_memory_address is
    ps2_ram_canonical (SP14's fold of the low view and the 0x38 mirror). */
+#ifdef PS2_VITA_ARM
+#define RC_IO PS2_VITA_IO
+#else
+#define RC_IO(address) __builtin_expect((uint32_t)(address) - 0x10000000u < 0x03000000u, 0)
+#endif
 static inline void rc_store32(uintptr_t address, uint32_t value)
 {
-    if (__builtin_expect((uint32_t)address - 0x10000000u < 0x03000000u, 0))
+    if (RC_IO(address))
         ps2_store32(address, value);
     else
         *(volatile uint32_t *)ps2_ram_canonical(address) = value;
 }
 static inline void rc_store64(uintptr_t address, uint64_t value)
 {
-    if (__builtin_expect((uint32_t)address - 0x10000000u < 0x03000000u, 0))
+    if (RC_IO(address))
         ps2_store64(address, value);
     else
         *(volatile uint64_t *)ps2_ram_canonical(address) = value;
 }
 static inline void rc_store128(uintptr_t address, const ps2_q128 *value)
 {
-    if (__builtin_expect((uint32_t)address - 0x10000000u < 0x03000000u, 0))
+    if (RC_IO(address))
         ps2_store128(address, value);
     else
         __builtin_memcpy((void *)ps2_ram_canonical(address), value, 16);
@@ -86,12 +94,18 @@ static inline void rc_store128(uintptr_t address, const ps2_q128 *value)
      ps2_float_input turns into the largest magnitude of its sign, as ps2_float_result does;
      a denormal result is flushed by FTZ or by ps2_float_input, as after (float).
    No promote/demote pair per operation (wasm2c's NaN checks; the browser's helper calls). */
+#if defined(PS2_VITA_ARM) && !defined(PS2_VITA_EXACT)  /* the console's FPU as it is, as build_arm.py's float_shim */
+static inline float rc_float_mul(float a, float b) { return a * b; }
+static inline float rc_ee_add(float a, float b) { return a + b; }
+static inline float rc_ee_sub(float a, float b) { return a - b; }
+#else
 static inline float rc_float_mul(float a, float b)
 { return ps2_float_input(ps2_float_input(a) * ps2_float_input(b)); }
 static inline float rc_ee_add(float a, float b)
 { ps2_ee_align(&a, &b); return ps2_float_input(ps2_float_input(a) + ps2_float_input(b)); }
 static inline float rc_ee_sub(float a, float b)
 { ps2_ee_align(&a, &b); return ps2_float_input(ps2_float_input(a) - ps2_float_input(b)); }
+#endif
 
 /* The call stack of recompiled code (sp = $29): set up on the first entry from C. */
 void ps2_recomp_enter(void);
