@@ -37,7 +37,8 @@ typedef struct View {
     uint32_t x, y, w, h;
     uint8_t look, wrap_u, wrap_v, linear;   /* wrap_*: 0 repeat, 1 clamp */
 } View;
-struct DhdrTexture { int references; uint32_t w, h; View *views; uint32_t pixels[]; };
+/* A picture of at most 256 colours keeps a byte a pixel after its palette (nearly all of the game's), another its pixels. */
+struct DhdrTexture { int references, indexed; uint32_t w, h; View *views; uint32_t pixels[]; };
 typedef struct Surface { GLuint texture, frame, colour; uint32_t w, h, scale, depth; } Surface;   /* colour: what a Z surface's frame draws into */
 struct DhdrNative { Surface surface[SURFACES]; int display; uint32_t shown[12]; GLuint movie; uint32_t movie_w, movie_h; };
 struct DhdrSurface { int unused; };
@@ -302,12 +303,40 @@ void dhdr_picture(float b, float c, float s, float g) { (void)b; (void)c; (void)
 static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;
 static View *dead;   /* released textures' views, for the render thread to delete */
 
+/* rgba as at most 256 colours and a byte a pixel in out (its palette first); 0 when it has more. */
+static int index_colours(const uint32_t *rgba, size_t count, uint32_t *out)
+{
+    uint8_t *const at = (uint8_t *)(out + 256);
+    uint16_t slots[1024] = {0};   /* a colour's number + 1, by its hash */
+    unsigned colours = 0, number = 0;
+    for (size_t i = 0; i < count; i++) {
+        const uint32_t p = rgba[i];
+        if (!i || p != rgba[i - 1]) {
+            unsigned s = p * 0x9E3779B1u >> 22;
+            while (slots[s] && out[slots[s] - 1] != p) s = (s + 1) & 1023;
+            if (!slots[s]) {
+                if (colours == 256) return 0;
+                out[colours] = p;
+                slots[s] = (uint16_t)++colours;
+            }
+            number = slots[s] - 1u;
+        }
+        at[i] = (uint8_t)number;
+    }
+    while (colours < 256) out[colours++] = 0;
+    return 1;
+}
+
 DhdrTexture *dhdr_texture_create(const uint32_t *rgba, uint32_t w, uint32_t h)
 {
-    DhdrTexture *t = w && h && w <= 4096 && h <= 4096 ? malloc(sizeof *t + (size_t)w * h * 4) : NULL;
-    if (!t) { dhdr_memory_report("texture", (uint64_t)w * h * 4); return NULL; }
+    const size_t count = (size_t)w * h;
+    DhdrTexture *t = count && w <= 4096 && h <= 4096 ? malloc(sizeof *t + 1024 + count) : NULL;
+    if (t && !(t->indexed = index_colours(rgba, count, t->pixels))) {
+        free(t);
+        if ((t = malloc(sizeof *t + count * 4))) { t->indexed = 0; memcpy(t->pixels, rgba, count * 4); }
+    }
+    if (!t) { dhdr_memory_report("texture", (uint64_t)count * 4); return NULL; }
     t->references = 1; t->w = w; t->h = h; t->views = NULL;
-    memcpy(t->pixels, rgba, (size_t)w * h * 4);
     return t;
 }
 DhdrTexture *dhdr_replace_create(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t levels)
@@ -352,20 +381,32 @@ static void bind_view(DhdrTexture *t, const View *want)
         v->wrap_u = 255;
         glGenTextures(1, &v->name);
         glBindTexture(GL_TEXTURE_2D, v->name);
-        const uint32_t *pixels = t->pixels;
+        const void *pixels = t->pixels;
         uint32_t *made = NULL;
+        const size_t size = t->indexed ? 1024 + (size_t)v->w * v->h : (size_t)v->w * v->h * 4;
         if (v->look != LOOK_PLAIN || v->w != t->w || v->h != t->h) {
-            if (!(made = malloc((size_t)v->w * v->h * 4))) { dhdr_memory_report("texture view", (uint64_t)v->w * v->h * 4); }
-            else {
+            if (!(made = malloc(size))) {
+                dhdr_memory_report("texture view", size);
+                glDeleteTextures(1, &v->name);
+                free(v);
+                glBindTexture(GL_TEXTURE_2D, white);
+                return;
+            } else {
+                const uint32_t each = t->indexed ? 1 : 4;
+                const uint8_t *from = (const uint8_t *)(t->pixels + (t->indexed ? 256 : 0));
+                uint8_t *to = (uint8_t *)(made + (t->indexed ? 256 : 0));
+                if (t->indexed) memcpy(made, t->pixels, 1024);
                 for (uint32_t y = 0; y < v->h; y++)
-                    for (uint32_t x = 0; x < v->w; x++) {
-                        uint32_t p = t->pixels[(y + v->y) * t->w + x + v->x];
-                        made[y * v->w + x] = v->look == LOOK_OPAQUE ? p | 0xFF000000u : v->look == LOOK_ALPHA ? (p >> 24) * 0x01010101u : p;
-                    }
+                    memcpy(to + (size_t)y * v->w * each, from + ((size_t)(y + v->y) * t->w + v->x) * each, (size_t)v->w * each);
+                const size_t colours = t->indexed ? 256 : (size_t)v->w * v->h;
+                if (v->look == LOOK_OPAQUE) for (size_t i = 0; i < colours; i++) made[i] |= 0xFF000000u;
+                else if (v->look == LOOK_ALPHA) for (size_t i = 0; i < colours; i++) made[i] = (made[i] >> 24) * 0x01010101u;
                 pixels = made;
             }
         }
-        upload(pixels, v->w, v->h);
+        if (t->indexed)
+            glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_PALETTE8_RGBA8_OES, v->w, v->h, 0, 1024 + v->w * v->h, pixels);
+        else upload(pixels, v->w, v->h);
         free(made);
         v->next = t->views;
         t->views = v;

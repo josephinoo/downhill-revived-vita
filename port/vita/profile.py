@@ -25,7 +25,7 @@ for thread, both in sorted(threads.items()):
     total, one = sum(both.values()), collections.Counter()
     for (f, _), n in both.items():
         one[f] += n
-    print(f"thread {thread}: {total} samples")
+    print(f"thread {thread & 255} in {'a race' if thread & 256 else 'the menus'}: {total} samples")
     for f, n in one.most_common(lines):
         callers = sorted(((m, c) for (g, c), m in both.items() if g == f and c != f), reverse=True)[:3]
         print(f"  {100 * n / total:5.1f}% {f}   <- " + ", ".join(f"{c} {100 * m / total:.1f}" for m, c in callers))

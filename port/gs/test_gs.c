@@ -38,6 +38,14 @@ static void swizzles(void)
             random = random * 1664525u + 1013904223u;
             unsigned bp = random & 16383, stride = random >> 16 & 63;
             unsigned x0 = random >> 5 & 1023, y0 = random >> 15 & 1023;
+            if (trial < 16) {   /* the whole rectangle at once reads what each pixel does */
+                static uint32_t rect[300 * 270];
+                unsigned w = 1 + (random >> 7) % 300, h = 1 + (random >> 11) % 270, wrong = 0;
+                gs_image_rect(gs.vram, psm, bp, stride, w, h, rect);
+                for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++)
+                    wrong += rect[y * w + x] != gs_image_pixel(gs.vram, psm, bp, stride, x, y);
+                CHECK(!wrong);
+            }
             unsigned x1 = x0 + 255, y1 = y0 + 255;
             gs_mark_pages(pages, psm, bp, stride, x0,y0,x1,y1);
             for (unsigned y = y0; y <= y1; y += 17) for (unsigned x = x0; x <= x1; x += 17) {

@@ -136,6 +136,8 @@ size_t gs_defer_read_image(Gs *g, void *destination, size_t bytes);
 int gs_reads_pending(const Gs *g);
 void gs_settle_reads(Gs *g);
 uint32_t gs_image_pixel(const uint32_t *vram, unsigned psm, unsigned bp, unsigned bw, unsigned x, unsigned y);
+/* gs_image_pixel of every pixel of the w x h at 0, 0 (w at most 2048), a row after the other. */
+void gs_image_rect(const uint32_t *vram, unsigned psm, unsigned bp, unsigned bw, unsigned w, unsigned h, uint32_t *out);
 int gs_xgkick(Gs *g, const uint32_t *memory, unsigned qword);
 /* A translated VU1 mesh batch from the GS queue (GS_PATH_MESH; gs_mesh.h): its A+D texture writes
    and PRIM (unless a shadow batch's own packet made them), then the backend's mesh hook. */

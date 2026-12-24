@@ -92,6 +92,31 @@ uint32_t gs_image_pixel(const uint32_t *vram, unsigned psm, unsigned bp, unsigne
     return (vram[a >> 5] >> (a & 31)) & (bits == 32 ? UINT32_MAX : (1u << bits) - 1);
 }
 
+void gs_image_rect(const uint32_t *vram, unsigned psm, unsigned bp, unsigned bw, unsigned w, unsigned h, uint32_t *out)
+{
+    if ((psm & 0x30) == 0x30) {  /* Z's XOR comes after the base: not a column's part and a row's */
+        for (unsigned y = 0; y < h; y++)
+            for (unsigned x = 0; x < w; x++) *out++ = gs_image_pixel(vram, psm, bp, bw, x, y);
+        return;
+    }
+    /* Inside a page a pixel's address is its column's bits ^ its row's (pixel_address): one page's
+       columns and each row's start are all there is to work out. */
+    const unsigned page_w = psm == GS_PSMT8 || psm == GS_PSMT4 ? 128 : 64, bits = gs_bits_per_pixel(psm);
+    const uint32_t mask = bits == 32 ? UINT32_MAX : (1u << bits) - 1, wrap = GS_VRAM_SIZE * 8 - 1;
+    const unsigned page_h = psm == GS_PSMT8 ? 64 : psm == GS_PSMT4 ? 128 : (psm & 7) == 2 ? 64 : 32;
+    uint32_t column[128];
+    for (unsigned x = 0; x < page_w; x++) column[x] = pixel_address(psm, 0, bw, x, 0);
+    for (unsigned y = 0; y < h; y++) {
+        const uint32_t row = pixel_address(psm, 0, bw, 0, y % page_h) ^ column[0];
+        uint32_t page = (bp + y / page_h * (bw * 64 / page_w) * 32) * 2048;
+        for (unsigned x = 0; x < w; x += page_w, page += 32 * 2048)
+            for (unsigned i = 0, n = w - x < page_w ? w - x : page_w; i < n; i++) {
+                const uint32_t a = (page + (column[i] ^ row)) & wrap;
+                *out++ = (vram[a >> 5] >> (a & 31)) & mask;
+            }
+    }
+}
+
 uint32_t gs_read_pixel(const Gs *g, unsigned psm, unsigned bp, unsigned bw, unsigned x, unsigned y)
 {
     return gs_image_pixel(g->vram, psm, bp, bw, x, y);

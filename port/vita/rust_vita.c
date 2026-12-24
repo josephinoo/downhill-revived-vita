@@ -22,7 +22,7 @@ __attribute__((constructor)) static void settings_first(void)
         {"DHD_WINDOW_WIDTH", "960"}, {"DHD_WINDOW_HEIGHT", "544"}, {"DHD_WIDESCREEN", "960:544"}, {"DHD_ASPECT", "wide"}, {"DHD_FPS", "30"},
         /* what a phone's Performance Mode leaves out, but the particles; the flare would also need the Z read back */
         {"DHD_SKIP_MOVIES", "1"}, {"DHD_SHADOWS", "0"}, {"DHD_LENS_FLARE", "0"}, {"DHD_DISCORD", "0"},
-        {"DHD_FONT", "original"}, {"DHD_NATIVE_TEXTURE_MB", "40"},   /* of the C heap's 160 (host_vita.c) */
+        {"DHD_FONT", "original"}, {"DHD_NATIVE_TEXTURE_MB", "128"},   /* counted at 4 bytes a pixel; nearly all take one (gl_render.c) */
         {"SDL_THREAD_STACK_SIZE", "1048576"},   /* SDL gives a Vita thread 64 KiB: too little for the VU and vitaGL */
     };
     FILE *f = fopen(DATA "/vita.txt", "r");

@@ -1,5 +1,5 @@
 /* DHD_VITA_PROF=1, included by host_vita.c: where each named thread is about 500 times a second (its pc and lr) in
-   prof.bin as {thread, pc, lr}, which port/vita/profile.py reads. A console may end the game for asking: prof-try is there
+   prof.bin as {thread (+ 256 in a race), pc, lr}, which port/vita/profile.py reads. A console may end the game for asking: prof-try is there
    while it is not known, and a start that finds it does not ask again. (The ARM counters of psp2/perf.h did end it.) */
 int sceKernelGetThreadContextForVM(SceUID thread, void *cpu, void *vfp);
 int sceKernelSuspendThreadForVM(SceUID thread);
@@ -37,15 +37,16 @@ static int prof_works(void)
     sceKernelChangeThreadPriority(id, 191);   /* it goes on spinning, below everything */
     return s >= 0 && g >= 0 && r >= 0 && near;
 }
+extern int perf_log_riding(void);   /* perf_log.c */
 static int prof_run(SceSize size, void *unused)
 {
     (void)size; (void)unused;
     static uint32_t samples[PROF_SAMPLES][3];
+    while (__atomic_load_n(&prof_count, __ATOMIC_ACQUIRE) < PROF_THREADS) sceKernelDelayThread(100000);
+    sceKernelDelayThread(12000000);   /* the game's start is not disturbed */
     SceUID mark = sceIoOpen(DATA "/prof-try", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL, 0666);
     if (mark < 0) { fprintf(stderr, "vita prof: the last try ended the game (delete prof-try to try again)\n"); return 0; }
     sceIoClose(mark);
-    while (__atomic_load_n(&prof_count, __ATOMIC_ACQUIRE) < PROF_THREADS) sceKernelDelayThread(100000);
-    sceKernelDelayThread(12000000);   /* the game's start is not disturbed */
     const int works = prof_works();
     if (!works) sceIoRemove(DATA "/prof-try");
     fprintf(stderr, "vita prof: %s\n", works ? "sampling" : "the system does not say");
@@ -58,7 +59,7 @@ static int prof_run(SceSize size, void *unused)
         sceKernelDelayThread(1500);
         const int threads = __atomic_load_n(&prof_count, __ATOMIC_ACQUIRE);
         for (int i = 0; i < threads; i++)
-            if (prof_look(prof[i].id, &samples[n][1])) { samples[n][0] = i; if (++n == PROF_SAMPLES) {
+            if (prof_look(prof[i].id, &samples[n][1])) { samples[n][0] = i | (perf_log_riding() ? 256 : 0); if (++n == PROF_SAMPLES) {
                 sceIoWrite(file, samples, sizeof samples); n = 0;
                 if (++blocks == 3 && kernel_vsync_count > fields + 8) sceIoRemove(DATA "/prof-try");   /* the game goes on under it */
             } }

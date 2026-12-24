@@ -763,11 +763,10 @@ static uint32_t *native_decode_pixels(Native *n, Gs *g, uint64_t tex0, unsigned 
     int indexed = psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H || psm == GS_PSMT4HL || psm == GS_PSMT4HH;
     if (indexed) memcpy(palette, native_palette(n, g, tex0, 1), sizeof palette);
     if (!tbw) tbw = 1;
-    for (unsigned y = 0; y < h; y++)
-        for (unsigned x = 0; x < w; x++) {
-            uint32_t v = gs_image_pixel(g->vram, psm, tbp, tbw, x, y);
-            pixels[y * w + x] = indexed ? palette[v & 255] : gs_color(v, psm, g->reg[GS_TEXA]);
-        }
+    gs_image_rect(g->vram, psm, tbp, tbw, w, h, pixels);
+    const size_t count = (size_t)w * h;
+    if (indexed) for (size_t i = 0; i < count; i++) pixels[i] = palette[pixels[i] & 255];
+    else for (size_t i = 0; i < count; i++) pixels[i] = gs_color(pixels[i], psm, g->reg[GS_TEXA]);
     return pixels;
 }
 

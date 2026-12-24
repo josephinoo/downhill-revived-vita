@@ -178,6 +178,11 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   rider's shadow was drawn, the rider was gone. `gl_render.c` wraps `sceGxmBeginScene` to ask for both.
 - A command joins batches from all over a picture, so its vertices' range can pass 65536: only those it
   uses are copied.
+- Part of the track fell from 6 to 2.5 fps on the console: its textures passed the 40 MiB budget, so about 27 were
+  freed and decoded again every picture, 370 ms on the GS thread. Decoding now works out a page's columns once
+  (`gs_image_rect`), and a picture of at most 256 colours takes a byte a pixel in both memories (`gl_render.c`).
+- `DHD_VU1_PROFILE` reads the clock around every VU1 program: on the console that alone slows the VU thread. Its
+  numbers rank the programs; the frame rate of such a run says nothing.
 
 ## Result
 

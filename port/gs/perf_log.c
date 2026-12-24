@@ -110,6 +110,7 @@ void perf_window(int front, double hz)
 }
 
 void perf_field(int ride) { SDL_SetAtomicInt(&riding, ride != 0); }
+int perf_log_riding(void) { return SDL_GetAtomicInt(&riding); }   /* the Vita's profiler (port/vita/profile.inc) */
 
 /* ---- the counters, once a segment (at most a second) ---- */
 

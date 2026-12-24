@@ -61,7 +61,7 @@ def main():
              + " ".join(f"-I{i}" for i in includes))
     # the call depth is one count for all threads: the sound's and the game's would spoil it, so it is not kept
     sources = [(p, "-O2 -UWASM_RT_STACK_DEPTH_COUNT -DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1") for p in sorted((prepared / "chunks").glob("*.c"))]
-    sources += [(ROOT / u, "-O2") for u in UNITS] + [(prepared / "imports_gen.c", "-O2"), (arm / "arm_tables.c", "-O2"), (runtime / "wasm-rt-impl.c", f"-O2 -I{ROOT}/port/vita/include")]
+    sources += [(ROOT / u, "-O2") for u in UNITS] + [(prepared / "imports_gen.c", f"-O2 -include {ROOT}/port/vita/thread_self.h"), (arm / "arm_tables.c", "-O2"), (runtime / "wasm-rt-impl.c", f"-O2 -I{ROOT}/port/vita/include")]
     cc = f"{env['VITASDK']}/bin/arm-vita-eabi-gcc"
     lines = [f"cc = {cc}", f"objcopy = {env['VITASDK']}/bin/arm-vita-eabi-objcopy", f"flags = {flags}",
              "rule cc", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out", "  depfile = $out.d", "  deps = gcc",
