@@ -88,6 +88,16 @@ static void timing(void)
             (spent[4] - before[4]) / 1e3 / pictures, (spent[5] - before[5]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
             (unsigned)counts.draws, (unsigned)(mallinfo().uordblks >> 20), (unsigned)((vglMemTotal(VGL_MEM_ALL) - vglMemFree(VGL_MEM_ALL)) >> 20),
             (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20), mhz[0], mhz[1], mhz[2], mhz[3]);
+    /* DHD_VITA_TRY=1: the three ways to build the meshes in turn, one a line, to compare them on a console */
+    extern unsigned vita_mesh_jobs;
+    static const unsigned ways[3] = {0, 16, 128};
+    static unsigned way;
+    static int tries = -1;
+    if (tries < 0) tries = getenv("DHD_VITA_TRY") != NULL;
+    if (tries) {
+        say("vita try: that was with %u mesh jobs", vita_mesh_jobs);
+        vita_mesh_jobs = ways[way++ % 3];
+    }
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     since = now;

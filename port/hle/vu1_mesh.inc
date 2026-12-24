@@ -418,6 +418,15 @@ static void mesh_environment(const ps2_q128 *m, float env[3][2])
 
    Each value is made in the VU's order and rounding (mesh_before sets the mode), so the fans are
    the program's own: DHD_NATIVE_VU1_CHECK compares them bit for bit with its kicks. */
+/* The Vita's build clears every local array first (-ftrivial-auto-var-init): 3 KB a batch and 1 KB a
+   clipped triangle, for arrays that are written before they are read. */
+#ifdef __vita__
+#define MESH_NOT_CLEARED __attribute__((uninitialized))
+extern unsigned vita_mesh_jobs;   /* mesh_jobs.inc */
+#else
+#define MESH_NOT_CLEARED
+#endif
+
 typedef struct { float p[4], c[4], t[4]; } MeshClipVertex;   /* pool position, colour, (u, v, 1) or the normal */
 
 static inline uint32_t mesh_bits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
@@ -521,7 +530,7 @@ static int mesh_clip_triangle(const ps2_q128 *m, const MeshProgram *prog, const 
     mesh_transform(cp[2], &m[27], pc);
     if (mesh_clip_flags(cp[0], cp[0][3]) & mesh_clip_flags(cp[1], cp[1][3]) & mesh_clip_flags(cp[2], cp[2][3]) & 0x2F)
         return 0;
-    MeshClipVertex work[2][GS_MESH_FAN_VERTICES];
+    MeshClipVertex work[2][GS_MESH_FAN_VERTICES] MESH_NOT_CLEARED;
     for (unsigned i = 0; i < 3; i++) {
         const GsMeshVertex *v = &out[at[i]];
         MeshClipVertex *o = &work[0][i];
@@ -547,7 +556,7 @@ static int mesh_clip_triangle(const ps2_q128 *m, const MeshProgram *prog, const 
 #ifdef __arm__
 #include <arm_neon.h>
 /* The Vita (finding 299): the strip's clip-space positions in out[]; 1 when the whole batch is beside the
-   picture (a fifth to a half of a scene's batches are) and in front of the near bound, so nothing of it is drawn.
+   picture (a fifth to a half of a scene's batches are) and in front of the near bound, so nothing of it is drawn; 2 when a vertex is behind that bound.
    shortcut: the views are all centred on 2048 and at most 640 x 224 (as every target of a menu and a race is),
    read the draw's own scissor when one is not. */
 static int mesh_positions_neon(const MeshInput *in, const ps2_q128 *m, unsigned base, unsigned n, const float clip[4], GsMeshVertex *out)
@@ -563,12 +572,38 @@ static int mesh_positions_neon(const MeshInput *in, const ps2_q128 *m, unsigned 
         cp = vmlaq_lane_f32(cp, c1, vget_low_f32(p), 1);
         cp = vmlaq_lane_f32(cp, c2, vget_high_f32(p), 0);
         vst1q_f32(&out[k].x, cp);
-        above = vandq_u32(above, vcgtq_f32(cp, vmulq_lane_f32(high, vget_high_f32(cp), 1)));
-        under = vandq_u32(under, vcltq_f32(cp, vmulq_lane_f32(low, vget_high_f32(cp), 1)));
+        /* the differences' signs: gcc makes vcgtq_f32 four scalar compares, some 20 cycles each */
+        above = vandq_u32(above, vreinterpretq_u32_f32(vsubq_f32(vmulq_lane_f32(high, vget_high_f32(cp), 1), cp)));
+        under = vandq_u32(under, vreinterpretq_u32_f32(vsubq_f32(cp, vmulq_lane_f32(low, vget_high_f32(cp), 1))));
         least = vminq_f32(least, cp);
     }
     const float w = vgetq_lane_f32(least, 3);
-    return w >= near_bound && w > 0 && vget_lane_u64(vreinterpret_u64_u32(vget_low_u32(vorrq_u32(above, under))), 0) != 0;
+    if (!(w >= near_bound && w > 0)) return 2;
+    return vget_lane_u64(vreinterpret_u64_u32(vshr_n_u32(vget_low_u32(vorrq_u32(above, under)), 31)), 0) != 0;
+}
+
+/* 1948's first test for every vertex of the strip at once: the planes of the clip space (data 27-30) that it is
+   off, as mesh_clip_flags' bits of 0x2F. Returned: those that all of them are off. */
+static unsigned mesh_planes_neon(const ps2_q128 *m, unsigned base, unsigned n, uint32_t planes[])
+{
+    const float32x4_t c0 = vld1q_f32(m[27].f), c1 = vld1q_f32(m[28].f), c2 = vld1q_f32(m[29].f), c3 = vld1q_f32(m[30].f);
+    const int32x4_t plus = {1, 4, 0, 0}, minus = {2, 8, 32, 0};
+    uint32x2_t all = vdup_n_u32(~0u);
+    for (unsigned k = 0; k < n; k++) {
+        const float32x4_t p = vld1q_f32(m[(181 + (m[base + 1 + 3 * k].w[3] & 0xFFFF)) & 1023].f);
+        float32x4_t cp = vmlaq_lane_f32(c3, c0, vget_low_f32(p), 0);
+        cp = vmlaq_lane_f32(cp, c1, vget_low_f32(p), 1);
+        cp = vmlaq_lane_f32(cp, c2, vget_high_f32(p), 0);
+        const float32x4_t w = vabsq_f32(vdupq_lane_f32(vget_high_f32(cp), 1));
+        const int32x4_t over = vandq_s32(vshrq_n_s32(vreinterpretq_s32_f32(vsubq_f32(w, cp)), 31), plus);
+        const int32x4_t under = vandq_s32(vshrq_n_s32(vreinterpretq_s32_f32(vaddq_f32(w, cp)), 31), minus);
+        const uint32x4_t off = vreinterpretq_u32_s32(vorrq_s32(over, under));
+        uint32x2_t bits = vorr_u32(vget_low_u32(off), vget_high_u32(off));
+        bits = vpadd_u32(bits, bits);
+        vst1_lane_u32(&planes[k], bits, 0);
+        all = vand_u32(all, bits);
+    }
+    return vget_lane_u32(all, 0);
 }
 
 /* mesh_build's vertex loop for the loops that only scale or pass the colour and
@@ -584,13 +619,18 @@ static int mesh_vertices_neon(const MeshInput *in, const MeshProgram *prog, cons
     if (scaled && !(scale[0] >= 0 && scale[1] >= 0 && scale[2] >= 0 && scale[3] >= 0)) return 0;
     const float32x4_t by = scaled ? vld1q_f32(scale) : vdupq_n_f32(1), top = vdupq_n_f32(255);
     const float32x4_t none = vdupq_n_f32(0), move = {v19[0], v19[1], 0, 0};
-    uint32x4_t colours = vdupq_n_u32(0);
+    uint32x4_t colours = vdupq_n_u32(0), aside = colours;
+    float32x4_t least = vdupq_n_f32(1e30f);
+    const float32x4_t shift = {h->clip[0], h->clip[1], 0, 0}, reach = vdupq_n_f32(h->clip[3] < 0 ? -h->clip[3] : h->clip[3]);
     uint32_t joins = 0;
     for (unsigned k = 0; k < n; k++) {
         const ps2_q128 *r = &m[base + 1 + 3 * k];
         const unsigned at = r[0].w[3] & 0xFFFF;
         const uint32x4_t c = vld1q_u32(r[1].w);
         const uint32_t w = r[2].w[3];
+        const float32x4_t cp = vld1q_f32(&out[k].x), cw = vdupq_lane_f32(vget_high_f32(cp), 1);
+        least = vminq_f32(least, cw);
+        aside = vorrq_u32(aside, vcagtq_f32(vmlaq_f32(cp, shift, cw), vmulq_f32(reach, cw)));
         const int offset = prog->st == MESH_ST_OFFSET || (prog->st == MESH_ST_OFFSET_AFTER_FIRST && k);
         float32x4_t uv = vaddq_f32(vcvtq_n_f32_s32(vld1q_s32(r[2].sw), 12), offset ? move : none);
         const uint32x4_t rgba = vcvtq_u32_f32(vminq_f32(vmulq_f32(vcvtq_f32_u32(c), by), top));
@@ -604,7 +644,11 @@ static int mesh_vertices_neon(const MeshInput *in, const MeshProgram *prog, cons
     }
     if (joins || (vgetq_lane_u32(colours, 0) | vgetq_lane_u32(colours, 1) | vgetq_lane_u32(colours, 2) | vgetq_lane_u32(colours, 3)) > 255)
         return 0;
-    const float bound = h->clip[3] < 0 ? -h->clip[3] : h->clip[3];
+    const float bound = vgetq_lane_f32(reach, 0), nearest = vgetq_lane_f32(least, 0);
+    if (nearest > 0 && h->clip[2] + nearest >= -bound && (prog->clip || !vget_lane_u64(vreinterpret_u64_u32(vget_low_u32(aside)), 0))) {
+        memset(below, 0, n);   /* nearly every batch: whole in front of the near bound */
+        return 1;
+    }
     for (unsigned k = 0; k < n; k++) {
         const float w = out[k].w;
         below[k] = h->clip[2] + w < -bound;
@@ -703,7 +747,10 @@ static int mesh_build(MeshInput *in)
     uint32_t (*words)[4] = prog->colour == MESH_COLOUR_LIGHT_ALPHA || lit ? in->stored : NULL;
     unsigned any_below = 0, any_aside = 0;
 #ifdef __arm__
-    if (mesh_positions_neon(in, m, base, n, h->clip, out) && !prog->ortho) {   /* its texture registers and state alone */
+    uint32_t planes[GS_MESH_MAX_VERTICES] MESH_NOT_CLEARED;
+    const int unseen = mesh_positions_neon(in, m, base, n, h->clip, out);
+    /* a batch that reaches behind the near bound and is all off one plane is not drawn either */
+    if (!prog->ortho && (unseen == 1 || (unseen == 2 && prog->clip && mesh_planes_neon(m, base, n, planes)))) {   /* its texture registers and state alone */
         in->words = sizeof *h / 4;
         if (prog->backface) in->vf[6].f[0] = n & 1 ? -parity : parity;
         return 1;
@@ -827,7 +874,7 @@ static int mesh_build(MeshInput *in)
        coordinates: (u, v, 1), the environment map's from the interpolated normal and the screen
        position, or 2DE8's projection of the interpolated position. A fan is drawn from both sides:
        in a culled item (0170) each triangle is ordered by its own area. */
-    uint16_t list[(GS_MESH_MAX_VERTICES - 2) * (GS_MESH_FAN_VERTICES - 1) * 3];
+    uint16_t list[(GS_MESH_MAX_VERTICES - 2) * (GS_MESH_FAN_VERTICES - 1) * 3] MESH_NOT_CLEARED;
     unsigned total = n, triangles = 0, clipped = 0, fans = 0;
     if (mesh.check) mesh.fans = mesh.fans_seen = 0;
     if (any_below | any_aside) {
@@ -838,7 +885,10 @@ static int mesh_build(MeshInput *in)
             const int cut = below[k] | below[k - 1] | below[k - 2] | aside[k] | aside[k - 1] | aside[k - 2];
             const int draw = any_below && cut;   /* else (the check) one the GPU clips */
             if (join[k] || !cut) continue;
-            MeshClipVertex poly[GS_MESH_FAN_VERTICES];
+#ifdef __arm__
+            if (unseen == 2 && prog->clip && planes[k] & planes[k - 1] & planes[k - 2]) continue;   /* the clipper's own first test */
+#endif
+            MeshClipVertex poly[GS_MESH_FAN_VERTICES] MESH_NOT_CLEARED;
             int got = mesh_clip_triangle(m, prog, out, pool, (const uint32_t (*)[4])words, k - 2, k - 1, k, poly);
             clipped += (unsigned)draw;
             if (got < 0 && draw) return mesh_fail(in, MESH_WHY_FAN_MANY);
@@ -1023,7 +1073,8 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
     mesh.strip = vu1.vu0_mem[at].w[0] & 0x7FFF;
     mesh.check_base = at; mesh.check_parity = vu1.vu0_mem[at].w[3] & 0x8000 ? 1.0f : -1.0f;
 #ifdef __vita__
-    if (mesh_job_send()) return *packet = NULL, 1;
+    mesh_measure();
+    if (vita_mesh_jobs && mesh_job_send()) return *packet = NULL, 1;
 #endif
     MeshInput in = {.vf = vu1.vf, .memory = vu1.vu0_mem, .base = at, .object = mesh.object, .packet = mesh.packet,
                     .stored = mesh.words_stored, .join = mesh.join, .count = &mesh.count[mesh.object]};

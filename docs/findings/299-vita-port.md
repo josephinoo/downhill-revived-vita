@@ -86,7 +86,17 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   seven scenes measured) removes it.
 - On the console, the menus' 84,000 vertices a picture took the render thread 112 ms to place, cut and colour, and
   vitaGL 2 ms to draw. The meshes now go to the GPU as the VU thread leaves them (`shaders/mesh_*.cg`): the shader
-  places them, clip planes are the scissor. Seen in Vita3K; not yet timed on the console.
+  places them, clip planes are the scissor. On the console drawing fell from about 115 ms to 11 ms a picture; the
+  menus stay at 5 to 7.5 fps, because the VU thread then takes about 134 ms.
+- Most of that is `mesh_build`. Two causes, found with the help of other ports' sources (DEMENTOforVITA's `mt_fast.h`,
+  vita-nfshp2's `ecstasye.cpp`): gcc without fast-math makes `vcgtq_f32` four scalar compares, so the loops use the
+  differences' signs; and a batch reaching behind the near bound put every triangle through the clipper's three
+  transforms, mostly to draw nothing, so `mesh_planes_neon` tests each vertex once and drops a batch that is all off
+  one plane. In Vita3K such a batch went from 27-40 us to 3 us. Not yet timed on the console.
+- `DHD_VITA_TRY=1` logs one batch's time alone, a signal's and a sleep's, and changes the number of batches handed to
+  other threads (0, 16, 128) every 3 s, to choose it on a console.
+- The console showed solid things half transparent. Colours, which go up to 2, now leave the vertex shader as a
+  TEXCOORD, not a COLOR (which may be held to 1). Not yet confirmed on the console.
 - Vita3K copies the range of vertices a draw names, and those of a picture's meshes overran its ring (garbage). There,
   and only there, a mesh gets a copy of its own vertices (`raw_apart`; `test_read` tells the emulator).
 - Shadows and the lens flare are off by default. The flare also needs the Z probe's read-back, which

@@ -3,7 +3,7 @@
 void main(float4 position, float3 texcoord, float4 color, uniform float4 wvp[4], uniform float4 box, uniform float4 texmat,
           uniform float4 place, uniform float4 fog, uniform float4 by, uniform float4 add, uniform float2 look,
           float4 out vPosition : POSITION, float2 out vTexcoord : TEXCOORD0, float out vFog : TEXCOORD1,
-          float4 out vColor : COLOR, float out left : CLP0, float out top : CLP1, float out right : CLP2,
+          float4 out vColor : TEXCOORD2, float out left : CLP0, float out top : CLP1, float out right : CLP2,
           float out bottom : CLP3)
 {
     float w = position.w;

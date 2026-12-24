@@ -1,5 +1,5 @@
 /* As scene_f.cg with texEnv 0, the fog from the vertices. */
-float4 main(float2 vTexcoord : TEXCOORD0, float vFog : TEXCOORD1, float4 vColor : COLOR, uniform sampler2D tex,
+float4 main(float2 vTexcoord : TEXCOORD0, float vFog : TEXCOORD1, float4 vColor : TEXCOORD2, uniform sampler2D tex,
             uniform float alphaCut, uniform float alphaOp, uniform float4 fogColor)
 {
     float4 c = tex2D(tex, vTexcoord) * vColor;

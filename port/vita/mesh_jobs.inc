@@ -3,6 +3,7 @@
    workers build the items and the GS thread, which gets the job's number in the item's place, takes them in
    order (and builds one itself rather than wait for it). A batch whose form mesh_build could refuse for the
    emulated VU is not made a job. */
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -19,6 +20,8 @@ typedef struct {
 static MeshJob *mesh_jobs;
 static _Atomic uint32_t mesh_made, mesh_claimed, mesh_freed, mesh_sleeping;
 static SceUID mesh_work;
+/* The batches in flight at most; 0: the VU thread builds its own. gl_render.c's timing tries each (DHD_VITA_TRY). */
+unsigned vita_mesh_jobs = MESH_JOBS;
 
 void graphics_mesh_publish(void);   /* gs_queue.inc */
 
@@ -45,6 +48,48 @@ static int mesh_worker(SceSize size, void *unused)
         if (atomic_load(&mesh_claimed) == atomic_load(&mesh_made)) sceKernelWaitSema(mesh_work, 1, NULL);
         atomic_fetch_sub(&mesh_sleeping, 1);
     }
+}
+
+/* DHD_VITA_TRY=1, once a loop: the batch at hand built 300 times. The least time is the work alone, the mean
+   has the other threads in it; then what a signal and the shortest sleeps cost. */
+static void mesh_measure(void)
+{
+    static int on = -1;
+    static uint32_t seen;
+    const unsigned base = vu1.vi[2] & 1023, n = vu1.vu0_mem[base].w[0] & 0x7FFF;
+    if (on < 0) on = getenv("DHD_VITA_TRY") != NULL;
+    if (!on || seen >> mesh.object & 1 || n < 30) return;
+    seen |= 1u << mesh.object;
+    static ps2_q128 vf[32];
+    static MeshCounts counts;
+    memcpy(vf, vu1.vf, sizeof vf);
+    MeshInput in = {.vf = vf, .memory = vu1.vu0_mem, .base = base, .object = mesh.object, .packet = mesh.packet,
+                    .stored = mesh.words_stored, .join = mesh.join, .count = &counts};
+    uint64_t least = ~0ull, all = 0;
+    int built = 0;
+    for (int i = 0; i < 300; i++) {
+        const uint64_t t = sceKernelGetProcessTimeWide();
+        built = mesh_build(&in);
+        const uint64_t took = sceKernelGetProcessTimeWide() - t;
+        all += took;
+        if (took < least) least = took;
+    }
+    fprintf(stderr, "vita try: loop %s, %u vertices, built %d, %u words: least %u us, mean %.1f us\n", mesh_programs[mesh.object].name,
+            n, built, in.words, (unsigned)least, all / 300.0);
+    static int once;
+    if (once++) return;
+    SceUID sema = sceKernelCreateSema("try", 0, 0, 1000, NULL);
+    uint64_t t[4];
+    t[0] = sceKernelGetProcessTimeWide();
+    for (int i = 0; i < 200; i++) sceKernelSignalSema(sema, 1);
+    t[1] = sceKernelGetProcessTimeWide();
+    for (int i = 0; i < 50; i++) sceKernelDelayThread(20);
+    t[2] = sceKernelGetProcessTimeWide();
+    for (int i = 0; i < 200; i++) sceKernelGetProcessTimeWide();
+    t[3] = sceKernelGetProcessTimeWide();
+    sceKernelDeleteSema(sema);
+    fprintf(stderr, "vita try: a signal %.2f us, a sleep of 20 us %.1f us, a clock read %.2f us\n", (t[1] - t[0]) / 200.0,
+            (t[2] - t[1]) / 50.0, (t[3] - t[2]) / 200.0);
 }
 
 /* The VU thread: the batch as a job; 0 when it has to be built here. */
@@ -79,8 +124,9 @@ static int mesh_job_send(void)
                     (m[26].w[2] & 15) != 0xE)) return 0;
 
     const uint32_t at = atomic_load_explicit(&mesh_made, memory_order_relaxed);
-    if (!(at & 15) || at - atomic_load(&mesh_freed) >= MESH_JOBS) graphics_mesh_publish();   /* a job is a small packet: they would stay in the batch */
-    while (at - atomic_load(&mesh_freed) >= MESH_JOBS)
+    const unsigned most = vita_mesh_jobs;
+    if (!(at & 7) || at - atomic_load(&mesh_freed) >= most) graphics_mesh_publish();   /* a job is a small packet: they would stay in the batch */
+    while (at - atomic_load(&mesh_freed) >= most)
         if (!mesh_job_run()) sceKernelDelayThread(50);
     MeshJob *job = &mesh_jobs[at % MESH_JOBS];
     ps2_q128 *to = job->memory;
