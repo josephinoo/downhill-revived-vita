@@ -45,11 +45,15 @@ typedef struct Corner { float x, y, z, w, u, v, r, g, b, a; } Corner;
 static GLuint program, white, spare_name, spare_frame;
 static uint32_t spare_w, spare_h;
 static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog, u_fog_colour, u_fog_near, u_fog_far;
-static struct { uint32_t draws, conversions, zreads, alpha, meshes, bound_self, highlight, no_room; } counts;
+/* The meshes' own program (shaders/mesh_*.cg) and its uniforms. */
+static struct { GLuint name; GLint wvp, box, texmat, place, fog, by, add, look, cut, test, fog_colour; } mesh;
+static int emulated = 1;       /* until test_read says otherwise: Vita3K, which shows the CPU nothing of what its GPU drew */
+static float projection[16];   /* the target's, as project left it */
+static struct { uint32_t draws, conversions, zreads, alpha, meshes, gpu, bound_self, highlight, no_room; } counts;
 
 static void say(const char *format, ...)
 {
-    char line[256];
+    char line[480];
     va_list args;
     va_start(args, format);
     int n = vsnprintf(line, sizeof line, format, args);
@@ -178,6 +182,17 @@ static void compile(const char *name, shark_type kind)
 
 static void make_program(void)
 {
+    mesh.name = glCreateProgram();
+    glAttachShader(mesh.name, shader(GL_VERTEX_SHADER, "app0:mesh_v.gxp"));
+    glAttachShader(mesh.name, shader(GL_FRAGMENT_SHADER, "app0:mesh_f.gxp"));
+    glBindAttribLocation(mesh.name, 0, "position"); glBindAttribLocation(mesh.name, 1, "texcoord"); glBindAttribLocation(mesh.name, 2, "color");
+    glLinkProgram(mesh.name);
+    glUseProgram(mesh.name);
+#define AT(field, called) mesh.field = glGetUniformLocation(mesh.name, called)
+    AT(wvp, "wvp"); AT(box, "box"); AT(texmat, "texmat"); AT(place, "place"); AT(fog, "fog"); AT(by, "by"); AT(add, "add"); AT(look, "look");
+    AT(cut, "alphaCut"); AT(test, "alphaOp"); AT(fog_colour, "fogColor");
+#undef AT
+    glUniform1i(glGetUniformLocation(mesh.name, "tex"), 0);
     program = glCreateProgram();
     glAttachShader(program, shader(GL_VERTEX_SHADER, "app0:scene_v.gxp"));
     glAttachShader(program, shader(GL_FRAGMENT_SHADER, "app0:scene_f.gxp"));
@@ -201,24 +216,29 @@ static GLuint blank(uint32_t w, uint32_t h);
 static GLuint frame_of(GLuint texture, uint32_t w, uint32_t h, int depth);
 static void draw_quad(const Corner q[6]);
 
-/* The left half of a small target in white, at w 2: whether the GPU drew it, and in its place. (Vita3K does
-   not show the CPU what its GPU drew, and always fails this.) */
-static void program_draws(void)
+/* The left half of a small target in white, at w 2: read a few pictures later, it says whether the GPU draws, and
+   in its place. (Vita3K does not show the CPU what its GPU drew, and always fails this.) */
+enum { TEST_SIZE = 64 };
+static GLuint test_texture, test_frame;
+static void test_draw(void)
 {
-    enum { SIZE = 64 };
-    GLuint texture = blank(SIZE, SIZE), frame = frame_of(texture, SIZE, SIZE, 0);
-    const float x = SIZE / 2 * 2, y = SIZE * 2;
+    test_texture = blank(TEST_SIZE, TEST_SIZE); test_frame = frame_of(test_texture, TEST_SIZE, TEST_SIZE, 0);
+    const float x = TEST_SIZE / 2 * 2, y = TEST_SIZE * 2;
     const Corner q[6] = {{0, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {x, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {0, y, 0, 2, 0, 0, 1, 1, 1, 1},
                          {x, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {x, y, 0, 2, 0, 0, 1, 1, 1, 1}, {0, y, 0, 2, 0, 0, 1, 1, 1, 1}};
     draw_quad(q);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glFinish();
-    glBindTexture(GL_TEXTURE_2D, texture);
+}
+static void test_read(void)
+{
+    glBindTexture(GL_TEXTURE_2D, test_texture);
     const volatile uint32_t *pixels = vglGetTexDataPointer(GL_TEXTURE_2D);
-    const uint32_t in = pixels ? pixels[SIZE * 32 + 16] : 0, out = pixels ? pixels[SIZE * 32 + 48] : 0;
-    say("vita gl: self-test: inside %08x (ffffffff wanted), outside %08x (00000000 wanted), error %x", (unsigned)in, (unsigned)out, glGetError());
-    glDeleteFramebuffers(1, &frame);
-    glDeleteTextures(1, &texture);
+    const uint32_t in = pixels ? pixels[TEST_SIZE * 32 + 16] : 0, out = pixels ? pixels[TEST_SIZE * 32 + 48] : 0;
+    emulated = !(in == 0xFFFFFFFF && out == 0);
+    say("vita gl: self-test: inside %08x (ffffffff wanted), outside %08x (00000000 wanted): %s", (unsigned)in, (unsigned)out,
+        emulated ? "an emulator" : "a console");
+    glDeleteFramebuffers(1, &test_frame);
+    glDeleteTextures(1, &test_texture);
 }
 
 /* On the render thread, before its first GL call: GXM belongs to the thread that made it. */
@@ -230,14 +250,15 @@ static void start(void)
     memory("before");
     if (!vglInitExtended(0, SCREEN_W, SCREEN_H, 32 << 20, SCE_GXM_MULTISAMPLE_NONE)) say("vita gl: vglInitExtended said no");
     memory("after");
-    if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER); }
+    if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER);
+        compile("mesh_v", SHARK_VERTEX_SHADER); compile("mesh_f", SHARK_FRAGMENT_SHADER); }
     make_program();
     static const uint32_t pixels[64] = {[0 ... 63] = 0xFFFFFFFF};
     glGenTextures(1, &white);
     glBindTexture(GL_TEXTURE_2D, white);
     upload(pixels, 8, 8);
     glDisable(GL_CULL_FACE);
-    program_draws();
+    test_draw();
     say("vita gl: %s, error %x, free RAM %u KiB VRAM %u KiB", glGetString(GL_VERSION), glGetError(),
         (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10), (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10));
 }
@@ -356,11 +377,17 @@ void dhdr_native_options(DhdrNative *n, uint32_t flags) { (void)n; (void)flags; 
 
 /* The vertices go straight into buffers the GPU reads, one a picture in turn: vitaGL's own copy of a
    plain array loses all but its first vertices when attributes share it. */
-enum { RINGS = 3, RING_CORNERS = 160000, RING_INDICES = 480000 };
+enum { RINGS = 3, RING_CORNERS = 64000, RING_INDICES = 192000, RAW_VERTICES = 120000, RAW_INDICES = 480000 };
 static GLuint ring[RINGS], ring_index[RINGS];
 static Corner *ring_memory[RINGS];
 static uint16_t *ring_indices[RINGS];
 static uint32_t ring_at, ring_index_at, ring_now;
+static GLuint raw[RINGS], raw_index[RINGS];   /* the picture's own vertices and indices, for draw_mesh */
+static DhdrVertex *raw_memory[RINGS];
+static uint32_t *raw_indices[RINGS];
+static int raw_ready;                         /* this picture's are there */
+enum { RAW_COMMANDS = 4096 };
+static uint32_t raw_base[RAW_COMMANDS];       /* emulated: where each command's own vertices start */
 
 static void *mapped(GLenum target, GLuint *name, uint32_t size)
 {
@@ -413,6 +440,7 @@ static void project(uint32_t w, uint32_t h, int screen)
     float sy = screen ? -2.0f / h : 2.0f / h, ty = screen ? 1 : -1;
     const float m[16] = {2.0f / w, 0, 0, -1, 0, sy, 0, ty, 0, 0, 2, -1, 0, 0, 0, 1};
     matrix(u_wvp, m);
+    memcpy(projection, m, sizeof projection);
     glViewport(0, 0, w, h);
 }
 static void texture_matrix(float su, float sv, float tu, float tv)
@@ -518,10 +546,9 @@ static GLenum factor(uint32_t d3d)
 }
 
 /* The alpha test as the shader's discard (alphaOp: 0 a < cut, 2 a == cut, 3 a != cut, 5 a >= cut, 6 all, 7 none). */
-static void alpha_test(const DhdrNativeConstants *k, float unit)
+static void alpha_values(const DhdrNativeConstants *k, float unit, float out[2])
 {
-    int op = 7;
-    float cut = 0;
+    float op = 7, cut = 0;
     if (k->flags & F_ATEST) {
         uint32_t test = k->atst;
         static const uint8_t inverse[8] = {1, 0, 5, 6, 7, 2, 3, 4};
@@ -530,8 +557,13 @@ static void alpha_test(const DhdrNativeConstants *k, float unit)
         op = test == 0 ? 6 : test == 1 ? 7 : test == 2 || test == 3 ? 5 : test == 4 ? 3 : test == 7 ? 2 : 0;
         cut = (cut - 0.05f) / unit;
     }
-    glUniform1f(u_test, op);
-    glUniform1f(u_cut, cut);
+    out[0] = op; out[1] = cut;
+}
+static void alpha_test(const DhdrNativeConstants *k, float unit)
+{
+    float v[2];
+    alpha_values(k, unit, v);
+    glUniform1f(u_test, v[0]); glUniform1f(u_cut, v[1]);
 }
 
 static float clamp1(float x) { return x > 1 ? 1 : x < 0 ? 0 : x; }
@@ -562,6 +594,80 @@ static void mesh_fog(const DhdrPicture *p, const DhdrCommand *c, const uint32_t 
     const float colour[4] = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 1};
     glUniform4fv(u_fog_colour, 1, colour);
     glUniform1f(u_fog_near, near_z); glUniform1f(u_fog_far, far_z);
+}
+
+/* Vita3K copies a draw's vertices, from the first to the last it names, into a ring that a picture's meshes
+   (each from all over the picture) overrun: garbage. There each command gets vertices of its own. */
+static int raw_apart(const DhdrPicture *p, const uint32_t *indices)
+{
+    static uint32_t place[RAW_VERTICES];   /* a picture's vertex: 1 + its place in this command */
+    uint32_t at = 0;
+    if (p->command_count > RAW_COMMANDS) return 0;
+    for (uint32_t i = 0; i < p->command_count; i++) {
+        const DhdrCommand *c = &p->commands[i];
+        if (c->kind != DHDR_CMD_DRAW || !(c->constants.flags & F_MESH)) continue;
+        raw_base[i] = at;
+        uint32_t n = 0;
+        for (uint32_t k = c->first; k < c->first + c->count; k++) {
+            uint32_t *was = &place[indices[k]];
+            if (!*was) {
+                if (at + n == RAW_VERTICES) { memset(place, 0, sizeof place); return 0; }
+                raw_memory[ring_now][at + n] = p->vertices[indices[k]];
+                *was = ++n;
+            }
+            raw_indices[ring_now][k] = *was - 1;
+        }
+        for (uint32_t k = c->first; k < c->first + c->count; k++) place[indices[k]] = 0;
+        at += n;
+    }
+    return 1;
+}
+
+/* The picture's vertices as they are, where the GPU reads them: nothing is worked out for a mesh on the CPU. */
+static void raw_upload(const DhdrPicture *p, const uint32_t *indices, uint32_t index_count)
+{
+    raw_ready = 0;
+    if (!indices || !index_count || !p->vertex_count || p->vertex_count > RAW_VERTICES || index_count > RAW_INDICES) return;
+    if (!raw[ring_now]) {
+        raw_memory[ring_now] = mapped(GL_ARRAY_BUFFER, &raw[ring_now], RAW_VERTICES * sizeof(DhdrVertex));
+        raw_indices[ring_now] = mapped(GL_ELEMENT_ARRAY_BUFFER, &raw_index[ring_now], RAW_INDICES * 4);
+    }
+    if (!raw_memory[ring_now] || !raw_indices[ring_now]) return;
+    if (emulated) { raw_ready = raw_apart(p, indices); return; }
+    memcpy(raw_memory[ring_now], p->vertices, p->vertex_count * sizeof(DhdrVertex));
+    memcpy(raw_indices[ring_now], indices, index_count * 4);
+    raw_ready = 1;
+}
+
+/* A mesh command drawn by the mesh program: box is what it may touch (left, top, right, bottom), uv is the texture's scale and move, by and add the colour's (over its
+   bytes), test the alpha test's. Leaves the scene's program in use. */
+static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], const float uv[4], const float by[4], const float add[4], int alpha_colour, const float test[2])
+{
+    const uint64_t began = now_us();
+    const DhdrNativeConstants *k = &c->constants;
+    const int fogs = (k->flags & F_FOG) != 0;
+    const float place[4] = {0.5f - k->mesh_offset[0] * 0.0625f, 0.5f - k->mesh_offset[1] * 0.0625f, k->mesh_offset[2], k->mesh_offset[3]};
+    const float fog[4] = {fogs ? k->mesh_fog[0] / 255 : 1, fogs ? k->mesh_fog[1] / 255 : 0, fogs ? k->mesh_fog[2] / 255 : 1, 0};
+    const float fog_colour[4] = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 1};
+    float scale[4];
+    for (int i = 0; i < 4; i++) scale[i] = by[i] * 255;
+    glUseProgram(mesh.name);
+    glUniform4fv(mesh.wvp, 4, projection); glUniform4fv(mesh.box, 1, box);
+    glUniform4fv(mesh.texmat, 1, uv); glUniform4fv(mesh.place, 1, place); glUniform4fv(mesh.fog, 1, fog);
+    glUniform4fv(mesh.by, 1, scale); glUniform4fv(mesh.add, 1, add);
+    glUniform2f(mesh.look, alpha_colour, (k->flags & F_TEXTURED) != 0);
+    glUniform1f(mesh.test, test[0]); glUniform1f(mesh.cut, test[1]);
+    glUniform4fv(mesh.fog_colour, 1, fog_colour);
+    if (!(k->flags & F_TWO_SIDED)) { glEnable(GL_CULL_FACE); glCullFace(GL_FRONT); }
+    glBindBuffer(GL_ARRAY_BUFFER, raw[ring_now]);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, raw_index[ring_now]);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(DhdrVertex), (const void *)(base * sizeof(DhdrVertex) + offsetof(DhdrVertex, x)));
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(DhdrVertex), (const void *)(base * sizeof(DhdrVertex) + offsetof(DhdrVertex, t)));
+    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(DhdrVertex), (const void *)(base * sizeof(DhdrVertex) + offsetof(DhdrVertex, rgba)));
+    glDrawElements(GL_TRIANGLES, c->count, GL_UNSIGNED_INT, (const void *)(uintptr_t)(c->first * 4));
+    if (!(k->flags & F_TWO_SIDED)) glDisable(GL_CULL_FACE);
+    glUseProgram(program);
+    spent[5] += now_us() - began;
 }
 
 static DhdrNative *drawing;
@@ -833,16 +939,18 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
                     c->scissor[2] < (int)s->w ? c->scissor[2] : s->w, c->scissor[3] < (int)s->h ? c->scissor[3] : s->h};
     if (box[2] <= box[0] || box[3] <= box[1]) return;
     /* A whole-screen scissor is the target's own edge: the GPU cuts there (the rows under it are nobody's). */
-    if (box[0] == 0) box[0] = -1e9f;
-    if (box[1] == 0) box[1] = -1e9f;
-    if (box[2] >= s->w) box[2] = 1e9f;
-    if (box[3] >= (c->scissor[2] >= 640 ? 448 : s->h)) box[3] = 1e9f;
+    if (box[0] == 0) box[0] = -1e5f;
+    if (box[1] == 0) box[1] = -1e5f;
+    if (box[2] >= s->w) box[2] = 1e5f;
+    if (box[3] >= (c->scissor[2] >= 640 ? 448 : s->h)) box[3] = 1e5f;
     if (!ring[ring_now]) room(0);
+    const int gpu = raw_ready && indices && flags & F_MESH;   /* its vertices and its scissor are the GPU's from here on */
     const uint64_t gathering = now_us();
-    uint32_t index_first = ring_index_at, triangles, count = gather(p, c, indices, box, &triangles);
+    uint32_t index_first = ring_index_at, triangles = 0, count = gpu ? 0 : gather(p, c, indices, box, &triangles);
     const uint64_t gathered = now_us();
     spent[3] += gathered - gathering;
-    if (!count) return;
+    if (!count && !gpu) return;
+    if (gpu) counts.gpu++;
 
     /* the vertices, in GS units over the shader's (dhd_render.h DhdrVertex; native.wgsl combine) */
     float unit = by_alpha || flags & F_PREMULTIPLIED ? 128 : 255;
@@ -913,8 +1021,20 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (fixed) glUniform1f(u_test, 7);
     else alpha_test(k, unit);
     glUniform1f(u_env, 0);
+    const float uv[4] = {su, sv, tu, tv};
+    float scale[4], move[4], tests[2] = {7, 0};
+    if (gpu) {
+        vst1q_f32(scale, by); vst1q_f32(move, add);
+        if (as_colour) {   /* rgb is the alpha: over 128, and through a texture times its 255 / 128 */
+            scale[0] = scale[1] = scale[2] = textured ? 255 / 16384.0f : 1 / 128.0f;
+            move[0] = move[1] = move[2] = 0;
+        }
+        if (!fixed) alpha_values(k, unit, tests);
+        draw_mesh(c, emulated ? raw_base[c - p->commands] : 0, box, uv, scale, move, as_colour, tests);
+    } else {
     if (flags & F_FOG && flags & F_MESH) mesh_fog(p, c, indices);
     draw_corners(corners, index_first, triangles);
+    }
     if (flags & F_FOG && flags & F_MESH) glUniform1f(u_fog, 3);
     counts.draws++;
     if (!alpha_apart && !(fogged > 1 / 255.0f)) return;
@@ -935,6 +1055,12 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (alpha_apart) {
         glDisable(GL_BLEND);
         glColorMask(0, 0, 0, 1);
+        if (gpu) {
+            scale[3] *= 128 / 255.0f; move[3] *= 128 / 255.0f;
+            alpha_values(k, 255, tests);
+            draw_mesh(c, emulated ? raw_base[c - p->commands] : 0, box, uv, scale, move, as_colour, tests);
+            return;
+        }
         alpha_test(k, 255);
         draw_corners(apart, index_first, triangles);
     }
@@ -980,6 +1106,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     ring_at = ring_index_at = 0;
     bound_target = bound_depth = -2;
     glUseProgram(program);
+    raw_upload(p, indices, index_count);
     const char *pattern = getenv("DHD_VITA_PATTERN");
     for (uint32_t i = 0; i < p->command_count && !(pattern && *pattern == '2'); i++) {
         const DhdrCommand *c = &p->commands[i];
@@ -1003,9 +1130,9 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     out->draws = p->command_count;
     if (++pictures <= 5 || pictures % 60 == 0) {
         say("vita gl: picture %u, %u commands, %u vertices, display %d; so far %u draws; not drawn: %u conversions, %u Z reads, "
-            "%u alpha uploads; %u meshes, %u read their target, %u highlight, %u without room; error %x", pictures, (unsigned)p->command_count,
+            "%u alpha uploads; %u meshes (%u on the GPU), %u read their target, %u highlight, %u without room; error %x", pictures, (unsigned)p->command_count,
             (unsigned)p->vertex_count, (int)p->display_surface, (unsigned)counts.draws, (unsigned)counts.conversions,
-            (unsigned)counts.zreads, (unsigned)counts.alpha, (unsigned)counts.meshes, (unsigned)counts.bound_self,
+            (unsigned)counts.zreads, (unsigned)counts.alpha, (unsigned)counts.meshes, (unsigned)counts.gpu, (unsigned)counts.bound_self,
             (unsigned)counts.highlight, (unsigned)counts.no_room, glGetError());
     }
     spent[0] += now_us() - began;
@@ -1052,6 +1179,8 @@ void dhdr_surface_present(DhdrSurface *s)
     (void)s;
     uint64_t t = now_us();
     vglSwapBuffers(GL_FALSE);
+    static unsigned swaps;
+    if (++swaps == 8) test_read();
     look();
     spent[2] += now_us() - t;
     timing();

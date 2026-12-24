@@ -1,0 +1,15 @@
+/* As scene_f.cg with texEnv 0, the fog from the vertices. */
+float4 main(float2 vTexcoord : TEXCOORD0, float vFog : TEXCOORD1, float4 vColor : COLOR, uniform sampler2D tex,
+            uniform float alphaCut, uniform float alphaOp, uniform float4 fogColor)
+{
+    float4 c = tex2D(tex, vTexcoord) * vColor;
+    if (alphaOp < 6.5f) {
+        if (alphaOp < 0.5f) { if (c.a < alphaCut) discard; }
+        else if (alphaOp < 2.5f) { if (c.a == alphaCut) discard; }
+        else if (alphaOp < 3.5f) { if (c.a != alphaCut) discard; }
+        else if (alphaOp < 5.5f) { if (c.a >= alphaCut) discard; }
+        else discard;
+    }
+    c.rgb = lerp(fogColor.rgb, c.rgb, vFog);
+    return c;
+}

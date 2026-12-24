@@ -84,6 +84,11 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   batch's input and lets two workers build it, the GS thread taking the items in order. That spreads the
   work; dropping the batches that are wholly beside the picture (6 to 52% of the mesh vertices in the
   seven scenes measured) removes it.
+- On the console, the menus' 84,000 vertices a picture took the render thread 112 ms to place, cut and colour, and
+  vitaGL 2 ms to draw. The meshes now go to the GPU as the VU thread leaves them (`shaders/mesh_*.cg`): the shader
+  places them, clip planes are the scissor. Seen in Vita3K; not yet timed on the console.
+- Vita3K copies the range of vertices a draw names, and those of a picture's meshes overran its ring (garbage). There,
+  and only there, a mesh gets a copy of its own vertices (`raw_apart`; `test_read` tells the emulator).
 - Shadows and the lens flare are off by default. The flare also needs the Z probe's read-back, which
   `gl_render.c` does not have: it was drawn through the hills.
 
