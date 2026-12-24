@@ -29,6 +29,9 @@
 #include <pthread.h>
 #include <unistd.h>
 #endif
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#endif
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <TargetConditionals.h>
@@ -49,6 +52,8 @@ static struct {
     uint64_t ended_cycles;  /* the same in cycles (Windows) */
 #ifdef _WIN32
     HANDLE handle;          /* a duplicate, closed when the thread ends */
+#elif defined(__vita__)
+    SceUID handle;
 #else
     pthread_t handle;
 #endif
@@ -63,6 +68,9 @@ double host_current_thread_cpu(void)
     if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
     return (((uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
             ((uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime)) * 1e-7;
+#elif defined(__vita__)
+    SceKernelThreadInfo info = {.size = sizeof info};
+    return sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0 ? 0 : info.runClocks * 1e-6;
 #else
     struct timespec t;
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
@@ -110,6 +118,7 @@ void host_thread_name(const char *name)
     if (!strcmp(name, "game") || !strcmp(name, "vu") || !strcmp(name, "gs") || !strcmp(name, "native"))
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
+#elif defined(__vita__)  /* named when SDL makes it */
 #else
     /* Linux and Android: the main thread's name is the process's own (ps, top, pgrep, a desktop's
        system monitor), so that thread keeps "dhd" (a crash report then says thread dhd) */
@@ -124,6 +133,8 @@ void host_thread_name(const char *name)
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle, 0, FALSE,
                          DUPLICATE_SAME_ACCESS))
         return;
+#elif defined(__vita__)
+    SceUID handle = sceKernelGetThreadId();
 #else
     pthread_t handle = pthread_self();
 #endif
@@ -172,6 +183,10 @@ unsigned host_thread_cpu(const char **names, double *seconds, unsigned max)
                 continue;
             now = info.user_time.seconds + info.system_time.seconds +
                   (info.user_time.microseconds + info.system_time.microseconds) / 1e6;
+#elif defined(__vita__)
+            SceKernelThreadInfo info = {.size = sizeof info};
+            if (sceKernelGetThreadInfo(named[i].handle, &info) < 0) continue;
+            now = info.runClocks * 1e-6;
 #else
             clockid_t id;
             struct timespec t;

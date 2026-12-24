@@ -154,6 +154,18 @@ static struct {
     struct { unsigned count; uint32_t q[GS_MESH_FAN_VERTICES][3][4]; } fan[GS_MESH_MAX_VERTICES];
 } mesh = {.object = -1};
 
+/* What a batch is built from and into: the VU's own registers and memory, or a copy of them (the Vita's jobs). */
+typedef struct {
+    ps2_q128 *vf;
+    const ps2_q128 *memory;
+    unsigned base;             /* the batch's header */
+    int object;                /* its loop (mesh_programs) */
+    uint32_t *packet, (*stored)[4];
+    uint8_t *join;
+    MeshCounts *count;
+    unsigned words;            /* the item's, once built */
+} MeshInput;
+
 /* A skipped batch's time on the VU thread, from the run's start to the item queued (profiled runs). */
 static void mesh_timed(double seconds)
 {
@@ -366,18 +378,17 @@ static int mesh_overlay_b(void)
     return mesh.overlay_b;
 }
 
-static int mesh_fail(unsigned why)
+static int mesh_fail(const MeshInput *in, unsigned why)
 {
-    mesh.count[mesh.object].why[why]++;
-    mesh.count[mesh.object].fallbacks++;
+    in->count->why[why]++;
+    in->count->fallbacks++;
     return 0;
 }
 
 /* The environment map's 2 x 3 matrix E: d997-d999.xy times the object's rotation d0-d2 (0AA0's
    vf14-vf16.xy, 0C30's vf8, vf10, vf14 .xy). */
-static void mesh_environment(float env[3][2])
+static void mesh_environment(const ps2_q128 *m, float env[3][2])
 {
-    const ps2_q128 *m = vu1.vu0_mem;
     for (unsigned j = 0; j < 3; j++)
         for (unsigned a = 0; a < 2; a++)
             env[j][a] = m[997].f[a] * m[j].f[0] + m[998].f[a] * m[j].f[1] + m[999].f[a] * m[j].f[2];
@@ -497,10 +508,9 @@ static int mesh_clip_plane(const MeshClipVertex *in, unsigned n, MeshClipVertex 
    polygon in poly; its vertices, 0 when nothing is drawn, -1 for the buffer. What it carries
    beside the position and the colour: (u, v, 1) from the stored STQ, or for the environment map
    (0C30, which has its own copy of 1948 at 0E18) the pool normal. */
-static int mesh_clip_triangle(const MeshProgram *prog, const GsMeshVertex *out, const uint16_t *pool,
+static int mesh_clip_triangle(const ps2_q128 *m, const MeshProgram *prog, const GsMeshVertex *out, const uint16_t *pool,
                               const uint32_t (*words)[4], unsigned a, unsigned b, unsigned c, MeshClipVertex *poly)
 {
-    const ps2_q128 *m = vu1.vu0_mem;
     const unsigned at[3] = {a, b, c};
     const float *pa = m[(181 + pool[a]) & 1023].f, *pb = m[(181 + pool[b]) & 1023].f, *pc = m[(181 + pool[c]) & 1023].f;
     const float *corner[3] = {pa, pb, pc};
@@ -534,26 +544,101 @@ static int mesh_clip_triangle(const MeshProgram *prog, const GsMeshVertex *out, 
     return n;
 }
 
-/* The batch at VI2 as a mesh item in mesh.packet; 0 (and nothing built) for a form the
-   translation does not know, which then runs on the VU. */
-static int mesh_build(void)
+#ifdef __arm__
+#include <arm_neon.h>
+/* The Vita (finding 299): the strip's clip-space positions in out[]; 1 when the whole batch is beside the
+   picture (a fifth to a half of a scene's batches are) and in front of the near bound, so nothing of it is drawn.
+   shortcut: the views are all centred on 2048 and at most 640 x 224 (as every target of a menu and a race is),
+   read the draw's own scissor when one is not. */
+static int mesh_positions_neon(const MeshInput *in, const ps2_q128 *m, unsigned base, unsigned n, const float clip[4], GsMeshVertex *out)
 {
-    const MeshProgram *prog = &mesh_programs[mesh.object];
-    MeshCounts *count = &mesh.count[mesh.object];
-    const ps2_q128 *m = vu1.vu0_mem;
-    unsigned base = vu1.vi[2] & 1023;
+    const float32x4_t c0 = vld1q_f32(in->vf[1].f), c1 = vld1q_f32(in->vf[2].f), c2 = vld1q_f32(in->vf[3].f), c3 = vld1q_f32(in->vf[4].f);
+    const float near_bound = -(clip[3] < 0 ? -clip[3] : clip[3]) - clip[2];
+    const float32x4_t high = {2048 + 328, 2048 + 120, 0, 0}, low = {2048 - 328, 2048 - 120, 0, 0};
+    uint32x4_t above = vdupq_n_u32(~0u), under = above;
+    float32x4_t least = vdupq_n_f32(1e30f);
+    for (unsigned k = 0; k < n; k++) {
+        const float32x4_t p = vld1q_f32(m[(181 + (m[base + 1 + 3 * k].w[3] & 0xFFFF)) & 1023].f);
+        float32x4_t cp = vmlaq_lane_f32(c3, c0, vget_low_f32(p), 0);
+        cp = vmlaq_lane_f32(cp, c1, vget_low_f32(p), 1);
+        cp = vmlaq_lane_f32(cp, c2, vget_high_f32(p), 0);
+        vst1q_f32(&out[k].x, cp);
+        above = vandq_u32(above, vcgtq_f32(cp, vmulq_lane_f32(high, vget_high_f32(cp), 1)));
+        under = vandq_u32(under, vcltq_f32(cp, vmulq_lane_f32(low, vget_high_f32(cp), 1)));
+        least = vminq_f32(least, cp);
+    }
+    const float w = vgetq_lane_f32(least, 3);
+    return w >= near_bound && w > 0 && vget_lane_u64(vreinterpret_u64_u32(vget_low_u32(vorrq_u32(above, under))), 0) != 0;
+}
+
+/* mesh_build's vertex loop for the loops that only scale or pass the colour and
+   take the batch's texture coordinates (most of a picture's vertices), whole vectors at a time: the
+   Cortex-A9 pays about 20 cycles for each value that goes from NEON to a test. The same values, to
+   nearest instead of toward zero. 0: a form for the general loop, which finds the reason. */
+static int mesh_vertices_neon(const MeshInput *in, const MeshProgram *prog, const ps2_q128 *m, unsigned base, unsigned n, const GsMeshHeader *h,
+                              GsMeshVertex *out, uint16_t *pool, uint8_t *join, uint8_t *below, unsigned *any_below)
+{
+    const float *scale = in->vf[31].f, *v19 = in->vf[19].f;
+    const int scaled = prog->colour == MESH_COLOUR_SCALED;
+    if ((!scaled && prog->colour != MESH_COLOUR_RAW) || prog->st > MESH_ST_OFFSET || prog->ortho) return 0;
+    if (scaled && !(scale[0] >= 0 && scale[1] >= 0 && scale[2] >= 0 && scale[3] >= 0)) return 0;
+    const float32x4_t by = scaled ? vld1q_f32(scale) : vdupq_n_f32(1), top = vdupq_n_f32(255);
+    const float32x4_t none = vdupq_n_f32(0), move = {v19[0], v19[1], 0, 0};
+    uint32x4_t colours = vdupq_n_u32(0);
+    uint32_t joins = 0;
+    for (unsigned k = 0; k < n; k++) {
+        const ps2_q128 *r = &m[base + 1 + 3 * k];
+        const unsigned at = r[0].w[3] & 0xFFFF;
+        const uint32x4_t c = vld1q_u32(r[1].w);
+        const uint32_t w = r[2].w[3];
+        const int offset = prog->st == MESH_ST_OFFSET || (prog->st == MESH_ST_OFFSET_AFTER_FIRST && k);
+        float32x4_t uv = vaddq_f32(vcvtq_n_f32_s32(vld1q_s32(r[2].sw), 12), offset ? move : none);
+        const uint32x4_t rgba = vcvtq_u32_f32(vminq_f32(vmulq_f32(vcvtq_f32_u32(c), by), top));
+        const uint8x8_t bytes = vmovn_u16(vcombine_u16(vmovn_u32(rgba), vdup_n_u16(0)));
+        colours = vorrq_u32(colours, c);
+        joins |= w & ~0x800000u;
+        join[k] = in->join[k] = w != 0;
+        pool[k] = (uint16_t)at;
+        vst1q_f32(&out[k].u, vreinterpretq_f32_u32(vsetq_lane_u32(0, vreinterpretq_u32_f32(uv), 3)));
+        vst1_lane_u32(&out[k].rgba, vreinterpret_u32_u8(bytes), 0);
+    }
+    if (joins || (vgetq_lane_u32(colours, 0) | vgetq_lane_u32(colours, 1) | vgetq_lane_u32(colours, 2) | vgetq_lane_u32(colours, 3)) > 255)
+        return 0;
+    const float bound = h->clip[3] < 0 ? -h->clip[3] : h->clip[3];
+    for (unsigned k = 0; k < n; k++) {
+        const float w = out[k].w;
+        below[k] = h->clip[2] + w < -bound;
+        if (below[k] ? !prog->clip : !(w > 0)) return 0;
+        *any_below |= below[k];
+        if (!prog->clip) {
+            const float x = out[k].x + h->clip[0] * w, y = out[k].y + h->clip[1] * w, b = bound * w;
+            if (!(x <= b && x >= -b && y <= b && y >= -b)) return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
+/* The batch at VI2 as a mesh item in in->packet; 0 (and nothing built) for a form the
+   translation does not know, which then runs on the VU. */
+static int mesh_build(MeshInput *in)
+{
+    const MeshProgram *prog = &mesh_programs[in->object];
+    MeshCounts *count = in->count;
+    const ps2_q128 *m = in->memory;
+    unsigned base = in->base;
     const uint32_t *hdr = m[base].w;
     unsigned n = hdr[0] & 0x7FFF;
-    if (!(hdr[0] & 0x8000)) return mesh_fail(MESH_WHY_EOP);
-    if (n < 1 || n > GS_MESH_MAX_VERTICES || base + 1 + 3 * n > 1024) return mesh_fail(MESH_WHY_COUNT);
+    if (!(hdr[0] & 0x8000)) return mesh_fail(in, MESH_WHY_EOP);
+    if (n < 1 || n > GS_MESH_MAX_VERTICES || base + 1 + 3 * n > 1024) return mesh_fail(in, MESH_WHY_COUNT);
     uint32_t tag1 = hdr[1];
     if (prog->tag_loi) memcpy(&tag1, micro(1) + prog->tag_loi, 4);   /* that LOI's I, stored over the header */
     /* PACKED, NREG 3: ST RGBAQ XYZF2, PRE */
     if ((tag1 >> 26 & 3) || tag1 >> 28 != 3 || (hdr[2] & 0xFFF) != 0x412 || !(tag1 >> 14 & 1))
-        return mesh_fail(MESH_WHY_TAG);
+        return mesh_fail(in, MESH_WHY_TAG);
     unsigned prim = tag1 >> 15 & 0x7FF;
-    if ((prim & 7) != 4 || (prim & 0x110) == 0x110) return mesh_fail(MESH_WHY_PRIM);   /* a strip, not textured by UV */
-    GsMeshHeader *h = (GsMeshHeader *)mesh.packet;
+    if ((prim & 7) != 4 || (prim & 0x110) == 0x110) return mesh_fail(in, MESH_WHY_PRIM);   /* a strip, not textured by UV */
+    GsMeshHeader *h = (GsMeshHeader *)in->packet;
     memset(h, 0, sizeof *h);
     h->magic = GS_MESH_MAGIC;
     h->flags = (mesh.mode == MESH_SHADOW ? GS_MESH_SHADOW : 0) | (prog->backface ? 0 : GS_MESH_TWO_SIDED);
@@ -563,7 +648,7 @@ static int mesh_build(void)
         const uint32_t *tag = m[26].w;
         if ((tag[0] & 0xFFFF) != 4 || (tag[1] >> 14 & 1) || (tag[1] >> 26 & 3) || tag[1] >> 28 != 1 ||
             (tag[2] & 15) != 0xE || 151 + t > 1023)
-            return mesh_fail(MESH_WHY_TEXTURE);
+            return mesh_fail(in, MESH_WHY_TEXTURE);
         memcpy(h->ad[0], m[149 + t].w, 16);
         memcpy(h->ad[1], m[150 + t].w, 16);
         memcpy(h->ad[2], m[151 + t].w, 16);
@@ -571,9 +656,9 @@ static int mesh_build(void)
         h->flags |= GS_MESH_TEXTURE;
     }
     /* the registers the loop reads, as the setup (and any pass since) left them */
-    memcpy(h->clip, prog->clip ? vu1.vf[13].f : m[996].f, sizeof h->clip);   /* the loops without CLIP: data 996 */
-    const float *v18 = vu1.vf[18].f, *v19 = vu1.vf[19].f;   /* the setup's data 21 and 4 */
-    const float *scale = vu1.vf[31].f;   /* MESH_COLOUR_SCALED: the colour scale (the setup's data 5) */
+    memcpy(h->clip, prog->clip ? in->vf[13].f : m[996].f, sizeof h->clip);   /* the loops without CLIP: data 996 */
+    const float *v18 = in->vf[18].f, *v19 = in->vf[19].f;   /* the setup's data 21 and 4 */
+    const float *scale = in->vf[31].f;   /* MESH_COLOUR_SCALED: the colour scale (the setup's data 5) */
     if (prog->fog_max) { h->fog[0] = h->fog[2] = v18[1]; h->fog[1] = 0; }          /* clamp(max) = max */
     else { h->fog[0] = v19[3] + v18[0]; h->fog[1] = v18[3]; h->fog[2] = v18[1]; }
     const float uv[2] = {v19[0], v19[1]};
@@ -583,7 +668,7 @@ static int mesh_build(void)
     if (prog->colour == MESH_COLOUR_CONSTANT)   /* FTOI0(d1013), the same for every vertex */
         for (unsigned i = 0; i < 4; i++) {
             float f = m[1013].f[i];
-            if (!(f > -1.0f && f < 256.0f)) return mesh_fail(MESH_WHY_COLOUR);
+            if (!(f > -1.0f && f < 256.0f)) return mesh_fail(in, MESH_WHY_COLOUR);
             constant |= (uint32_t)(int)f << (i * 8);
         }
     /* 2DE8: RGB 128 (the float 1 + 2^-16 its 2EB8 LOI puts in vf19.xyz), the light d1013 */
@@ -591,11 +676,10 @@ static int mesh_build(void)
     const uint32_t lit_alpha = m[1013].w[3] & 255;
     /* the environment map's E and screen terms */
     float env[3][2] = {{0}};
-    if (prog->st == MESH_ST_ENVIRONMENT) mesh_environment(env);
+    if (prog->st == MESH_ST_ENVIRONMENT) mesh_environment(m, env);
     const float env_add[2] = {m[997].f[2], m[997].f[3]}, env_scale[2] = {m[998].f[2], m[998].f[3]};
     /* 0170's prologue sets vf6.x = 1 (0098) and negates it unless the header's bit 15 (0158) */
     float parity = hdr[3] & 0x8000 ? 1.0f : -1.0f;
-    mesh.check_parity = parity; mesh.check_base = base;
     GsMeshVertex *out = (GsMeshVertex *)(h + 1);
     uint8_t join[GS_MESH_MAX_VERTICES];
     const float fixed = 1.0f / 4096.0f;   /* ITOF12: exact for these integers */
@@ -609,16 +693,28 @@ static int mesh_build(void)
        them. In a loop
        without CLIP a vertex off the guard band sends the batch to the VU (the loop kicks it as it
        comes, which the GS wraps). */
-    const __m128 c0 = _mm_loadu_ps(vu1.vf[1].f), c1 = _mm_loadu_ps(vu1.vf[2].f);
-    const __m128 c2 = _mm_loadu_ps(vu1.vf[3].f), c3 = _mm_loadu_ps(vu1.vf[4].f);
+    const __m128 c0 = _mm_loadu_ps(in->vf[1].f), c1 = _mm_loadu_ps(in->vf[2].f);
+    const __m128 c2 = _mm_loadu_ps(in->vf[3].f), c3 = _mm_loadu_ps(in->vf[4].f);
     const float bound = h->clip[3] < 0 ? -h->clip[3] : h->clip[3];
     uint16_t pool[GS_MESH_MAX_VERTICES];
     uint8_t below[GS_MESH_MAX_VERTICES];   /* the loop's CLIP: below the near bound */
     uint8_t aside[GS_MESH_MAX_VERTICES];   /* off the guard band in x or y (near batches and the check) */
     const int lit = prog->colour == MESH_COLOUR_LIT_D5 || prog->colour == MESH_COLOUR_LIT;
-    uint32_t (*words)[4] = prog->colour == MESH_COLOUR_LIGHT_ALPHA || lit ? mesh.words_stored : NULL;
+    uint32_t (*words)[4] = prog->colour == MESH_COLOUR_LIGHT_ALPHA || lit ? in->stored : NULL;
     unsigned any_below = 0, any_aside = 0;
-    for (unsigned k = 0; k < n; k++) {
+#ifdef __arm__
+    if (mesh_positions_neon(in, m, base, n, h->clip, out) && !prog->ortho) {   /* its texture registers and state alone */
+        in->words = sizeof *h / 4;
+        if (prog->backface) in->vf[6].f[0] = n & 1 ? -parity : parity;
+        return 1;
+    }
+    const int done = mesh_vertices_neon(in, prog, m, base, n, h, out, pool, join, below, &any_below);
+    if (done) memset(aside, 0, n);
+    else any_below = 0;
+#else
+    enum { done = 0 };
+#endif
+    for (unsigned k = done ? n : 0; k < n; k++) {
         const ps2_q128 *r = &m[base + 1 + 3 * k];
         const float *p = m[(181 + (r[0].w[3] & 0xFFFF)) & 1023].f;
         const int32_t *normal = m[(373 + (r[0].w[3] & 0xFFFF)) & 1023].sw;
@@ -628,24 +724,24 @@ static int mesh_build(void)
                                      _mm_mul_ps(c2, _mm_set1_ps(p[2]))));
         pool[k] = (uint16_t)r[0].w[3];
         below[k] = aside[k] = 0;
-        if (prog->ortho && cp[3] != 1.0f) return mesh_fail(MESH_WHY_ORTHO);   /* the shader's divide by 1 */
+        if (prog->ortho && cp[3] != 1.0f) return mesh_fail(in, MESH_WHY_ORTHO);   /* the shader's divide by 1 */
         /* the loop's CLIP of w + vf13.z against |vf13.w|: the vertex's triangles go through the
            clipper here (mesh_clip_triangle) */
         below[k] = h->clip[2] + cp[3] < -bound;
-        if (below[k] ? !prog->clip : !(cp[3] > 0)) return mesh_fail(MESH_WHY_NEAR);
+        if (below[k] ? !prog->clip : !(cp[3] > 0)) return mesh_fail(in, MESH_WHY_NEAR);
         any_below |= below[k];
         if (!prog->clip) {   /* off the guard band sideways (in homogeneous form) */
             float x = cp[0] + h->clip[0] * cp[3], y = cp[1] + h->clip[1] * cp[3], b = bound * cp[3];
-            if (!(x <= b && x >= -b && y <= b && y >= -b)) return mesh_fail(MESH_WHY_CLIP);
+            if (!(x <= b && x >= -b && y <= b && y >= -b)) return mesh_fail(in, MESH_WHY_CLIP);
         }
         const uint32_t *c = r[1].w;   /* (3140 and 2DE8 overwrite it) */
         /* (the lit loops take any word: ITOF0, the light, then their own clamp) */
         if (prog->colour != MESH_COLOUR_CONSTANT && prog->colour != MESH_COLOUR_LIGHT_ALPHA && !lit &&
             (c[0] | c[1] | c[2] | c[3]) > 255)
-            return mesh_fail(MESH_WHY_COLOUR);
+            return mesh_fail(in, MESH_WHY_COLOUR);
         int32_t w = r[2].sw[3];
-        if (w != 0 && w != 0x800000) return mesh_fail(MESH_WHY_JOIN);   /* 2048.0: ADC through the fog's FTOI4 */
-        join[k] = mesh.join[k] = w != 0;
+        if (w != 0 && w != 0x800000) return mesh_fail(in, MESH_WHY_JOIN);   /* 2048.0: ADC through the fog's FTOI4 */
+        join[k] = in->join[k] = w != 0;
         GsMeshVertex *o = &out[k];
         o->x = cp[0]; o->y = cp[1]; o->z = cp[2]; o->w = cp[3];
         const float nx = (float)normal[0] * fixed, ny = (float)normal[1] * fixed, nz = (float)normal[2] * fixed;
@@ -676,11 +772,11 @@ static int mesh_build(void)
             float d = highlight[0] * nx + highlight[1] * ny + highlight[2] * nz;
             d = d > 0 ? d : 0;
             d *= d; d *= d; d *= d; d *= d;   /* four squarings: ^16 */
-            const float *s31 = vu1.vf[31].f;
+            const float *s31 = in->vf[31].f;
             uint32_t rgba = 0;
             for (unsigned i = 0; i < 4; i++) {
                 float sum = d20[i] * d + (float)c[i] * s31[i];
-                if (!(sum > -1.0f)) return mesh_fail(MESH_WHY_COLOUR);
+                if (!(sum > -1.0f)) return mesh_fail(in, MESH_WHY_COLOUR);
                 rgba |= (uint32_t)(int)(sum > 255 ? 255.0f : sum) << (i * 8);
             }
             o->rgba = rgba;
@@ -697,7 +793,7 @@ static int mesh_build(void)
                     sum = mesh_vu(mesh_vu(mesh_vu(d20[i] * mesh_vu(mesh_vu(L[3]) * mesh_vu(L[3]))) +
                                           (i < 3 ? d1015[i] : 0.0f)) +
                                   mesh_vu(f * (i < 3 ? mesh_vu(L[i]) : 1.0f)));
-                if (!(sum - sum == 0)) return mesh_fail(MESH_WHY_COLOUR);
+                if (!(sum - sum == 0)) return mesh_fail(in, MESH_WHY_COLOUR);
                 /* FTOI0 of min(sum, 255): a sum of -1 or less is stored as a negative word, of which
                    the GS takes the low byte (and the clipper the word) */
                 words[k][i] = (uint32_t)mesh_ftoi(sum > 255 ? 255.0f : sum, 1.0f);
@@ -708,7 +804,7 @@ static int mesh_build(void)
             uint32_t rgba = 0;
             for (unsigned i = 0; i < 4; i++) {
                 float f = (float)c[i] * scale[i];
-                if (!(f > -1.0f)) return mesh_fail(MESH_WHY_COLOUR);
+                if (!(f > -1.0f)) return mesh_fail(in, MESH_WHY_COLOUR);
                 rgba |= (uint32_t)(int)(f > 255 ? 255.0f : f) << (i * 8);
             }
             o->rgba = rgba;
@@ -733,7 +829,7 @@ static int mesh_build(void)
        in a culled item (0170) each triangle is ordered by its own area. */
     uint16_t list[(GS_MESH_MAX_VERTICES - 2) * (GS_MESH_FAN_VERTICES - 1) * 3];
     unsigned total = n, triangles = 0, clipped = 0, fans = 0;
-    mesh.fans = mesh.fans_seen = 0;
+    if (mesh.check) mesh.fans = mesh.fans_seen = 0;
     if (any_below | any_aside) {
         const float fog_base = m[4].f[3] + m[21].f[0], fog_q = m[21].f[3], fog_max = m[21].f[1];
         float z_scale = m[4].f[2] * m[4].f[2];
@@ -743,14 +839,14 @@ static int mesh_build(void)
             const int draw = any_below && cut;   /* else (the check) one the GPU clips */
             if (join[k] || !cut) continue;
             MeshClipVertex poly[GS_MESH_FAN_VERTICES];
-            int got = mesh_clip_triangle(prog, out, pool, (const uint32_t (*)[4])words, k - 2, k - 1, k, poly);
+            int got = mesh_clip_triangle(m, prog, out, pool, (const uint32_t (*)[4])words, k - 2, k - 1, k, poly);
             clipped += (unsigned)draw;
-            if (got < 0 && draw) return mesh_fail(MESH_WHY_FAN_MANY);
+            if (got < 0 && draw) return mesh_fail(in, MESH_WHY_FAN_MANY);
             if (got <= 0) continue;
             float sx[GS_MESH_FAN_VERTICES], sy[GS_MESH_FAN_VERTICES];
             for (unsigned j = 0; j < (unsigned)got; j++) {
                 float cp[4], st[3], kicked[3];   /* st: the item's u, v, uz; kicked: the STQ the clipper stores */
-                mesh_transform(cp, &vu1.vf[1], poly[j].p);
+                mesh_transform(cp, &in->vf[1], poly[j].p);
                 const float q = mesh_div(1.0f, cp[3]);
                 float fog = fog_base + fog_q * q, z = cp[2] * q * z_scale;
                 fog = fog > 0 ? fog : 0;
@@ -789,8 +885,8 @@ static int mesh_build(void)
                 float item_fog = h->fog[0] + h->fog[1] * q;
                 item_fog = item_fog < h->fog[2] ? item_fog : h->fog[2];
                 item_fog = item_fog > 0 ? item_fog : 0;
-                if (!(cp[3] > 0)) return mesh_fail(MESH_WHY_FAN_NEAR);
-                if ((int)item_fog != (int)fog) return mesh_fail(MESH_WHY_FAN_FOG);
+                if (!(cp[3] > 0)) return mesh_fail(in, MESH_WHY_FAN_NEAR);
+                if ((int)item_fog != (int)fog) return mesh_fail(in, MESH_WHY_FAN_FOG);
                 GsMeshVertex *o = &out[total + j];
                 o->x = cp[0]; o->y = cp[1]; o->w = cp[3];
                 o->z = cp[2] * z_scale;
@@ -799,8 +895,7 @@ static int mesh_build(void)
                 o->rgba = 0;
                 for (unsigned a = 0; a < 4; a++) o->rgba |= ((uint32_t)mesh_ftoi(poly[j].c[a], 1.0f) & 255) << (a * 8);
             }
-            if (mesh.check) mesh.fan[mesh.fans].count = (unsigned)got;
-            mesh.fans++;
+            if (mesh.check) mesh.fan[mesh.fans++].count = (unsigned)got;
             if (got < 3 || !draw) continue;
             for (unsigned j = 1; j + 1 < (unsigned)got; j++) {
                 float area = (sx[j] - sx[0]) * (sy[j + 1] - sy[j]) - (sy[j] - sy[0]) * (sx[j + 1] - sx[j]);
@@ -828,15 +923,18 @@ static int mesh_build(void)
     }
     memcpy(out + total, list, triangles * sizeof *list);
     h->vertices = total; h->indices = triangles;
-    mesh.strip = n;
-    mesh.words = (unsigned)((sizeof *h + total * sizeof *out + triangles * 2 + 3) / 4);
+    in->words = (unsigned)((sizeof *h + total * sizeof *out + triangles * 2 + 3) / 4);
     count->batches++; count->vertices += n; count->triangles += triangles / 3; count->joins += joins;
     count->near_batches += any_below != 0; count->clip_triangles += clipped; count->fans += fans;
     count->fan_vertices += total - n;
     /* the parity 0170 leaves: one flip a vertex */
-    if (prog->backface) vu1.vf[6].f[0] = n & 1 ? -parity : parity;
+    if (prog->backface) in->vf[6].f[0] = n & 1 ? -parity : parity;
     return 1;
 }
+
+#ifdef __vita__
+#include "../vita/mesh_jobs.inc"
+#endif
 
 /* Before a VU1 run: 1 when the run is a translated batch (skip mode: do not run it), 2 when it is
    one in shadow mode (run it, its kicks marked shadow, then mesh_send), else 0. *packet: the item. */
@@ -915,9 +1013,22 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
     /* The item's maths is the loop's, so it rounds as the VU does (toward zero, FTZ/DAZ; as
        ps2_vu1_run sets it): the positions it makes are then the VU's own bits (finding 249). */
     unsigned control = host_fp_csr();
+#ifdef __arm__
+    const int set_mode = 0;   /* graphics_queue.c's FP_IEEE: ARMv7's NEON has one mode */
+#else
     const int set_mode = (control & ~0x3Fu) != 0xFFC0u;
+#endif
     if (set_mode) host_fp_set_csr((control & ~0x603Fu) | 0xFFC0u);
-    int built = mesh_build();
+    const unsigned at = vu1.vi[2] & 1023;
+    mesh.strip = vu1.vu0_mem[at].w[0] & 0x7FFF;
+    mesh.check_base = at; mesh.check_parity = vu1.vu0_mem[at].w[3] & 0x8000 ? 1.0f : -1.0f;
+#ifdef __vita__
+    if (mesh_job_send()) return *packet = NULL, 1;
+#endif
+    MeshInput in = {.vf = vu1.vf, .memory = vu1.vu0_mem, .base = at, .object = mesh.object, .packet = mesh.packet,
+                    .stored = mesh.words_stored, .join = mesh.join, .count = &mesh.count[mesh.object]};
+    int built = mesh_build(&in);
+    mesh.words = in.words;
     if (set_mode) host_fp_set_csr(control);
     if (!built) return 0;
     *packet = mesh.packet;
@@ -945,7 +1056,7 @@ static void mesh_send(uint32_t *packet)
         packet_report();
         report_at = kernel_vsync_count + 3000;
     }
-    graphics_gif_feed(GS_PATH_MESH, packet, mesh.words);
+    if (packet) graphics_gif_feed(GS_PATH_MESH, packet, mesh.words);   /* else a job's (mesh_jobs.inc) */
 }
 
 /* A skipped batch: the state its end leaves (0FF8, 1000-1030; 0170's parity store at 1014). */
@@ -984,7 +1095,7 @@ static void mesh_skipped(void)
                        (d998.z, d998.w, d998.w, d998.w), vf8.z = 1, vf5.w = vf18.y; 0C30's: vf8, vf10,
                        vf14 .xy = E, vf7 = (d997.zw, d998.zw), vf27.xy = d998.zw, vf17.z = 1 */
         float env[3][2];
-        mesh_environment(env);
+        mesh_environment(m, env);
         const float *d997 = m[997].f, *d998 = m[998].f;
         static const unsigned at[2][3] = {{14, 15, 16}, {8, 10, 14}};
         const int c30 = prog->vi13 == 0x186;

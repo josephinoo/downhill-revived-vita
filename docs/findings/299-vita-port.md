@@ -34,35 +34,71 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 
 - [x] 2026-12-05: docs-only first commit (this file, the ODD tracker); research verified against
   primary sources (see tracker Log L5).
-- [ ] T1: pin vitasdk 2026.08 (Docker on macOS arm64), hello-world VPK, vita-agent-use pairing and
-  first screenshot on the console.
-- [ ] T2: `vita-arm32` host build: wasm2c + HLE units compile and link with vitasdk clang
-  (`fiber_arm32.c` new, no Vita services yet).
-- [ ] T3: guest memory on Vita blocks: two-part placement without mmap; boot the core to the
-  first host_api imports; measured RAM/VMEM numbers.
-- [ ] T4: visible boot: libvita2d placeholder present, sceCtrl input, sceAudio output,
-  `host_file_*` on `ux0:data` (the owner's ISO); screenshot of the game's boot.
-- [ ] T5: feasibility report vs the contract numbers; GO/NO-GO written here.
+- [x] 2026-12-24: rebased on 0.9.0 (f1d9a076); renumbered from 285, which upstream took.
+- [x] 2026-12-24: the core builds on a Mac (`build_wasm.py`, LLVM 22, wasi-sdk 34, WABT 1.0.42):
+  strict link ok, 148 imports, 8,479,994 bytes, 376 s from an empty cache.
+- [x] 2026-12-24: the emulator loop, `port/vita/run_vita3k.py`: installs a VPK in an emulator home of
+  its own, runs it, waits for its log's ready line, takes the window's picture, closes it.
+  `port/vita/smoke.c` starts in Vita3K and writes its log; no picture yet: vitaGL needs
+  `libshacccg.suprx`, which only the owner's console has.
+- [x] 2026-12-24: one of the 8 parts of wasm2c's C (7.8 MB) compiles unchanged with vitasdk's gcc
+  15.2 (-O1, Thumb, NEON): 1.0 MB of code, 74 s. The whole core is an estimated 16 MB.
+- [x] 2026-12-24: all 8 parts compile for the Vita: 16.6 MB of code, 7.5 min with 4 jobs. Not linked yet.
+- [x] 2026-12-24: the first picture of the game drawn by vitaGL in Vita3K, without the shader compiler:
+  the memory card screen, 6 draws, by eye the same as the Mac's. `DHD_PICTURE_DUMP` (`port/vita/picture_dump.inc`)
+  writes the native renderer's pictures on a PC; `port/vita/viewer.c` draws one (flat 2D only: no
+  depth, alpha test, fog, conversions or surface reads). Nothing has run on a console yet.
+- [x] 2026-12-24: `port/vita/gl_render.c` (`dhd_render.h` on vitaGL) and the whole game in Vita3K: title,
+  menus with the pad, and a race with its riders and HUD. Not run to a finish line.
+- [x] 2026-12-24: speed, in Vita3K on a Mac in low power mode (so for comparison only): race fly-by 25-44
+  fps, starting grid 16. In use: heap 116-125 MiB, GL 209 of 235 MiB.
+- [ ] Page conversions and alpha uploads of the native renderer are not drawn; colours differ in places.
+- [ ] A race in Vita3K, then on the console with times per thread; GO or NO-GO for 30 FPS.
 
 ## Decisions
 
 - 30 FPS locked cap (owner's choice, 2026-12-05): a frame costs 33.3 ms; 60 was rejected with the
   budget numbers, per the "warn once, then proceed" rule.
-- Render path: placeholder via libvita2d only. The real path is native sceGxm behind the
-  `dhd_render.h` C ABI (55 exports, layouts already checked i686-safe), with vitaGL as fallback;
-  vkvita is out — the project targets neither Vulkan nor SDL3's GPU API (owner's contract).
+- Render path (owner, 2026-12-24, replacing 2026-12-05's native sceGxm): **vitaGL** behind the
+  `dhd_render.h` C ABI. wgpu has no Vita backend, so this is a second implementation of that ABI, the
+  Vita's only one. The owner wants a picture first and speed after.
+- Tests run in Vita3K; its speed says nothing about the console's. Its Vulkan renderer draws
+  vitaGL's `glScissor` wrong (Vita3K issue 4064), so test builds will cut in the shader.
+- Shaders: vitaGL starts without `libshacccg.suprx` and takes precompiled GXPs through
+  `glShaderBinary`, in its own wrapping (a count of matrix uniforms, their parameter numbers, the GXP).
+  The compiler is needed only to make our own GXPs, so a package can ship them and players need none.
+- Every draw sets its attribute pointers and passes `first` 0: with `first` set, Vita3K loses the
+  vertices numbered `count` and up (seen with client arrays and with a buffer; vitaGL or Vita3K, not settled).
+- Guest memory: a table of 512 host bases, one per 4 MiB of guest address, instead of mapped RAM
+  views; every view points at the one 32 MB block.
 - The Native VU translated loops (finding 194, WGSL in `port/gs`) are part of the renderer slice
   cost, not the spike; the spike may lean on the emulated VU1 only because it is a measurement
   target, never a shipping path (AGENTS decision table).
 - Game data stays the owner's retail ISO (SHA-1 checked, finding 053), copied by them to the
   memory card; nothing game-related is ever committed.
 - All lane work runs inline or through native OpenCode agents; no agy delegation (owner's call).
-- Toolchain: vitasdk release 2026.08 pinned (Docker image, multi-arch) for reproducible builds;
-  the machine's `/usr/local/vitasdk` is for exploration only.
+- Toolchain: the installed vitasdk (gcc 15.2, built 2026-05-24) for now; a pinned release before any
+  package is published.
+
+- The VU thread was the limit (its meshes were about 25 of 36 ms in the menus). `mesh_jobs.inc` copies a
+  batch's input and lets two workers build it, the GS thread taking the items in order. That spreads the
+  work; dropping the batches that are wholly beside the picture (6 to 52% of the mesh vertices in the
+  seven scenes measured) removes it.
+- Shadows and the lens flare are off by default. The flare also needs the Z probe's read-back, which
+  `gl_render.c` does not have: it was drawn through the hills.
 
 ## Surprises
 
-None yet; the mmap absence is expected and owned by T3.
+- `off_t` is 32 bits in vitasdk and the disc image is 2.5 GB: seeks past 2 GB went wrong. `host_vita.c` has 64-bit ones.
+- vitaGL's precompiled vertex shader takes a float3 position and sets w to 1. Three bytes of it are changed
+  (`port/vita/shaders/README.md`) so that clip-space positions go through; seen in Vita3K only.
+- The FPSCR's rounding and denormal modes made the VU's maths two to three times slower; the graphics
+  threads stay in NEON's own mode, so results are to nearest and not toward zero.
+- Out of memory showed as the game closing: newlib's `_exit` freed the heap under the running threads.
+- vitaGL (the installed build) stores the Z buffer between scenes and does not load it back: after the
+  rider's shadow was drawn, the rider was gone. `gl_render.c` wraps `sceGxmBeginScene` to ask for both.
+- A command joins batches from all over a picture, so its vertices' range can pass 65536: only those it
+  uses are copied.
 
 ## Result
 

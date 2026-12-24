@@ -18,6 +18,9 @@ void host_os_system(char *out, unsigned size);
 #ifdef _WIN32
 #define host_fseek _fseeki64
 #define host_ftell _ftelli64
+#elif defined(__vita__)  /* its off_t has 32 bits, and the disc image 2.4 GB (port/vita/host_vita.c) */
+int host_fseek(FILE *f, long long offset, int whence);
+long long host_ftell(FILE *f);
 #else
 #define host_fseek fseeko
 #define host_ftell ftello

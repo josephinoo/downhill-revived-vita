@@ -1,0 +1,165 @@
+/* The Vita's half of host_api.h: what host_posix.c is on the other POSIX hosts (finding 299). No page
+   protection and no access-fault guard: both report that they are not there. */
+#include <errno.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/kernel/processmgr.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdio_ext.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "host_api.h"
+#include "host_os.h"
+
+#define DATA "ux0:data/downhill"
+int _newlib_heap_size_user = 160 * 1024 * 1024;   /* vitaGL takes what is left of the memory (gl_render.c start) */
+unsigned int sceUserMainThreadStackSize = 1024 * 1024;
+
+/* newlib's descriptor (its vitadescriptor.h): the system's file comes first. */
+typedef struct { SceUID file; } Descriptor;
+Descriptor *__vita_fd_grab(int fd);
+int __vita_fd_drop(Descriptor *);
+
+/* A line with what may be return addresses on this thread's stack, for addr2line on game.elf. */
+static void callers(const char *what, int value)
+{
+    uint32_t *sp = __builtin_frame_address(0);
+    char line[256];
+    int n = snprintf(line, sizeof line, "vita: %s (%d); callers:", what, value);
+    for (int i = 0, found = 0; i < 400 && found < 16; i++)
+        if (sp[i] > 0x81000000 && sp[i] < 0x824b0000 && sp[i] & 1) { n += snprintf(line + n, sizeof line - n, " %08x", (unsigned)sp[i] & ~1u); found++; }
+    line[n++] = '\n';
+    SceUID f = sceIoOpen(DATA "/exit.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    if (f >= 0) { sceIoWrite(f, line, n); sceIoClose(f); }
+}
+
+/* newlib's gives the heap back while the other threads still run on it. */
+void __wrap__exit(int code)
+{
+    callers("exit", code);
+    sceKernelExitProcess(code);
+    for (;;) {}
+}
+
+/* newlib's lseek reads through a null descriptor when the file is not open: an error here. */
+struct _reent;
+off_t __real__lseek_r(struct _reent *, int, off_t, int);
+off_t __wrap__lseek_r(struct _reent *r, int fd, off_t offset, int whence)
+{
+    Descriptor *d = fd < 0 ? NULL : __vita_fd_grab(fd);
+    if (!d) {
+        callers("seek in a file that is not open", fd);
+        errno = EBADF;
+        return -1;
+    }
+    __vita_fd_drop(d);
+    return __real__lseek_r(r, fd, offset, whence);
+}
+
+static long long seek64(FILE *f, long long offset, int whence)
+{
+    Descriptor *d = __vita_fd_grab(fileno(f));
+    if (!d) return -1;
+    long long at = sceIoLseek(d->file, offset, whence);
+    __vita_fd_drop(d);
+    return at;
+}
+
+/* Where the program is in the file: what stdio read ahead does not count, what it has yet to write does. */
+long long host_ftell(FILE *f)
+{
+    if (__fwriting(f) && fflush(f)) return -1;
+    long long at = seek64(f, 0, SCE_SEEK_CUR);
+    return at < 0 ? -1 : at - (__fwriting(f) ? 0 : f->_r);
+}
+
+/* stdio's buffer is dropped, so its own (32-bit) idea of the position is never used. */
+int host_fseek(FILE *f, long long offset, int whence)
+{
+    if (__fwriting(f) && fflush(f)) return -1;
+    if (whence == SEEK_CUR && !__fwriting(f)) offset -= f->_r;
+    __fpurge(f);
+    clearerr(f);
+    return seek64(f, offset, whence) < 0 ? -1 : 0;
+}
+
+unsigned long host_last_error(void) { return (unsigned long)errno; }
+
+/* The data folder stands for the executable's: dhd.ini, saves and dhd.log go there. */
+unsigned host_exe_path(char *out, unsigned size)
+{
+    int n = snprintf(out, size, "%s", DATA "/dhd64");
+    return n > 0 && (unsigned)n < size ? (unsigned)n : 0;
+}
+
+void host_exit(int code)
+{
+    void host_log_drain(void);
+    host_log_drain();
+    fflush(NULL);
+    sceKernelExitProcess(code);
+    for (;;) {}
+}
+
+/* The callers speak MXCSR (host_posix.c): RC in bits 13-14 is FPSCR's RMode (22-23), FTZ/DAZ its FZ. */
+static const unsigned rc_to_rmode[4] = {0, 2, 1, 3}, rmode_to_rc[4] = {0, 2, 1, 3};
+unsigned host_fp_csr(void)
+{
+    uint32_t v;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(v));
+    return 0x1F80u | rmode_to_rc[v >> 22 & 3] << 13 | (v >> 24 & 1 ? 0x8040u : 0);
+}
+void host_fp_set_csr(unsigned csr)
+{
+    uint32_t v = rc_to_rmode[csr >> 13 & 3] << 22 | (csr & 0x8040u ? 1u << 24 : 0);
+    __asm__ volatile("vmsr fpscr, %0" :: "r"(v) : "memory");
+}
+
+uint64_t host_cycles(void) { return sceKernelGetProcessTimeWide() * 1000u; }
+
+void host_putenv_s(const char *name, const char *value)
+{
+    if (!value || !*value) unsetenv(name);
+    else setenv(name, value, 1);
+}
+void host_putenv(const char *text)
+{
+    const char *eq = strchr(text, '=');
+    char name[256];
+    if (!eq || eq == text || (size_t)(eq - text) >= sizeof name) return;
+    memcpy(name, text, (size_t)(eq - text));
+    name[eq - text] = 0;
+    host_putenv_s(name, eq + 1);
+}
+
+int host_mem_protect(uint32_t at, uint32_t size, int protection) { (void)at; (void)size; (void)protection; return 0; }
+int host_fault_guard(int (*on_fault)(uint32_t address)) { (void)on_fault; return 0; }
+int host_fault_guard_here(void) { return 0; }
+void host_code_range(uintptr_t *lo, uintptr_t *hi) { *lo = *hi = 0; }
+uintptr_t host_heartbeat_eip(void) { return 0; }
+
+static void (*heartbeat_beat)(void);
+static void *heartbeat_run(void *unused)
+{
+    for (;;) { sleep(30); heartbeat_beat(); }
+    return unused;
+}
+void host_heartbeat_start(void (*beat)(void))
+{
+    pthread_t t;
+    heartbeat_beat = beat;
+    if (pthread_create(&t, NULL, heartbeat_run, NULL) == 0) pthread_detach(t);
+}
+
+void host_os_system(char *out, unsigned size) { snprintf(out, size, "PS Vita, Cortex-A9 (armv7)"); }
+FILE *host_os_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+
+/* vitaGL names its shader cache folder from 12 uninitialised bytes, and Vita3K's answer has no end: a
+   folder of garbage, or the emulator's end. build_vita.py links the call through here. */
+int __real_sceAppMgrAppParamGetString(int pid, int param, char *out, int size);
+int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
+{
+    if (param == 12) memset(out, 0, 12);
+    return __real_sceAppMgrAppParamGetString(pid, param, out, size);
+}

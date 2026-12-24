@@ -83,6 +83,9 @@ static inline __attribute__((always_inline)) __m128i vu_neon_cvttps_epi32(__m128
 }
 #undef _mm_cvttps_epi32
 #define _mm_cvttps_epi32(a) vu_neon_cvttps_epi32(a)
+#elif defined(__arm__)  /* the Vita (finding 299): SIMDe alone, ARMv7 NEON */
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#include <simde/x86/sse2.h>
 #else
 #include <xmmintrin.h>
 #include <emmintrin.h>
@@ -1940,15 +1943,15 @@ int ps2_vu1_run(ps2_cpu *cpu, unsigned addr, unsigned top, unsigned itop,
 {
     /* VU arithmetic truncates rather than rounding to nearest. Keep this local
        to the VU so the EE/host and the native VU0 routines (vu0_micro.c) retain theirs. */
-#ifndef PS2_VU_IEEE
+#if !defined(PS2_VU_IEEE) && !defined(__arm__)  /* __arm__: the graphics threads stay in NEON's mode (graphics_queue.c) */
     unsigned control = host_fp_csr();
 #endif
     /* Its FMACs intentionally overflow before the existing bitwise clamp.
        Keep host exceptions masked here even during EE first-fault diagnostics. */
-#ifndef PS2_VU_IEEE  /* plain IEEE ops (operand4): no VU mode, and the shared FP word untouched */
+#if !defined(PS2_VU_IEEE) && !defined(__arm__)  /* plain IEEE ops (operand4): no VU mode, and the shared FP word untouched */
     host_fp_set_csr((control & ~0x603F) | 0xFFC0); /* toward zero, FTZ/DAZ, host masks */
 #endif
-#if defined(PS2_VU_AOT) && !defined(PS2_VU_AOT_EMBED) && !defined(__wasm__) &&     (defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__))
+#if defined(PS2_VU_AOT) && !defined(PS2_VU_AOT_EMBED) && !defined(__wasm__) &&     (defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__))
     /* 64-bit host: ps2_image_load (memory.c) runs in the wasm module, whose copy of this file has
        no AOT, so it never fills this copy's block and kernel words. Take them from the same loaded
        image in guest RAM before the first VU1 program, as i686 does at its image load. Without
@@ -1960,7 +1963,7 @@ int ps2_vu1_run(ps2_cpu *cpu, unsigned addr, unsigned top, unsigned itop,
     }
 #endif
     int result = run(cpu, addr, 1, top, itop, kick, opaque);
-#ifndef PS2_VU_IEEE
+#if !defined(PS2_VU_IEEE) && !defined(__arm__)
     host_fp_set_csr(control);
 #endif
     return result;

@@ -2422,6 +2422,7 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
     /* native_exact's bookkeeping of the Z buffer's width (and the band's place), with no vertices:
        nothing of a mesh is drawn or logged exactly */
     if (!(h->flags & GS_MESH_SHADOW)) native_exact(n, g, 4, NULL, 0, prim, ctxt);
+    if (!h->indices) return;   /* the Vita's batches beside the picture */
     uint64_t xy = native_offset(g, ctxt);
     const float offset[2] = {(float)(xy & 65535), (float)(xy >> 32 & 65535)};
     const NativeConstants *k = &n->current.constants;

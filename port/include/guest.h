@@ -35,7 +35,11 @@ extern uintptr_t guest_base;
 #include "../host64/memory_layout.h"
 #define GUEST_TWO_PARTS HOST64_TWO_PARTS
 #endif
-#if GUEST_TWO_PARTS
+#if defined(__vita__)
+#include "../vita/memory_access_vita.h"
+#define GUEST(addr) ((void *)vita_host((uint32_t)(addr)))
+#define GADDR(ptr) vita_guest_address((uintptr_t)(ptr))
+#elif GUEST_TWO_PARTS
 /* iOS (finding 258): the guest's memory is two parts with other mappings of the process between
    and above them; an address there ends the process as the guest's own fault does
    (guest_memory_posix.c), never reaching what lies there. */
@@ -64,7 +68,7 @@ static inline uint32_t guest_address(uintptr_t p)
 
 /* Guest address of a host pointer (or of a host address held in an integer). The result is
    32 bits: on a 64-bit host it is only meaningful for pointers that point into guest memory. */
-#if !GUEST_TWO_PARTS
+#if !GUEST_TWO_PARTS && !defined(__vita__)
 #define GADDR(ptr) ((uint32_t)((uintptr_t)(ptr) - GUEST_BASE))
 #endif
 

@@ -1,0 +1,1026 @@
+/* The native renderer's GPU half (dhd_render.h, dhd_render_ext.h) on vitaGL (finding 299): what
+   port/render/src/native does with wgpu, which the Vita does not have. One program (shaders/README.md):
+   texel times vertex colour, then an alpha test; the rest of the GS's pixel is made from its blending,
+   from copies of a texture (region wrap, opaque alpha) and from further passes (alpha channel, fog).
+   Only the native render thread calls GL; textures are created anywhere and uploaded when first drawn.
+   shortcut: no GS floor() steps, colour conversions, Z reads or alpha uploads (counted in the log);
+   they need shaders of our own, for which libshacccg.suprx must compile them once. */
+#include <arm_neon.h>
+#include <malloc.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/gxm.h>
+#include <vitaGL.h>
+#include "dhd_render.h"
+#include "dhd_render_ext.h"
+
+enum { SCREEN_W = 960, SCREEN_H = 544, SURFACES = 48 };
+enum { F_TEXTURED = 1, F_TCC = 2, F_FOG = 16, F_LINEAR = 32, F_ATEST = 64, F_FAILING = 128, F_TEXA = 256,
+       F_PREMULTIPLIED = 512, F_MESH = 4096, F_TWO_SIDED = 8192, F_AS_COLOUR = 16384 };
+enum { D3D_ZERO = 1, D3D_ONE = 2, D3D_SA = 5, D3D_ISA = 6, D3D_DA = 7, D3D_IDA = 8, D3D_DC = 9, D3D_F = 14, D3D_IF = 15 };
+enum { LOOK_PLAIN, LOOK_OPAQUE, LOOK_ALPHA };   /* a copy's alpha: as it is, 255, or alpha as the colour too */
+
+/* A copy of (a part of) a texture as the GPU has it. */
+typedef struct View {
+    struct View *next;
+    GLuint name;
+    uint32_t x, y, w, h;
+    uint8_t look, wrap_u, wrap_v, linear;   /* wrap_*: 0 repeat, 1 clamp */
+} View;
+struct DhdrTexture { int references; uint32_t w, h; View *views; uint32_t pixels[]; };
+typedef struct Surface { GLuint texture, frame, colour; uint32_t w, h, scale, depth; } Surface;   /* colour: what a Z surface's frame draws into */
+struct DhdrNative { Surface surface[SURFACES]; int display; uint32_t shown[12]; GLuint movie; uint32_t movie_w, movie_h; };
+struct DhdrSurface { int unused; };
+typedef struct Corner { float x, y, z, w, u, v, r, g, b, a; } Corner;
+
+static GLuint program, white, spare_name, spare_frame;
+static uint32_t spare_w, spare_h;
+static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_clip, u_cut, u_test, u_env, u_fog, u_fog_colour, u_fog_near, u_fog_far;
+static struct { uint32_t draws, conversions, zreads, alpha, meshes, bound_self, highlight, no_room; } counts;
+
+static void say(const char *format, ...)
+{
+    char line[256];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    if (n > 0) dhd_host_log(line, n < (int)sizeof line ? (size_t)n : sizeof line - 1);
+}
+
+/* ---- where a picture's time goes: a line every 3 s, each thread's busy ms a picture ---- */
+
+extern void graphics_wait_seconds(double out[3]);
+extern void host_log_drain(void);
+static uint64_t spent[3];   /* us drawing, presenting, in the swap */
+static uint64_t now_us(void) { return sceKernelGetProcessTimeWide(); }
+static void timing(void)
+{
+    static uint64_t since, before[3];
+    static double waited[3];
+    static unsigned pictures;
+    uint64_t now = now_us();
+    pictures++;
+    if (since && now - since < 3000000) return;
+    double wait[3], wall = (now - since) / 1e3;
+    graphics_wait_seconds(wait);
+    if (since)
+        say("vita time: %.1f fps, ms a picture: whole %.1f, game %.1f, vu %.1f, gs %.1f, gl draw %.1f, present %.1f, swap %.1f; draws %u; MiB in use: heap %u, GL %u of %u",
+            pictures * 1e3 / wall, wall / pictures, (wall - (wait[0] - waited[0]) * 1e3) / pictures,
+            (wall - (wait[1] - waited[1]) * 1e3) / pictures, (wall - (wait[2] - waited[2]) * 1e3) / pictures,
+            (spent[0] - before[0]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
+            (unsigned)counts.draws, (unsigned)(mallinfo().uordblks >> 20), (unsigned)((vglMemTotal(VGL_MEM_ALL) - vglMemFree(VGL_MEM_ALL)) >> 20),
+            (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20));
+    memcpy(before, spent, sizeof before);
+    memcpy(waited, wait, sizeof waited);
+    since = now;
+    pictures = 0;
+    host_log_drain();
+}
+
+/* ---- start ---- */
+
+/* glShaderBinary takes vitaGL's own form: how many matrix uniforms, their parameters' numbers, the GXP. */
+static GLuint shader(GLenum kind, const char *path, uint32_t matrices, const uint32_t *numbers)
+{
+    FILE *f = fopen(path, "rb");
+    static uint32_t data[1024];
+    size_t front = 4 + 4 * matrices, size = 0;
+    data[0] = matrices;
+    if (matrices) memcpy(data + 1, numbers, 4 * matrices);
+    if (f) { size = fread((char *)data + front, 1, sizeof data - front, f); fclose(f); }
+    if (!size) { say("vita gl: no shader %s", path); abort(); }
+    GLuint s = glCreateShader(kind);
+    glShaderBinary(1, &s, 0, data, front + size);
+    return s;
+}
+
+static void upload(const void *pixels, uint32_t w, uint32_t h)
+{
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+static void memory(const char *when)
+{
+    SceKernelFreeMemorySizeInfo m = {.size = sizeof m};
+    sceKernelGetFreeMemorySize(&m);
+    say("vita gl: %s: free user %d KiB, CDRAM %d KiB, phycont %d KiB; pools %u %u %u %u KiB", when, m.size_user >> 10,
+        m.size_cdram >> 10, m.size_phycont >> 10, (unsigned)(vglMemTotal(VGL_MEM_RAM) >> 10), (unsigned)(vglMemTotal(VGL_MEM_VRAM) >> 10),
+        (unsigned)(vglMemTotal(VGL_MEM_SLOW) >> 10), (unsigned)(vglMemTotal(VGL_MEM_EXTERNAL) >> 10));
+}
+
+/* The GPU keeps Z in its tiles: a target drawn to again (after a rider's shadow) has it only when its scene
+   loads what the last one stored, and vitaGL asks for the store alone. */
+int __real_sceGxmBeginScene(SceGxmContext *, unsigned, const SceGxmRenderTarget *, const SceGxmValidRegion *, SceGxmSyncObject *,
+                            SceGxmSyncObject *, const SceGxmColorSurface *, const SceGxmDepthStencilSurface *);
+int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxmRenderTarget *target, const SceGxmValidRegion *region,
+                            SceGxmSyncObject *vertex, SceGxmSyncObject *fragment, const SceGxmColorSurface *colour,
+                            const SceGxmDepthStencilSurface *depth)
+{
+    SceGxmDepthStencilSurface kept;
+    if (depth) {
+        kept = *depth;
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+        sceGxmDepthStencilSurfaceSetForceStoreMode(&kept, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+    }
+    return __real_sceGxmBeginScene(context, flags, target, region, vertex, fragment, colour, depth ? &kept : NULL);
+}
+
+/* On the render thread, before its first GL call: GXM belongs to the thread that made it. */
+static void start(void)
+{
+    if (program) return;
+    __asm__ volatile("vmsr fpscr, %0" :: "r"(3u << 24));   /* NEON's own mode, as the other graphics threads (graphics_queue.c) */
+    /* what stays free for the rest of the game (threads, sound) of the memory vitaGL would take */
+    memory("before");
+    if (!vglInitExtended(0, SCREEN_W, SCREEN_H, 32 << 20, SCE_GXM_MULTISAMPLE_NONE)) say("vita gl: vglInitExtended said no");
+    memory("after");
+    static const uint32_t matrices[3] = {3, 6, 7};   /* wvp, modelview, texmat */
+    program = glCreateProgram();
+    glAttachShader(program, shader(GL_VERTEX_SHADER, "app0:scene_v.gxp", 3, matrices));
+    glAttachShader(program, shader(GL_FRAGMENT_SHADER, "app0:scene_f.gxp", 0, NULL));
+    glLinkProgram(program);
+    glUseProgram(program);
+    at_position = glGetAttribLocation(program, "position");
+    at_uv = glGetAttribLocation(program, "texcoord");
+    at_colour = glGetAttribLocation(program, "color");
+    u_wvp = glGetUniformLocation(program, "wvp"); u_texmat = glGetUniformLocation(program, "texmat");
+    u_clip = glGetUniformLocation(program, "clip_plane0");
+    u_cut = glGetUniformLocation(program, "alphaCut"); u_test = glGetUniformLocation(program, "alphaOp");
+    u_env = glGetUniformLocation(program, "texEnv"); u_fog = glGetUniformLocation(program, "fog_mode");
+    u_fog_colour = glGetUniformLocation(program, "fogColor");
+    u_fog_near = glGetUniformLocation(program, "fog_near"); u_fog_far = glGetUniformLocation(program, "fog_far");
+    glUniform1i(u_clip, 0); glUniform1i(u_fog, 3); glUniform1i(glGetUniformLocation(program, "tex"), 0);
+    glEnableVertexAttribArray(at_position); glEnableVertexAttribArray(at_uv); glEnableVertexAttribArray(at_colour);
+    static const uint32_t pixels[64] = {[0 ... 63] = 0xFFFFFFFF};
+    glGenTextures(1, &white);
+    glBindTexture(GL_TEXTURE_2D, white);
+    upload(pixels, 8, 8);
+    glDisable(GL_CULL_FACE);
+    say("vita gl: %s, attributes %d %d %d, uniforms %d %d %d, error %x, free RAM %u KiB VRAM %u KiB", glGetString(GL_VERSION),
+        at_position, at_uv, at_colour, (int)(u_wvp != -1), (int)(u_texmat != -1), (int)(u_test != -1), glGetError(),
+        (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10), (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10));
+}
+
+int dhdr_device_init(const DhdrDeviceDesc *d) { return d->abi == DHDR_ABI_VERSION; }
+const char *dhdr_adapter_name(void) { return "PS Vita SGX543MP4+ (vitaGL)"; }
+uint32_t dhdr_device_features(void) { return DHDR_FEAT_RENDER_PIPELINES; }
+uint32_t dhdr_device_max_texture(void) { return 4096; }
+const char *dhdr_version(void) { return "vita gl_render"; }
+int dhdr_device_lost(void) { return 0; }
+uint32_t dhdr_perf_read(uint64_t *out, uint32_t count) { memset(out, 0, count * sizeof *out); return count; }
+void dhdr_memory_report(const char *what, uint64_t asked) { say("out of memory: %s, %u KiB asked", what, (unsigned)(asked >> 10)); }
+int dhdr_native_meshes(void) { return 1; }
+void dhdr_native_pipeline_list(const char *path) { (void)path; }
+const char *dhdr_native_pipeline_crash(uint64_t *key) { *key = 0; return NULL; }
+void dhdr_picture(float b, float c, float s, float g) { (void)b; (void)c; (void)s; (void)g; }
+
+/* ---- textures ---- */
+
+static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;
+static View *dead;   /* released textures' views, for the render thread to delete */
+
+DhdrTexture *dhdr_texture_create(const uint32_t *rgba, uint32_t w, uint32_t h)
+{
+    DhdrTexture *t = w && h && w <= 4096 && h <= 4096 ? malloc(sizeof *t + (size_t)w * h * 4) : NULL;
+    if (!t) { dhdr_memory_report("texture", (uint64_t)w * h * 4); return NULL; }
+    t->references = 1; t->w = w; t->h = h; t->views = NULL;
+    memcpy(t->pixels, rgba, (size_t)w * h * 4);
+    return t;
+}
+DhdrTexture *dhdr_replace_create(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t levels)
+{
+    (void)levels;
+    return dhdr_texture_create((const uint32_t *)rgba, w, h);
+}
+void dhdr_texture_retain(DhdrTexture *t) { __atomic_fetch_add(&t->references, 1, __ATOMIC_RELAXED); }
+void dhdr_texture_release(DhdrTexture *t)
+{
+    if (!t || __atomic_fetch_sub(&t->references, 1, __ATOMIC_ACQ_REL) != 1) return;
+    pthread_mutex_lock(&dead_lock);
+    while (t->views) { View *v = t->views; t->views = v->next; v->next = dead; dead = v; }
+    pthread_mutex_unlock(&dead_lock);
+    free(t);
+}
+static void bury(void)
+{
+    pthread_mutex_lock(&dead_lock);
+    View *v = dead;
+    dead = NULL;
+    pthread_mutex_unlock(&dead_lock);
+    while (v) { View *next = v->next; glDeleteTextures(1, &v->name); free(v); v = next; }
+}
+
+static void sampler(int wrap_u, int wrap_v, int linear)
+{
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_v ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+}
+
+/* Binds the part of t that look and the wraps ask for, made at its first use. */
+static void bind_view(DhdrTexture *t, const View *want)
+{
+    View *v = t->views;
+    while (v && !(v->x == want->x && v->y == want->y && v->w == want->w && v->h == want->h && v->look == want->look)) v = v->next;
+    if (!v) {
+        if (!(v = malloc(sizeof *v))) { glBindTexture(GL_TEXTURE_2D, white); return; }
+        *v = *want;
+        v->wrap_u = 255;
+        glGenTextures(1, &v->name);
+        glBindTexture(GL_TEXTURE_2D, v->name);
+        const uint32_t *pixels = t->pixels;
+        uint32_t *made = NULL;
+        if (v->look != LOOK_PLAIN || v->w != t->w || v->h != t->h) {
+            if (!(made = malloc((size_t)v->w * v->h * 4))) { dhdr_memory_report("texture view", (uint64_t)v->w * v->h * 4); }
+            else {
+                for (uint32_t y = 0; y < v->h; y++)
+                    for (uint32_t x = 0; x < v->w; x++) {
+                        uint32_t p = t->pixels[(y + v->y) * t->w + x + v->x];
+                        made[y * v->w + x] = v->look == LOOK_OPAQUE ? p | 0xFF000000u : v->look == LOOK_ALPHA ? (p >> 24) * 0x01010101u : p;
+                    }
+                pixels = made;
+            }
+        }
+        upload(pixels, v->w, v->h);
+        free(made);
+        v->next = t->views;
+        t->views = v;
+    } else glBindTexture(GL_TEXTURE_2D, v->name);
+    if (v->wrap_u != want->wrap_u || v->wrap_v != want->wrap_v || v->linear != want->linear) {
+        sampler(want->wrap_u, want->wrap_v, want->linear);
+        v->wrap_u = want->wrap_u; v->wrap_v = want->wrap_v; v->linear = want->linear;
+    }
+}
+
+/* One axis of a CLAMP mode (native.wgsl wrap_coordinate): the texels it reaches and how they go on. */
+static void axis(uint32_t mode, uint32_t low, uint32_t high, uint32_t size, uint32_t *at, uint32_t *length, uint8_t *clamp)
+{
+    *at = 0; *length = size; *clamp = mode == 1 || mode == 2;
+    if (mode == 2 && low < size && high >= low) { *at = low; *length = (high < size ? high : size - 1) - low + 1; }
+    if (mode == 3 && high < size && low + 1 + high <= size) { *at = high; *length = low + 1; }
+}
+
+/* ---- surfaces ---- */
+
+DhdrNative *dhdr_native_create(uint32_t flags)
+{
+    (void)flags;
+    DhdrNative *n = calloc(1, sizeof *n);
+    if (n) n->display = -1;
+    return n;
+}
+void dhdr_native_destroy(DhdrNative *n) { free(n); }
+void dhdr_native_options(DhdrNative *n, uint32_t flags) { (void)n; (void)flags; }
+
+/* The vertices go straight into buffers the GPU reads, one a picture in turn: vitaGL's own copy of a
+   plain array loses all but its first vertices when attributes share it. */
+enum { RINGS = 3, RING_CORNERS = 160000, RING_INDICES = 480000 };
+static GLuint ring[RINGS], ring_index[RINGS];
+static Corner *ring_memory[RINGS];
+static uint16_t *ring_indices[RINGS];
+static uint32_t ring_at, ring_index_at, ring_now;
+
+static void *mapped(GLenum target, GLuint *name, uint32_t size)
+{
+    glGenBuffers(1, name);
+    glBindBuffer(target, *name);
+    glBufferData(target, size, NULL, GL_DYNAMIC_DRAW);
+    void *at = glMapBuffer(target, GL_WRITE_ONLY);
+    glUnmapBuffer(target);
+    say("vita gl: buffer of %u KiB at %p, error %x", (unsigned)(size >> 10), at, glGetError());
+    return at;
+}
+static Corner *room(uint32_t count)
+{
+    if (!ring[ring_now]) {
+        ring_memory[ring_now] = mapped(GL_ARRAY_BUFFER, &ring[ring_now], RING_CORNERS * sizeof(Corner));
+        ring_indices[ring_now] = mapped(GL_ELEMENT_ARRAY_BUFFER, &ring_index[ring_now], RING_INDICES * 2);
+    }
+    if (!ring_memory[ring_now] || !ring_indices[ring_now] || count > RING_CORNERS - ring_at) { counts.no_room++; return NULL; }
+    Corner *c = ring_memory[ring_now] + ring_at;
+    ring_at += count;
+    return c;
+}
+/* count indices from place first of this picture's, counted from c. */
+static void draw_corners(const Corner *c, uint32_t first, uint32_t count)
+{
+    const char *at = (const char *)((c - ring_memory[ring_now]) * sizeof *c);
+    glBindBuffer(GL_ARRAY_BUFFER, ring[ring_now]);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring_index[ring_now]);
+    glVertexAttribPointer(at_position, 4, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, x));
+    glVertexAttribPointer(at_uv, 2, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, u));
+    glVertexAttribPointer(at_colour, 4, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, r));
+    glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, (const void *)(uintptr_t)(first * 2));
+}
+static void draw_quad(const Corner q[6])
+{
+    Corner *c = room(6);
+    if (!c) return;
+    if (ring_index_at + 6 > RING_INDICES) { counts.no_room++; return; }
+    memcpy(c, q, 6 * sizeof *c);
+    for (int i = 0; i < 6; i++) ring_indices[ring_now][ring_index_at + i] = i;
+    draw_corners(c, ring_index_at, 6);
+    ring_index_at += 6;
+}
+
+/* This program takes a matrix by rows: pixels (y down) and depth 0..1 to clip space; a frame buffer's row 0 is its texture's. */
+static void project(uint32_t w, uint32_t h, int screen)
+{
+    float sy = screen ? -2.0f / h : 2.0f / h, ty = screen ? 1 : -1;
+    const float m[16] = {2.0f / w, 0, 0, -1, 0, sy, 0, ty, 0, 0, 2, -1, 0, 0, 0, 1};
+    glUniformMatrix4fv(u_wvp, 1, GL_FALSE, m);
+    glViewport(0, 0, w, h);
+}
+static void texture_matrix(float su, float sv, float tu, float tv)
+{
+    const float m[16] = {su, 0, 0, tu, 0, sv, 0, tv, 0, 0, 1, 0, 0, 0, 0, 1};
+    glUniformMatrix4fv(u_texmat, 1, GL_FALSE, m);
+}
+
+/* The bound texture as it is, its part (u0, v0)-(u1, v1) over (x0, y0)-(x1, y1). */
+static void copy_quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1)
+{
+    const Corner q[6] = {{x0, y0, 0, 1, u0, v0, 1, 1, 1, 1}, {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1},
+                         {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1}, {x1, y1, 0, 1, u1, v1, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1}};
+    texture_matrix(1, 1, 0, 0);
+    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glColorMask(1, 1, 1, 1);
+    glUniform1i(u_test, 7); glUniform1i(u_env, 4);
+    draw_quad(q);
+}
+
+/* The whole target in one colour, and its Z to 0 (depth). glClear and glScissor draw nothing here: vitaGL
+   compiles their shaders on the console, which needs libshacccg.suprx. */
+static void fill(uint32_t w, uint32_t h, float grey, float alpha, int depth)
+{
+    const Corner q[6] = {{0, 0, 0, 1, 0, 0, grey, grey, grey, alpha}, {w, 0, 0, 1, 0, 0, grey, grey, grey, alpha},
+                         {0, h, 0, 1, 0, 0, grey, grey, grey, alpha}, {w, 0, 0, 1, 0, 0, grey, grey, grey, alpha},
+                         {w, h, 0, 1, 0, 0, grey, grey, grey, alpha}, {0, h, 0, 1, 0, 0, grey, grey, grey, alpha}};
+    texture_matrix(1, 1, 0, 0);
+    glBindTexture(GL_TEXTURE_2D, white);
+    glDisable(GL_BLEND);
+    glColorMask(1, 1, 1, 1);
+    if (depth) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); }
+    else { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); }
+    glUniform1i(u_test, 7); glUniform1i(u_env, 0);
+    draw_quad(q);
+}
+
+static GLuint frame_of(GLuint texture, uint32_t w, uint32_t h, int depth)
+{
+    GLuint frame;
+    glGenFramebuffers(1, &frame);
+    glBindFramebuffer(GL_FRAMEBUFFER, frame);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    project(w, h, 0);
+    fill(w, h, 0, 0, depth);
+    return frame;
+}
+static GLuint blank(uint32_t w, uint32_t h)
+{
+    GLuint name;
+    glGenTextures(1, &name);
+    glBindTexture(GL_TEXTURE_2D, name);
+    upload(NULL, w, h);
+    sampler(1, 1, 0);
+    return name;
+}
+
+/* Every surface has at least the screen's size, so any Z surface fits any colour one: vitaGL keeps the
+   depth buffer with the frame buffer object, at the colour texture's size. */
+int dhdr_native_surface(DhdrNative *n, uint32_t index, uint32_t scale, uint32_t w, uint32_t h, uint32_t depth, uint32_t out[2])
+{
+    start();
+    if (index >= SURFACES) return 0;
+    Surface *s = &n->surface[index], old = *s;
+    if (w < 640) w = 640;
+    if (h < 512) h = 512;
+    if (old.texture && old.w >= w && old.h >= h && old.scale == scale) { out[0] = old.w; out[1] = old.h; return 1; }
+    if (w < old.w) w = old.w;
+    if (h < old.h) h = old.h;
+    *s = (Surface){.w = (w + 7) & ~7u, .h = h, .scale = scale, .depth = depth};
+    s->texture = blank(s->w, s->h);
+    s->frame = frame_of(s->texture, s->w, s->h, depth != 0);
+    if (old.texture) {
+        if (!depth) {
+            glBindTexture(GL_TEXTURE_2D, old.texture);
+            project(s->w, s->h, 0);
+            copy_quad(0, 0, old.w, old.h, 0, 0, 1, 1);
+        }
+        glDeleteFramebuffers(1, &old.frame);
+        glDeleteTextures(1, &old.texture);
+        for (int i = 0; i < SURFACES; i++) n->surface[i].colour = 0;   /* a name may come back */
+    }
+    say("vita gl: surface %u %s %ux%u, error %x", (unsigned)index, depth ? "Z" : "colour", (unsigned)s->w, (unsigned)s->h, glGetError());
+    out[0] = s->w; out[1] = s->h;
+    return 1;
+}
+
+/* ---- the picture ---- */
+
+static GLenum factor(uint32_t d3d)
+{
+    switch (d3d) {
+    case D3D_ZERO: return GL_ZERO;
+    case D3D_SA: return GL_SRC_ALPHA;
+    case D3D_ISA: return GL_ONE_MINUS_SRC_ALPHA;
+    case D3D_DA: return GL_DST_ALPHA;
+    case D3D_IDA: return GL_ONE_MINUS_DST_ALPHA;
+    case D3D_DC: return GL_DST_COLOR;
+    default: return GL_ONE;
+    }
+}
+
+/* The alpha test as the shader's discard (alphaOp: 0 a < cut, 2 a == cut, 3 a != cut, 5 a >= cut, 6 all, 7 none). */
+static void alpha_test(const DhdrNativeConstants *k, float unit)
+{
+    int op = 7;
+    float cut = 0;
+    if (k->flags & F_ATEST) {
+        uint32_t test = k->atst;
+        static const uint8_t inverse[8] = {1, 0, 5, 6, 7, 2, 3, 4};
+        if (k->flags & F_FAILING) test = inverse[test & 7];
+        cut = k->aref + (test == 3 || test == 6);   /* <= r is < r + 1, > r is >= r + 1 */
+        op = test == 0 ? 6 : test == 1 ? 7 : test == 2 || test == 3 ? 5 : test == 4 ? 3 : test == 7 ? 2 : 0;
+        cut = (cut - 0.05f) / unit;
+    }
+    glUniform1i(u_test, op);
+    glUniform1f(u_cut, cut);
+}
+
+static float clamp1(float x) { return x > 1 ? 1 : x < 0 ? 0 : x; }
+
+/* A mesh draw's fog, A + B / w (native.wgsl native_mesh_vertex), as the shader's own, which is linear in
+   the depth: so is the mesh's 1 / w. Two of its vertices give the line. */
+static void mesh_fog(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *indices)
+{
+    const DhdrNativeConstants *k = &c->constants;
+    float q[2] = {0, 0}, z[2] = {0, 0}, far_z, near_z;
+    for (uint32_t i = 0, step = c->count / 32 + 1; i < c->count; i += step) {
+        const DhdrVertex *v = &p->vertices[indices ? indices[c->first + i] : c->first + i];
+        const float at = 1 / v->s, depth = v->z * at * k->mesh_offset[3];
+        if (!i || at < q[0]) { q[0] = at; z[0] = depth; }
+        if (!i || at > q[1]) { q[1] = at; z[1] = depth; }
+    }
+    const float f0 = (k->mesh_fog[0] + k->mesh_fog[1] * q[0]) / 255, f1 = (k->mesh_fog[0] + k->mesh_fog[1] * q[1]) / 255;
+    const float rise = z[1] - z[0] > 1e-7f ? (f1 - f0) / (z[1] - z[0]) : 0;
+    if (fabsf(rise) > 1e-6f) {   /* f = (far - z) / (far - near) */
+        far_z = z[0] - f0 / rise;
+        near_z = far_z + 1 / rise;
+    } else {   /* the same everywhere */
+        const float f = clamp1(f0 < k->mesh_fog[2] / 255 ? f0 : k->mesh_fog[2] / 255);
+        if (f > 0.999f) return;
+        far_z = 1e6f; near_z = far_z - 1e6f / (f > 1e-3f ? f : 1e-3f);
+    }
+    glUniform1i(u_fog, 0);
+    const float colour[4] = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 1};
+    glUniform4fv(u_fog_colour, 1, colour);
+    glUniform1f(u_fog_near, near_z); glUniform1f(u_fog_far, far_z);
+}
+
+static DhdrNative *drawing;
+static int bound_target = -2, bound_depth = -2;
+
+/* The colour surface target with the Z of surface depth (-1: none). */
+static void aim(int target, int depth)
+{
+    Surface *c = &drawing->surface[target], *z = depth >= 0 ? &drawing->surface[depth] : NULL;
+    if (target == bound_target && (depth < 0 || depth == bound_depth)) return;
+    if (z && z->texture && z->w == c->w && z->h == c->h) {
+        glBindFramebuffer(GL_FRAMEBUFFER, z->frame);
+        if (z->colour != c->texture)   /* vitaGL drops the frame buffer's Z with its colour */
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->texture, 0);
+        z->colour = c->texture;
+    } else glBindFramebuffer(GL_FRAMEBUFFER, c->frame);
+    bound_target = target; bound_depth = depth;
+    project(c->w, c->h, 0);
+}
+
+/* The spare texture as a copy of surface s, for a draw that reads its own target. */
+static GLuint spare_copy(const Surface *s)
+{
+    if (spare_w < s->w || spare_h < s->h) {
+        if (spare_name) { glDeleteFramebuffers(1, &spare_frame); glDeleteTextures(1, &spare_name); }
+        spare_w = s->w; spare_h = s->h;
+        spare_name = blank(spare_w, spare_h);
+        spare_frame = frame_of(spare_name, spare_w, spare_h, 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, spare_frame);
+    glBindTexture(GL_TEXTURE_2D, s->texture);
+    project(spare_w, spare_h, 0);
+    copy_quad(0, 0, s->w, s->h, 0, 0, 1, 1);
+    bound_target = bound_depth = -2;
+    return spare_name;
+}
+
+/* ---- the scissor, on the CPU: the GS interpolates every value linearly on the screen, so a cut is exact ---- */
+
+static DhdrVertex *cut;
+static uint32_t cut_capacity;
+
+static DhdrVertex between(const DhdrVertex *a, const DhdrVertex *b, float t)
+{
+    DhdrVertex v;
+    const float *from = &a->x, *to = &b->x;
+    float *out = &v.x;
+    for (int i = 0; i < 7; i++) out[i] = from[i] + (to[i] - from[i]) * t;
+    v.rgba = 0;
+    for (int i = 0; i < 32; i += 8) {
+        float x = a->rgba >> i & 255, y = b->rgba >> i & 255;
+        v.rgba |= (uint32_t)(x + (y - x) * t + 0.5f) << i;
+    }
+    return v;
+}
+
+static int cut_room(uint32_t wanted)
+{
+    if (wanted <= cut_capacity) return 1;
+    wanted += wanted / 2 + 1024;
+    DhdrVertex *grown = realloc(cut, wanted * sizeof *cut);
+    if (!grown) { dhdr_memory_report("scissor", wanted * sizeof *cut); return 0; }
+    cut = grown; cut_capacity = wanted;
+    return 1;
+}
+
+static inline float32x4_t inverse4(float32x4_t x)
+{
+    float32x4_t r = vrecpeq_f32(x);
+    r = vmulq_f32(r, vrecpsq_f32(x, r));
+    return vmulq_f32(r, vrecpsq_f32(x, r));
+}
+
+/* Translated VU1 batches' vertices (gs_mesh.h GsMeshVertex) as the GS would get them: native.wgsl
+   native_mesh_vertex, without its test for the guard band: a vertex off it lands on a 1/16 pixel too.
+   The VU thread clipped at the near bound, so w > 0 in every triangle. */
+static void mesh_vertices(DhdrVertex *o, const DhdrVertex *in, uint32_t n, const DhdrNativeConstants *k)
+{
+    const float32x4_t move = {0.5f - k->mesh_offset[0] * 0.0625f, 0.5f - k->mesh_offset[1] * 0.0625f, 0, 0};
+    const float32x4_t scale = {0.0625f, 0.0625f, k->mesh_offset[3] / 16, 0}, zero = vdupq_n_f32(0);
+    const float32x4_t most = {1e30f, 1e30f, k->mesh_offset[2], 1e30f}, least = {-1e30f, -1e30f, 0, -1e30f};
+    const float32x4_t fog_a = vdupq_n_f32(k->mesh_fog[0]), fog_b = vdupq_n_f32(k->mesh_fog[1]), fog_c = vdupq_n_f32(k->mesh_fog[2]);
+    for (uint32_t i = 0; i < n; i++) {
+        const float32x4_t clip = vld1q_f32(&in[i].x), uv = vld1q_f32(&in[i].t);   /* u, v, uz, rgba */
+        const float32x4_t q = inverse4(vdupq_lane_f32(vget_high_f32(clip), 1));
+        float32x4_t at = vminq_f32(vmaxq_f32(vmulq_f32(clip, q), least), most);
+        at = vcvtq_f32_s32(vcvtq_n_s32_f32(vsetq_lane_f32(0, at, 3), 4));   /* FTOI4: Z has 24 bits, so 28 */
+        at = vmlaq_f32(move, at, scale);
+        const float32x4_t stq = vmulq_f32(uv, q);
+        const float32x4_t fog = vmaxq_f32(vminq_f32(vmlaq_f32(fog_a, fog_b, q), fog_c), zero);
+        const uint32_t rgba = in[i].rgba;
+        vst1_f32(&o[i].x, vget_low_f32(at));
+        vst1q_lane_f32(&o[i].z, at, 2);
+        vst1_f32(&o[i].s, vget_low_f32(stq));
+        vst1q_lane_f32(&o[i].q, stq, 2);
+        vst1q_lane_f32(&o[i].fog, vmulq_n_f32(fog, 1 / 255.0f), 0);
+        o[i].rgba = rgba;
+    }
+}
+
+/* The command's triangles inside box (left, top, right, bottom): its vertices, and those cutting makes,
+   into cut; the triangles into this picture's indices. How many of both; 0 vertices: nothing to draw. */
+static uint32_t gather(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *indices, const float box[4], uint32_t *index_count)
+{
+    uint32_t low = c->first, high = c->first + c->count - 1;
+    if (indices) {
+        low = ~0u; high = 0;
+        for (uint32_t i = c->first; i < c->first + c->count; i++) {
+            if (indices[i] < low) low = indices[i];
+            if (indices[i] > high) high = indices[i];
+        }
+    }
+    *index_count = 0;
+    if (high >= p->vertex_count) return 0;
+    uint32_t n = high - low + 1;
+    /* A command joins batches from all over the picture: then only the vertices it uses, in the order of use. */
+    static uint32_t *place, place_capacity;   /* a picture's vertex: 1 + its place in this command */
+    static DhdrVertex *used;
+    static uint32_t used_capacity;
+    const DhdrVertex *from = p->vertices + low;
+    const int packed = indices && n > c->count / 2 + 64;
+    if (packed) {
+        if (place_capacity < p->vertex_count) {
+            free(place);
+            place_capacity = p->vertex_count + p->vertex_count / 2;
+            if (!(place = calloc(place_capacity, sizeof *place))) { place_capacity = 0; counts.no_room++; return 0; }
+        }
+        if (used_capacity < c->count) {
+            free(used);
+            used_capacity = c->count + c->count / 2;
+            if (!(used = malloc(used_capacity * sizeof *used))) { used_capacity = 0; counts.no_room++; return 0; }
+        }
+        n = 0;
+        for (uint32_t i = c->first; i < c->first + c->count; i++)
+            if (!place[indices[i]]) { used[n] = p->vertices[indices[i]]; place[indices[i]] = ++n; }
+        from = used;
+    }
+    if (!cut_room(n)) return 0;
+    int mesh = (c->constants.flags & F_MESH) != 0, cull = mesh && !(c->constants.flags & F_TWO_SIDED);
+    if (mesh) mesh_vertices(cut, from, n, &c->constants);
+    else memcpy(cut, from, n * sizeof *cut);
+    if (ring_index_at + c->count > RING_INDICES) { counts.no_room++; return 0; }
+    uint16_t *out_index = ring_indices[ring_now] + ring_index_at;
+    uint32_t made_indices = 0;
+    for (uint32_t i = 0; i + 2 < c->count; i += 3) {
+        uint32_t at[3];
+        unsigned all = 15, any = 0;
+        for (int k = 0; k < 3; k++) {
+            at[k] = packed ? place[indices[c->first + i + k]] - 1 : (indices ? indices[c->first + i + k] : c->first + i + k) - low;
+            const DhdrVertex *v = &cut[at[k]];
+            unsigned out = (v->x < box[0]) | (v->y < box[1]) << 1 | (v->x > box[2]) << 2 | (v->y > box[3]) << 3;
+            all &= out; any |= out;
+        }
+        if (all) continue;
+        if (cull) {
+            const DhdrVertex *v0 = &cut[at[0]], *v1 = &cut[at[1]], *v2 = &cut[at[2]];
+            if ((v1->x - v0->x) * (v2->y - v0->y) - (v1->y - v0->y) * (v2->x - v0->x) >= 0) continue;
+        }
+        if (!any) {
+            if (ring_index_at + made_indices + 3 > RING_INDICES) { counts.no_room++; break; }
+            for (int k = 0; k < 3; k++) out_index[made_indices++] = at[k];
+            continue;
+        }
+        DhdrVertex shape[2][8];
+        int count = 3, side = 0;
+        for (int k = 0; k < 3; k++) shape[0][k] = cut[at[k]];
+        for (int edge = 0; edge < 4 && count; edge++) {
+            if (!(any >> edge & 1)) continue;
+            const DhdrVertex *in = shape[side];
+            DhdrVertex *out = shape[side ^= 1];
+            int made = 0;
+            for (int k = 0; k < count; k++) {
+                const DhdrVertex *a = &in[k], *b = &in[(k + 1) % count];
+                float sign = edge < 2 ? 1 : -1;
+                float da = ((edge & 1 ? a->y : a->x) - box[edge]) * sign, db = ((edge & 1 ? b->y : b->x) - box[edge]) * sign;
+                if (da >= 0) out[made++] = *a;
+                if ((da >= 0) != (db >= 0)) out[made++] = between(a, b, da / (da - db));
+            }
+            count = made;
+        }
+        if (count < 3) continue;
+        if (!cut_room(n + count)) break;
+        if (ring_index_at + made_indices + 3 * (count - 2) > RING_INDICES) { counts.no_room++; break; }
+        memcpy(cut + n, shape[side], count * sizeof *cut);
+        for (int k = 2; k < count; k++) { out_index[made_indices++] = n; out_index[made_indices++] = n + k - 1; out_index[made_indices++] = n + k; }
+        n += count;
+    }
+    if (packed) for (uint32_t i = c->first; i < c->first + c->count; i++) place[indices[i]] = 0;
+    if (n > 65536) { counts.no_room++; return 0; }   /* shortcut: 16-bit indices; split the command if the log ever counts one */
+    *index_count = made_indices;
+    return made_indices ? n : 0;
+}
+
+static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *indices, uint32_t index_count)
+{
+    const DhdrNativeConstants *k = &c->constants;
+    uint32_t flags = k->flags, total = indices ? index_count : p->vertex_count;
+    if (c->target < 0 || !c->count || c->first > total || c->count > total - c->first) return;
+    if (flags & F_MESH) counts.meshes++;
+    Surface *s = &drawing->surface[c->target];
+    if (!s->texture) return;
+    int textured = (flags & F_TEXTURED) != 0, tfx = flags >> 2 & 3, tcc = textured && (flags & F_TCC);
+    uint32_t mask = c->color_mask, key = c->blend_key, src = key >> 1 & 31, dst = key >> 6 & 31, op = key >> 11 & 7;
+    if (key & 1 && src == D3D_ZERO && dst == D3D_ONE) { key = 0; mask &= 8; }   /* pipelines.rs without_kept_colour */
+    if (!mask && !(c->depth_key & 4)) return;
+    if (key & 1 && flags & F_PREMULTIPLIED && src == D3D_ONE) src = D3D_SA;     /* As stops at 1 here */
+    /* vitaGL has no blend colour: FIX goes in as the pixel's alpha (the target's alpha is then left alone) */
+    int fixed = key & 1 && (src == D3D_F || src == D3D_IF || dst == D3D_F || dst == D3D_IF);
+    if (fixed) {
+        src = src == D3D_F ? D3D_SA : src == D3D_IF ? D3D_ISA : src;
+        dst = dst == D3D_F ? D3D_SA : dst == D3D_IF ? D3D_ISA : dst;
+        mask &= 7;
+    }
+    int by_alpha = key & 1 && (src == D3D_SA || src == D3D_ISA || dst == D3D_SA || dst == D3D_ISA);
+    if (textured && tfx >= 2) counts.highlight++;
+
+    /* the texture */
+    GLuint self = 0;
+    if (textured && c->texture_surface == c->target) { self = spare_copy(s); counts.bound_self++; }
+    aim(c->target, c->depth);
+    float su = 1, sv = 1, tu = 0, tv = 0;
+    int look = flags & F_AS_COLOUR ? LOOK_ALPHA : !tcc || fixed || flags & F_TEXA ? LOOK_OPAQUE : LOOK_PLAIN;
+    DhdrTexture *t = c->texture;
+    if (textured && c->convert >= 0) {
+        const DhdrConvert *v = &p->converts[c->convert];
+        counts.conversions++;
+        t = v->base;
+        static uint32_t seen[64], seen_count;
+        uint32_t id = v->constants.tex[0] * 31 + v->constants.tex[1] * 1009 + v->constants.tex[2] * 65599 + v->surface[0] * 7 + c->target * 131 + flags * 65537, i = 0;
+        while (i < seen_count && seen[i] != id) i++;
+        if (i == seen_count && i < 64) {
+            seen[seen_count++] = id;
+            say("conversion: tex %x %x %x %x size %u %u %u %u from %d %d %d %d (page %u bw %u z %u) base %ux%u; to %d, %u corners at %.0f %.0f - %.0f %.0f, flags %x blend %x/%x mask %x z %x",
+                v->constants.tex[0], v->constants.tex[1], v->constants.tex[2], v->constants.tex[3], v->constants.size[0], v->constants.size[1],
+                v->constants.size[2], v->constants.size[3], v->surface[0], v->surface[1], v->surface[2], v->surface[3], v->constants.slot[0][0],
+                v->constants.slot[0][1], v->constants.slot[0][2], t ? t->w : 0, t ? t->h : 0, c->target, c->count,
+                p->vertices[indices ? indices[c->first] : c->first].x, p->vertices[indices ? indices[c->first] : c->first].y,
+                p->vertices[indices ? indices[c->first + 2] : c->first + 2].x, p->vertices[indices ? indices[c->first + 2] : c->first + 2].y,
+                flags, c->blend_key, c->blend_fix, c->color_mask, c->depth_key);
+        }
+        static int skip = -1;
+        if (skip < 0) skip = getenv("DHD_VITA_NO_CONVERT") != NULL;
+        if (skip) return;
+    }
+    if (textured && c->texture_surface >= 0) {
+        const Surface *from = &drawing->surface[c->texture_surface];
+        if (!from->texture || from->depth) { counts.zreads++; return; }
+        glBindTexture(GL_TEXTURE_2D, self ? self : from->texture);
+        sampler(1, 1, (flags & F_LINEAR) != 0);
+        float w = self ? spare_w : from->w, h = self ? spare_h : from->h;
+        su = k->tex_size[0] / w; sv = k->tex_size[1] / h;
+        tu = k->tex_offset[0] / w; tv = k->tex_offset[1] / h;
+    } else if (textured && t) {
+        View v = {.look = look, .linear = (flags & F_LINEAR) != 0};
+        uint32_t w = k->tex_size[0] < t->w ? k->tex_size[0] : t->w, h = k->tex_size[1] < t->h ? k->tex_size[1] : t->h;
+        axis(k->wrap[0], k->region[0], k->region[1], w, &v.x, &v.w, &v.wrap_u);
+        axis(k->wrap[1], k->region[2], k->region[3], h, &v.y, &v.h, &v.wrap_v);
+        bind_view(t, &v);
+        su = (float)k->tex_size[0] / v.w; sv = (float)k->tex_size[1] / v.h;
+        if (v.wrap_u) tu = -(float)v.x / v.w;
+        if (v.wrap_v) tv = -(float)v.y / v.h;
+    } else {
+        if (textured) return;   /* a conversion with no decoded texture under it */
+        glBindTexture(GL_TEXTURE_2D, white);
+    }
+    texture_matrix(su, sv, tu, tv);
+
+    float box[4] = {c->scissor[0] > 0 ? c->scissor[0] : 0, c->scissor[1] > 0 ? c->scissor[1] : 0,
+                    c->scissor[2] < (int)s->w ? c->scissor[2] : s->w, c->scissor[3] < (int)s->h ? c->scissor[3] : s->h};
+    if (box[2] <= box[0] || box[3] <= box[1]) return;
+    /* A whole-screen scissor is the target's own edge: the GPU cuts there (the rows under it are nobody's). */
+    if (box[0] == 0) box[0] = -1e9f;
+    if (box[1] == 0) box[1] = -1e9f;
+    if (box[2] >= s->w) box[2] = 1e9f;
+    if (box[3] >= (c->scissor[2] >= 640 ? 448 : s->h)) box[3] = 1e9f;
+    if (!ring[ring_now]) room(0);
+    uint32_t index_first = ring_index_at, triangles, count = gather(p, c, indices, box, &triangles);
+    if (!count) return;
+
+    /* the vertices, in GS units over the shader's (dhd_render.h DhdrVertex; native.wgsl combine) */
+    float unit = by_alpha || flags & F_PREMULTIPLIED ? 128 : 255;
+    int alpha_apart = unit == 128 && mask & 8;   /* a colour blended on As leaves with alpha As / 128; the target keeps As / 255 */
+    uint32_t extra = flags & F_FOG && !(flags & F_MESH) ? count : 0;
+    Corner *corners = room(count + extra + (alpha_apart ? count : 0)), *apart = corners + count + extra;
+    if (!corners) return;
+    ring_index_at += triangles;
+    float rgb = textured ? tfx == 1 ? 0 : 1 / 128.0f : 1 / 255.0f;
+    float alpha = !tcc ? 1 / unit : flags & F_TEXA ? k->texa_alpha / 128 / unit : 255 / 128.0f / unit;
+    float whole = tcc && tfx == 1 ? (flags & F_TEXA ? k->texa_alpha : 255) / unit : 0;   /* the texel's alpha alone */
+    float fogged = 0;
+    int perspective = textured;
+    for (uint32_t i = 0; i < count && perspective; i++)
+        if (!(cut[i].q > 1e-20f)) perspective = 0;
+    /* a colour is its bytes times by plus add, but for the few forms where all four are its alpha */
+    const float set_alpha = fixed ? clamp1(c->blend_fix / 128.0f) : whole;
+    const int as_colour = (flags & F_AS_COLOUR) != 0;
+    const float32x4_t by = {rgb, rgb, rgb, set_alpha ? 0 : alpha}, add = {rgb ? 0 : 1, rgb ? 0 : 1, rgb ? 0 : 1, set_alpha};
+    const float32x4_t target_alpha = {1, 1, 1, 128 / 255.0f}, one = vdupq_n_f32(1);
+    const float32x4_t fog_colour = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 0};
+    float32x4_t least_fog = one;
+    for (uint32_t i = 0; i < count; i++) {
+        const DhdrVertex *v = &cut[i];
+        Corner *o = &corners[i];
+        const float32x4_t head = vld1q_f32(&v->x), q = vld1q_dup_f32(&v->q);
+        const float32x4_t w = perspective ? inverse4(q) : one;
+        const float32x4_t place = vmulq_f32(vsetq_lane_f32(1, head, 3), w);
+        float32x2_t uv = vld1_f32(&v->s);
+        if (textured) uv = vmul_f32(uv, vget_low_f32(perspective ? w : inverse4(vmaxq_f32(q, vdupq_n_f32(1e-30f)))));
+        const uint8x8_t bytes = vreinterpret_u8_u32(vld1_dup_u32(&v->rgba));
+        float32x4_t colour = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes))));
+        if (as_colour) {
+            const float a = v->rgba >> 24, all = textured ? a * (255 / 16384.0f) : a / 128;
+            colour = vsetq_lane_f32(set_alpha ? set_alpha : a * alpha, vdupq_n_f32(all), 3);
+        } else colour = vmlaq_f32(add, colour, by);
+        vst1q_f32(&o->x, place);
+        vst1_f32(&o->u, uv);
+        vst1q_f32(&o->r, colour);
+        if (alpha_apart) {
+            vst1q_f32(&apart[i].x, place);
+            vst1_f32(&apart[i].u, uv);
+            vst1q_f32(&apart[i].r, vmulq_f32(colour, target_alpha));
+        }
+        if (extra) {
+            Corner *f = &corners[count + i];
+            const float32x4_t fog = vld1q_dup_f32(&v->fog);
+            least_fog = vminq_f32(least_fog, fog);
+            vst1q_f32(&f->x, place);
+            vst1_f32(&f->u, uv);
+            vst1q_f32(&f->r, vsetq_lane_f32(vgetq_lane_f32(vsubq_f32(one, fog), 0), fog_colour, 3));
+        }
+    }
+    if (extra) fogged = 1 - vgetq_lane_f32(least_fog, 0);
+
+    int test = c->depth_key & 3, writes = (c->depth_key & 4) != 0;
+    static const GLenum compare[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
+    if (c->depth_key) { glEnable(GL_DEPTH_TEST); glDepthFunc(compare[test]); }
+    else glDisable(GL_DEPTH_TEST);
+    glDepthMask(writes);
+    if (key & 1) {
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(op == 2 ? GL_FUNC_SUBTRACT : op == 3 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(factor(src), factor(dst), GL_ONE, GL_ZERO);
+    } else glDisable(GL_BLEND);
+    glColorMask(mask & 1, mask >> 1 & 1, mask >> 2 & 1, alpha_apart ? 0 : mask >> 3 & 1);
+    if (fixed) glUniform1i(u_test, 7);
+    else alpha_test(k, unit);
+    glUniform1i(u_env, 0);
+    if (flags & F_FOG && flags & F_MESH) mesh_fog(p, c, indices);
+    draw_corners(corners, index_first, triangles);
+    if (flags & F_FOG && flags & F_MESH) glUniform1i(u_fog, 3);
+    counts.draws++;
+    if (!alpha_apart && !(fogged > 1 / 255.0f)) return;
+
+    /* The further passes touch the pixels the first one wrote: those whose Z it left there. */
+    if (c->depth_key && writes) glDepthFunc(GL_EQUAL);
+    glDepthMask(GL_FALSE);
+    if (fogged > 1 / 255.0f && mask & 7 && (!(flags & F_ATEST) || writes) && !(key & 1)) {
+        /* Cf * (1 - f) + C * f */
+        glBindTexture(GL_TEXTURE_2D, white);
+        glUniform1i(u_test, 7);
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        glColorMask(mask & 1, mask >> 1 & 1, mask >> 2 & 1, 0);
+        draw_corners(corners + count, index_first, triangles);
+    }
+    if (alpha_apart) {
+        glDisable(GL_BLEND);
+        glColorMask(0, 0, 0, 1);
+        alpha_test(k, 255);
+        draw_corners(apart, index_first, triangles);
+    }
+}
+
+/* A rectangle of a surface into another (or itself), or pixels into one. */
+static void copy(const DhdrCommand *c)
+{
+    if (c->target < 0 || !drawing->surface[c->target].texture || drawing->surface[c->target].depth || c->w <= 0 || c->h <= 0) return;
+    float w = c->w, h = c->h;
+    GLuint name = 0;
+    if (c->kind == DHDR_CMD_IMPORT) {
+        glGenTextures(1, &name);
+        glBindTexture(GL_TEXTURE_2D, name);
+        upload(c->pixels, c->w, c->h);
+        sampler(1, 1, 0);
+        aim(c->target, -1);
+        copy_quad(c->x, c->y, c->x + w, c->y + h, 0, 0, 1, 1);
+        glDeleteTextures(1, &name);
+        return;
+    }
+    if (c->source < 0) return;
+    const Surface *from = &drawing->surface[c->source];
+    if (!from->texture || from->depth) { counts.zreads++; return; }
+    float sw = from->w, sh = from->h;
+    if (c->source == c->target) { name = spare_copy(from); sw = spare_w; sh = spare_h; }
+    aim(c->target, -1);
+    glBindTexture(GL_TEXTURE_2D, name ? name : from->texture);
+    sampler(1, 1, 0);
+    copy_quad(c->x, c->y, c->x + w, c->y + h, c->sx / sw, c->sy / sh, (c->sx + w) / sw, (c->sy + h) / sh);
+}
+
+int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint32_t *indices, uint32_t index_count,
+                                DhdrPictureResult *out)
+{
+    static unsigned pictures;
+    uint64_t began = now_us();
+    start();
+    bury();
+    memset(out, 0, sizeof *out);
+    drawing = n;
+    ring_now = (ring_now + 1) % RINGS;
+    ring_at = ring_index_at = 0;
+    bound_target = bound_depth = -2;
+    glUseProgram(program);
+    const char *pattern = getenv("DHD_VITA_PATTERN");
+    for (uint32_t i = 0; i < p->command_count && !(pattern && *pattern == '2'); i++) {
+        const DhdrCommand *c = &p->commands[i];
+        if (c->kind == DHDR_CMD_DRAW) draw(p, c, indices, index_count);
+        else if (c->kind == DHDR_CMD_ALPHA_UPLOAD) counts.alpha++;
+        else copy(c);
+    }
+    if (p->movie_on) {
+        if (!n->movie) glGenTextures(1, &n->movie);
+        glBindTexture(GL_TEXTURE_2D, n->movie);
+        upload(p->movie, p->movie_width, p->movie_height);
+        sampler(1, 1, 1);
+        n->movie_w = p->movie_width; n->movie_h = p->movie_height;
+        n->display = -3;
+        out->shown = 1; out->display_width = p->movie_width; out->display_height = p->movie_height;
+    } else if (p->display_surface != -1) {
+        n->display = p->display_surface;
+        memcpy(n->shown, p->display, sizeof n->shown);
+        out->shown = 1; out->display_width = p->display[5]; out->display_height = p->display[6];
+    }
+    out->draws = p->command_count;
+    if (++pictures <= 5 || pictures % 60 == 0) {
+        say("vita gl: picture %u, %u commands, %u vertices, display %d; so far %u draws; not drawn: %u conversions, %u Z reads, "
+            "%u alpha uploads; %u meshes, %u read their target, %u highlight, %u without room; error %x", pictures, (unsigned)p->command_count,
+            (unsigned)p->vertex_count, (int)p->display_surface, (unsigned)counts.draws, (unsigned)counts.conversions,
+            (unsigned)counts.zreads, (unsigned)counts.alpha, (unsigned)counts.meshes, (unsigned)counts.bound_self,
+            (unsigned)counts.highlight, (unsigned)counts.no_room, glGetError());
+    }
+    spent[0] += now_us() - began;
+    return 1;
+}
+int dhdr_native_picture(DhdrNative *n, const DhdrPicture *p, DhdrPictureResult *out)
+{
+    return dhdr_native_picture_indexed(n, p, NULL, 0, out);
+}
+
+/* ---- on the screen ---- */
+
+DhdrSurface *dhdr_surface_create(const DhdrWindow *w, uint32_t flags) { (void)w; (void)flags; return calloc(1, sizeof(DhdrSurface)); }
+void dhdr_surface_destroy(DhdrSurface *s) { free(s); }
+uint32_t dhdr_surface_usage(const DhdrSurface *s) { (void)s; return 0; }
+void dhdr_surface_counter(DhdrSurface *s, int on, int server, int race, int riders, double seconds)
+{
+    (void)s; (void)on; (void)server; (void)race; (void)riders; (void)seconds;
+}
+void dhdr_surface_touch(DhdrSurface *s, const float *items, uint32_t count, float w, float h) { (void)s; (void)items; (void)count; (void)w; (void)h; }
+void dhdr_surface_present(DhdrSurface *s)
+{
+    (void)s;
+    uint64_t t = now_us();
+    vglSwapBuffers(GL_FALSE);
+    spent[2] += now_us() - t;
+    timing();
+}
+
+int dhdr_native_present(DhdrNative *n, DhdrSurface *s, const DhdrPresentRect *r)
+{
+    (void)s;
+    start();
+    if (n->display == -1) return 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    bound_target = bound_depth = -2;
+    project(SCREEN_W, SCREEN_H, 1);
+    fill(SCREEN_W, SCREEN_H, getenv("DHD_VITA_PATTERN") ? 0.3f : 0, 1, 0);
+    float x = r->rect[0], y = r->rect[1], w = r->rect[2], h = r->rect[3], u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    if (n->display == -3) glBindTexture(GL_TEXTURE_2D, n->movie);
+    else {
+        if (n->display < 0 || !n->surface[n->display].texture || n->surface[n->display].depth) return 1;
+        const Surface *from = &n->surface[n->display];
+        const uint32_t *d = n->shown;   /* native.wgsl native_scanout: origin 3, 4; size 5, 6; row shift 7 */
+        u0 = (float)d[3] / from->w; v0 = (float)d[4] / from->h;
+        u1 = u0 + (float)d[5] / from->w; v1 = v0 + (float)(d[6] >> d[7]) / from->h;
+        glBindTexture(GL_TEXTURE_2D, from->texture);
+        sampler(1, 1, 1);
+    }
+    copy_quad(x, y, x + w, y + h, u0, v0, u1, v1);
+    if (getenv("DHD_VITA_PATTERN")) {   /* PATTERN: each surface small along the top, and white, over grey */
+        for (int i = 0; i < SURFACES; i++)
+            if (n->surface[i].texture && !n->surface[i].depth) {
+                glBindTexture(GL_TEXTURE_2D, n->surface[i].texture);
+                copy_quad(10 + i * 110, 10, 110 + i * 110, 90, 0, 0, 1, 1);
+            }
+        glBindTexture(GL_TEXTURE_2D, white);
+        copy_quad(10, 500, 110, 540, 0, 0, 1, 1);
+    }
+    return 1;
+}
+
+int dhdr_native_read_begin(DhdrNative *n, uint32_t *w, uint32_t *h) { (void)n; *w = *h = 0; return 0; }
+int dhdr_native_read_finish(DhdrNative *n, uint32_t *pixels) { (void)n; (void)pixels; return 0; }
+int dhdr_native_surface_read_begin(DhdrNative *n, uint32_t i, const uint32_t rect[4], uint32_t size[2])
+{
+    (void)n; (void)i; (void)rect; size[0] = size[1] = 0;
+    return 0;
+}
+int dhdr_native_surface_read_finish(DhdrNative *n, uint32_t *pixels) { (void)n; (void)pixels; return 0; }
+int dhdr_native_zread_start(DhdrNative *n, uint32_t i, const uint32_t rect[4], uint64_t tag) { (void)n; (void)i; (void)rect; (void)tag; return 0; }
+int dhdr_native_zread_take(DhdrNative *n, uint32_t *out, uint32_t cap, uint32_t rect[4], uint64_t *tag)
+{
+    (void)n; (void)out; (void)cap; (void)rect; (void)tag;
+    return 0;
+}
+
+/* ---- the Exact renderer: compute shaders, which the GPU does not have. DHD_RENDER is always native, but
+   gpu_rust.c makes one under it all the same: an object that takes everything and answers nothing. ---- */
+struct DhdrExact { int unused; };
+
+DhdrExact *dhdr_exact_create(uint32_t flags) { (void)flags; return calloc(1, sizeof(DhdrExact)); }
+void dhdr_exact_destroy(DhdrExact *x) { (void)x; }
+void dhdr_exact_write(DhdrExact *x, uint32_t b, uint32_t at, const void *data, uint32_t n) { (void)x; (void)b; (void)at; (void)data; (void)n; }
+void dhdr_exact_copy(DhdrExact *x, uint32_t a, uint32_t at, uint32_t b, uint32_t to, uint32_t n) { (void)x; (void)a; (void)at; (void)b; (void)to; (void)n; }
+void dhdr_exact_batch(DhdrExact *x, uint32_t at, uint32_t gx, uint32_t gy) { (void)x; (void)at; (void)gx; (void)gy; }
+void dhdr_exact_record(DhdrExact *x, uint32_t p, uint32_t w, uint32_t h) { (void)x; (void)p; (void)w; (void)h; }
+void dhdr_exact_submit(DhdrExact *x) { (void)x; }
+int dhdr_exact_read_begin(DhdrExact *x, uint32_t b, const uint32_t want[16]) { (void)x; (void)b; (void)want; return 0; }
+int dhdr_exact_read_finish(DhdrExact *x, uint32_t b, const uint32_t want[16], void *image) { (void)x; (void)b; (void)want; (void)image; return 0; }
+int dhdr_exact_capture_begin(DhdrExact *x, uint32_t *w, uint32_t *h) { (void)x; *w = *h = 0; return 0; }
+int dhdr_exact_capture_finish(DhdrExact *x, uint32_t *pixels) { (void)x; (void)pixels; return 0; }
+void dhdr_exact_stats(const DhdrExact *x, DhdrExactStats *out) { (void)x; memset(out, 0, sizeof *out); }
+int dhdr_present_exact(DhdrSurface *s, DhdrExact *x, const uint32_t *pixels, uint32_t w, uint32_t h, uint32_t ww, uint32_t wh)
+{
+    (void)s; (void)x; (void)pixels; (void)w; (void)h; (void)ww; (void)wh;
+    return 0;
+}

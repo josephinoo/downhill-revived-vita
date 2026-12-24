@@ -7,6 +7,21 @@
 #include <string.h>
 #include "wasm-rt.h"
 #include "memory_layout.h"
+#ifdef __vita__
+/* A table lookup for every access (finding 299); the site test below always takes the cold arm. */
+#include "../vita/memory_access_vita.h"
+#define HOST64_HIGH_LOCAL(lo) (lo)
+#define HOST64_SITE_BASE(lo, hi, b, off) (lo)
+#define host64_base_ok(base, offset) 0
+#define host64_memory_size(size) (size)
+#define host64_memory_address(base, address, size) vita_host((uint32_t)(address))
+#define host64_access_address(base, address, size) vita_host((uint32_t)(address))
+#define host64_cold_address(base, address, size) vita_host((uint32_t)(address))
+static inline void host64_memory_copy(uint8_t *dest, uint64_t d, const uint8_t *src, uint64_t s, uint64_t n) {
+    (void)dest; (void)src;
+    memmove(vita_host((uint32_t)d), vita_host((uint32_t)s), (size_t)n);
+}
+#else
 #if WASM_RT_USE_SEGUE || WABT_BIG_ENDIAN
 #error Host64 translation requires little-endian linear memory and Segue disabled
 #endif
@@ -219,4 +234,5 @@ static inline void host64_memory_copy(uint8_t *dest, uint64_t d,
                 host64_memory_address((uint8_t *)src,s,n),(size_t)n);
     }
 }
+#endif /* __vita__ */
 #endif

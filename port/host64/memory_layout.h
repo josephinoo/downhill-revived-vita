@@ -24,7 +24,7 @@
    tests HOST64_TWO_PARTS, which follows the memory-check mode; host64_selftest.py sets it to 0 to
    run its bounds-checked module on the 8 GiB layout its address lists describe (finding 262). */
 #ifndef HOST64_TWO_PARTS
-#if WASM_RT_MEMCHECK_BOUNDS_CHECK
+#if WASM_RT_MEMCHECK_BOUNDS_CHECK && !defined(__vita__)
 #define HOST64_TWO_PARTS 1
 #else
 #define HOST64_TWO_PARTS 0

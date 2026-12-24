@@ -105,12 +105,19 @@ static void native_replace_release(void *view) { dhdr_texture_release(view); }
 
 /* ---- decoded textures (GS worker; dhdr_texture_* run on any thread) ---- */
 
+#ifndef __wasm__
+#include "../vita/picture_dump.inc"   /* DHD_PICTURE_DUMP (finding 299) */
+#endif
+
 static uint8_t *native_pack_image(void *entry, unsigned *w, unsigned *h) { return texpack_image(entry, w, h); }
 
 static int native_texture_create(Native *n, NativeTexture *t, const uint32_t *pixels, unsigned w, unsigned h,
                                  int sharp, uint64_t key, TexPackEntry *pack)
 {
     if (!(t->gpu = dhdr_texture_create(pixels, w, h))) return 0;
+#ifndef __wasm__
+    picture_dump_texture(t->gpu, pixels, w, h);
+#endif
     FontSharpPack replaced = {native_pack_image, pack};
     if (sharp) t->sharp = font_sharp_view(&n->replace, pixels, w, h, key, pack ? &replaced : NULL);
     return 1;
@@ -273,6 +280,9 @@ static void native_picture(Native *n, NativeFrame *f, const NativeVertex *vertic
     /* An indexed field's draws are ranges of its indices (native_core.inc's Native indexed). */
     int drawn = n->indexed ? dhdr_native_picture_indexed(n->r, picture, f->indices, f->index_count, &r)
                            : dhdr_native_picture(n->r, picture, &r);
+#ifndef __wasm__
+    if (drawn) picture_dump(n->r, picture, f->indices, n->indexed ? f->index_count : 0);
+#endif
     if (drawn) {
         n->display_width = r.display_width; n->display_height = r.display_height;
         shown = r.shown != 0;

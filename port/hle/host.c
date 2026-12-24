@@ -40,14 +40,18 @@
 #include <android/log.h>
 #endif
 #include <errno.h>
+#ifdef __vita__
+#include "../vita/posix_vita.h"
+#else
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/ucontext.h>
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/ucontext.h>
 #include <unistd.h>
 #endif
 
@@ -116,6 +120,7 @@ static void pipeline_crash_note(void)
 #define CTX_IP(c) ((uintptr_t)(c)->uc_mcontext.pc)
 #define CTX_SP(c) ((uintptr_t)(c)->uc_mcontext.sp)
 #define CTX_X(c) ((const unsigned long long *)(c)->uc_mcontext.regs)
+#elif defined(__vita__)  /* posix_vita.h */
 #else
 #define CTX_IP(c) ((uintptr_t)(c)->uc_mcontext.gregs[REG_RIP])
 #define CTX_SP(c) ((uintptr_t)(c)->uc_mcontext.gregs[REG_RSP])
@@ -231,6 +236,8 @@ static void print_snapshot(const Snapshot *s)
     fprintf(stderr, "  pc %016llX sp %016llX lr %016llX x0 %016llX x1 %016llX x2 %016llX x19 %016llX x29 %016llX\n",
             (unsigned long long)CTX_IP(c), (unsigned long long)CTX_SP(c), x[30], x[0], x[1], x[2],
             x[19], x[29]);
+#elif defined(__vita__)
+    fprintf(stderr, "  pc %08lX sp %08lX\n", (unsigned long)CTX_IP(c), (unsigned long)CTX_SP(c));
 #else
     const greg_t *r = c->uc_mcontext.gregs;
     fprintf(stderr, "  rip %016llX rax %016llX rbx %016llX rcx %016llX rdx %016llX rsi %016llX rdi %016llX rsp %016llX\n",
@@ -705,6 +712,8 @@ double host_process_cpu(void)
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
     return (((uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
             ((uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime)) * 1e-7;
+#elif defined(__vita__)
+    return 0;  /* no process clock: host_threads.c has each thread's */
 #else
     struct timespec t;
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t)) return 0;
@@ -756,7 +765,19 @@ void host_init(void)
     SDL_DetachThread(SDL_CreateThread(freeze_watch, "freeze watch", NULL));
 }
 
-#ifndef _WIN32
+#ifdef __vita__
+/* The log on the Vita: straight into the file, no pipe and no copying thread. Closing the file is what
+   gets it onto the card (and out of Vita3K's own buffer). */
+static char log_path[512];
+void host_log_drain(void) { if (*log_path) { freopen(log_path, "a", stdout); freopen(log_path, "a", stderr); } }
+static void log_start(const char *path, const char *mode)
+{
+    if (!freopen(path, mode, stderr) || !freopen(path, "a", stdout)) return;
+    snprintf(log_path, sizeof log_path, "%s", path);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+}
+#elif !defined(_WIN32)
 /* The log on Linux, macOS and Android: stdout and stderr write into a pipe and a thread copies its
    lines to dhd.log (and on Android to logcat, tag DownhillRevived), so a slow write to the disk
    holds up only that thread, as on Windows. host_log_drain: the lines still in the pipe reach the
@@ -915,8 +936,10 @@ static void console_open(const char *path)
 {
     setvbuf(stderr, NULL, _IONBF, 0);
     struct stat st;
+#ifndef __vita__  /* its stderr is a terminal nobody sees */
     if (isatty(STDERR_FILENO) || (fstat(STDERR_FILENO, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISREG(st.st_mode))))
         return;
+#endif
     log_start(path, log_keep_previous(path));
 }
 #endif

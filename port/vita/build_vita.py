@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Build the game for the PS Vita: build/vita/game/game.vpk (finding 299).
+
+The recompiled core's C comes from a desktop build (port/tools/build_host64.py, which must have run:
+build/host64-*/chunks); this compiles it and the host for ARMv7 with vitasdk and packs the VPK.
+Needs VITASDK, WABT_DIR, SIMDE_DIR, CLANG (LLVM's, 22) and ninja. The game's disc image is the player's own, on the console.
+"""
+import os
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+OUT = ROOT / "build/vita/game"
+# port/tools/build_host64.py's host units, less those port/vita replaces (host_posix.c, guest_memory.c)
+UNITS = (ROOT / "port/vita/units.txt").read_text().split()
+LIBS = """SDL3 vitaGL vitashark SceShaccCgExt SceShaccCg_stub mathneon taihen_stub SceKernelDmacMgr_stub
+SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceMotion_stub SceAudio_stub SceAudioIn_stub
+SceCamera_stub SceHid_stub SceIme_stub SceCommonDialog_stub SceAppMgr_stub SceAppUtil_stub SceSysmodule_stub
+ScePower_stub SceIofilemgr_stub SceProcessmgr_stub SceKernelThreadMgr_stub SceRtc_stub SceNet_stub
+SceNetCtl_stub ScePspnetAdhoc_stub SceVshBridge_stub""".split()
+
+
+def pack(tools):
+    """game.elf -> game.vpk. ATTRIBUTE2=12: the extended memory budget, which the guest's memory needs."""
+    for command in (["vita-elf-create", "game.elf", "game.velf"], ["vita-make-fself", "-c", "game.velf", "eboot.bin"],
+                    ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "Downhill Revived", "param.sfo"],
+                    ["vita-pack-vpk", "-s", "param.sfo", "-b", "eboot.bin",
+                     *(a for s in ("scene_v.gxp", "scene_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")), "game.vpk"]):
+        subprocess.run([tools + command[0], *command[1:]], cwd=OUT, check=True, stdout=subprocess.DEVNULL)
+    print(OUT / "game.vpk")
+
+
+def main():
+    env = {k: os.environ[k] for k in ("VITASDK", "WABT_DIR", "SIMDE_DIR", "CLANG")}
+    prepared = next((p for p in sorted(ROOT.glob("build/host64-*")) if (p / "chunks").is_dir()), None)
+    if not prepared:
+        sys.exit("no prepared core: run port/tools/build_host64.py first")
+    OUT.mkdir(parents=True, exist_ok=True)
+    wabt = pathlib.Path(env["WABT_DIR"])
+    runtime = wabt / "share/wabt/wasm2c"
+    includes = [prepared, wabt / "include", runtime, *(ROOT / d for d in (
+        "port/host64", "port/runtime", "port/include", "port/host", "port/render/include",
+        "port/third_party/libmpeg2")), env["SIMDE_DIR"]]
+    flags = ("-w -std=gnu17 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fno-strict-aliasing -fwrapv "
+             "-ffp-contract=off -ffunction-sections -fdata-sections -ftrivial-auto-var-init=zero "
+             "-DWASM_RT_STACK_DEPTH_COUNT=1 -DWASM_RT_MAX_CALL_STACK_DEPTH=512 -DWASM_RT_THREAD_LOCAL= "
+             "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1 -DWASM_RT_SKIP_BOUNDS_CHECKS=1 -DWASM_RT_SKIP_SIGNAL_RECOVERY=1 "
+             "-DWASM_RT_TRAP_HANDLER=host64_trap -DHOST64_TWO_PARTS=0 -DPS2_VU_AOT "
+             + " ".join(f"-I{i}" for i in includes))
+    sources = [(p, "-O2") for p in sorted((prepared / "chunks").glob("*.c"))]
+    sources += [(ROOT / u, "-O2") for u in UNITS] + [(prepared / "imports_gen.c", "-O2"), (runtime / "wasm-rt-impl.c", f"-O2 -I{ROOT}/port/vita/include")]
+    cc = f"{env['VITASDK']}/bin/arm-vita-eabi-gcc"
+    lines = [f"cc = {cc}", f"flags = {flags}",
+             "rule cc", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out", "  depfile = $out.d", "  deps = gcc",
+             "rule link", "  command = $cc -Wl,-q,--gc-sections,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,-Map=$out.map @$out.rsp -o $out",
+             "  rspfile = $out.rsp", "  rspfile_content = $in $libs"]
+    objects = []
+    for source, opt in sources:
+        o = OUT / "obj" / ((str(source.relative_to(ROOT)) if source.is_relative_to(ROOT) else source.name).replace("/", "_") + ".o")
+        objects.append(str(o))
+        lines += [f"build {o}: cc {source}", f"  opt = {opt}"]
+        if source.name == "vu0_interp.c":
+            # the translated VU programs: gcc does not get through them in 7 minutes, clang does in 3
+            lines += [f"  cc = {env['CLANG']}", "  opt = -O1 --target=armv7a-none-eabihf -fno-short-enums -D__vita__ "
+                      f"-isystem {env['VITASDK']}/arm-vita-eabi/include"]
+    libs = "-Wl,--start-group " + " ".join("-l" + l for l in LIBS) + \
+           " -Wl,--end-group -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lstdc++ -lm -lz"
+    lines += [f"build {OUT}/game.elf: link {' '.join(objects)}", f"  libs = {libs}"]
+    (OUT / "build.ninja").write_text("\n".join(lines) + "\n")
+    subprocess.run(["ninja", "-C", str(OUT), *sys.argv[1:]], check=True)
+    pack(f"{env['VITASDK']}/bin/")
+
+
+if __name__ == "__main__":
+    main()

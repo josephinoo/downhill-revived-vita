@@ -35,6 +35,9 @@ static void gs_publish(void)
     atomic_exchange(&gs_written, gs_pending);
     if (gs_position(&gs_sleeping)) wake(gs_available);
 }
+#ifdef __vita__
+void graphics_mesh_publish(void) { if (gs_worker && gs_batching) gs_publish(); }   /* mesh_jobs.inc, on the VU thread */
+#endif
 static void gs_batch_begin(void)
 {
     gs_pending = gs_position(&gs_written);
@@ -57,6 +60,16 @@ static void gs_execute(unsigned path, const uint32_t *words, unsigned count, con
     gs.vu_program = p->program;
     gs_vu_shadow = p->shadow;
     gs.trace_seconds = p->seconds;
+#ifdef __vita__
+    if (path == GS_PATH_MESH && count == 1) {   /* a mesh job's number (port/vita/mesh_jobs.inc) */
+        const uint32_t *mesh_job_take(uint32_t at, unsigned *words);
+        void mesh_job_done(void);
+        words = mesh_job_take(words[0], &count);
+        if (count) gs_mesh(&gs, words, count);
+        mesh_job_done();
+        return;
+    }
+#endif
     if (path == GS_PATH_MESH) gs_mesh(&gs, words, count);
     else gs_feed(&gs, path, words, count);
 }

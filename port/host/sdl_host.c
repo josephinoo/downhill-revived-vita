@@ -209,7 +209,11 @@ static int SDLCALL game_thread(void *start)
 
 int sdl_host_main(int (*game)(void *), void *arg)
 {
+#ifdef __vita__
+    enum { GAME_STACK = 2 << 20 };
+#else
     enum { GAME_STACK = 64 << 20 };  /* the EE's fibers and wasm2c's frames run on it */
+#endif
     host_thread_name("sdl");
     main_thread = SDL_GetCurrentThreadID();
     slot_lock = SDL_CreateMutex();
