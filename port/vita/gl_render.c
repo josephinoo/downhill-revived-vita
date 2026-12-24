@@ -70,6 +70,26 @@ extern void host_log_drain(void);
 extern void vita_clocks(int out[4]);   /* host_vita.c */
 static uint64_t spent[6];   /* us drawing, presenting, in the swap; of drawing: gather, vertices, GL */
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide(); }
+/* What holds the frame rate back, in the words a reader looks for, and each core's load. t: ms a picture whole, of
+   the game, vu, gs and drawing threads, and of waiting for the display. */
+static void limit(const double t[6], double sound, const double load[4], unsigned gl_free, unsigned heap)
+{
+    static const char *const names[] = {"", "game", "vu", "gs", "drawing"};
+    const double budget = 1e3 / 30;
+    int most = 1;
+    for (int i = 2; i < 5; i++) if (t[i] > t[most]) most = i;
+    char why[160];
+    if (t[0] <= budget * 1.05) snprintf(why, sizeof why, "[not bound: 30 fps reached]");
+    else if (gl_free < 2) snprintf(why, sizeof why, "[VMEM-bound: %u MiB of graphics memory left]", gl_free);
+    else if (heap > 150) snprintf(why, sizeof why, "[RAM-bound: %u of the heap's 160 MiB used]", heap);
+    else if (t[5] > t[0] / 4) snprintf(why, sizeof why, "[GPU-bound: %.1f ms waiting for it]", t[5]);
+    else if (t[most] > t[0] * 0.85) snprintf(why, sizeof why, "[CPU-bound: the %s thread takes %.1f ms, 30 fps gives it %.1f]", names[most], t[most], budget);
+    else snprintf(why, sizeof why, "[CPU-bound: threads wait for each other, the %s one longest at %.1f ms]", names[most], t[most]);
+    char cores[80] = "not known";
+    if (load[0] >= 0) snprintf(cores, sizeof cores, "%.0f %.0f %.0f %.0f %%", load[0], load[1], load[2], load[3]);
+    say("vita limit: %s; cores busy %s; sound %.1f ms a picture", why, cores, sound);
+}
+
 static void timing(void)
 {
     static uint64_t since, before[6];
@@ -90,6 +110,23 @@ static void timing(void)
             (spent[4] - before[4]) / 1e3 / pictures, (spent[5] - before[5]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
             (unsigned)counts.draws, (unsigned)(mallinfo().uordblks >> 20), (unsigned)((vglMemTotal(VGL_MEM_ALL) - vglMemFree(VGL_MEM_ALL)) >> 20),
             (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20), mhz[0], mhz[1], mhz[2], mhz[3]);
+    extern uint32_t vita_sound_us;
+    extern int vita_idle(uint64_t us[4]);
+    static uint32_t sounded;
+    static uint64_t idled[4];
+    const uint32_t sound = __atomic_load_n(&vita_sound_us, __ATOMIC_RELAXED);
+    uint64_t idle[4] = {0};
+    const int known = vita_idle(idle) && memcmp(idle, idled, sizeof idle);   /* Vita3K's never move */
+    if (since) {
+        double load[4], t[6] = {wall / pictures};
+        for (int i = 0; i < 4; i++) load[i] = known ? fmax(0, 100 - (idle[i] - idled[i]) / 10.0 / wall) : -1;
+        for (int i = 0; i < 3; i++) t[1 + i] = (wall - (wait[i] - waited[i]) * 1e3) / pictures;
+        t[5] = (spent[2] - before[2]) / 1e3 / pictures;
+        t[4] = (spent[0] - before[0]) / 1e3 / pictures;
+        limit(t, (sound - sounded) / 1e3 / pictures, load, (unsigned)(vglMemFree(VGL_MEM_ALL) >> 20), (unsigned)(mallinfo().uordblks >> 20));
+    }
+    sounded = sound;
+    memcpy(idled, idle, sizeof idled);
     extern unsigned vita_static_counts[4];
     static unsigned sent[4];
     if (since) say("vita static: %u batches a picture sent, %u of them unseen; %u kept, emptied %u times", (vita_static_counts[0] - sent[0]) / pictures,

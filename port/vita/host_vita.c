@@ -185,10 +185,20 @@ void vita_thread_place(const char *name)
     prof_thread(name);
 }
 
+/* us each core has idled, ever; 0 when the system does not say. */
+int vita_idle(uint64_t us[4])
+{
+    SceKernelSystemInfo now = {.size = sizeof now};
+    if (sceKernelGetSystemInfo(&now) < 0) return 0;
+    for (int i = 0; i < 4; i++) us[i] = now.cpuInfo[i].idleClock;
+    return 1;
+}
+
 /* The sound's ticks (port/hle/sound.c), on the core the renderer mostly waits on, or the fourth. */
 static SceUID sound_asked = -1, sound_done = -1;
 static void (*sound_run)(void);
 static int sound_pending;   /* the game thread's alone: asked for and not waited for */
+uint32_t vita_sound_us;     /* us the sound's ticks took, ever; for gl_render.c's timing */
 static int sound_thread(SceSize size, void *unused)
 {
     const int id = sceKernelGetThreadId();
@@ -197,7 +207,9 @@ static int sound_thread(SceSize size, void *unused)
     prof_thread("sound");
     for (;;) {
         sceKernelWaitSema(sound_asked, 1, NULL);
+        const uint64_t from = sceKernelGetProcessTimeWide();
         sound_run();
+        __atomic_add_fetch(&vita_sound_us, (uint32_t)(sceKernelGetProcessTimeWide() - from), __ATOMIC_RELAXED);
         sceKernelSignalSema(sound_done, 1);
     }
     return 0;
