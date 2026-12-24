@@ -1,5 +1,6 @@
-"""arm_pass.cpp's two layout traps (finding 299), after a build: python port/vita/test_arm_pass.py
-A structure with a 16-byte quantity keeps the game's size and offsets, and a table of labels jumps somewhere."""
+"""arm_pass.cpp's traps (finding 299), after a build: python port/vita/test_arm_pass.py
+A structure with a 16-byte quantity keeps the game's size and offsets, a table of labels jumps somewhere,
+and a string literal can be written."""
 import os
 import re
 
@@ -10,6 +11,8 @@ typedef unsigned int Quad __attribute__((mode(TI)));
 typedef struct { Quad at; int rest[2]; } Particle;           /* 32 bytes in the game, 24 by ARM's rules */
 extern Particle D_0067E180[];
 int stride(int slot) { return D_0067E180[slot].rest[1]; }
+void upper(char *text);
+int literal(int x) { upper("mega"); return x; }
 int labels(int which)
 {
     static const void *table[3] = {&&a, &&b, &&c};
@@ -25,7 +28,7 @@ def main():
     front = [f for f in arm.wasm.BASE if f != "-c"] + ["-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes"]
     ir = arm.run([arm.LLVM / "clang", *front, "-x", "c", "-", "-o", "-"], input=SOURCE).stdout
     table = arm.OUT / "test_table.txt"
-    table.write_text("f stride ii\nf labels ii\n")
+    table.write_text("f stride ii\nf labels ii\nf literal ii\nf upper vi\n")
     p = arm.run([arm.LLVM / "opt", f"-load-pass-plugin={arm.OUT / 'arm_pass.dylib'}", f"-passes={arm.PASSES}", "-S"],
                 input=arm.label_tables(ir), env={**os.environ, "DHD_ARM_TABLE": str(table), "DHD_ARM_UNIT": "test"})
     table.unlink()
@@ -33,7 +36,8 @@ def main():
     code = arm.run([arm.LLVM / "clang", *arm.ARM, "-x", "ir", "-S", "-", "-o", "-"], input=p.stdout).stdout
     assert re.search(r"lsl #5|lsls\s+r\d+, r\d+, #5", code) and not re.search(r"#24\b", code), "the structure's size:\n" + code
     assert all(n in p.stdout for n in ("11", "22", "33")) and "indirectbr" not in p.stdout, "the label table:\n" + p.stdout
-    print("arm_pass: structure layout and label tables OK")
+    assert re.search(r"\.section\s+\.data\.own[^\n]*\n(?:[^\n]*\n){0,6}[^\n]*mega", code), "a literal in read-only memory:\n" + code
+    print("arm_pass: structure layout, label tables and literals OK")
 
 
 if __name__ == "__main__":

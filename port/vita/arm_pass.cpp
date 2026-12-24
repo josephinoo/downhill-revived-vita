@@ -591,6 +591,17 @@ struct ArmPass : PassInfoMixin<ArmPass> {
         if (auto *flags = m.getModuleFlagsMetadata()) flags->eraseFromParent();
         const DataLayout arm("e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64");
         keep_layout(m, arm);
+        /* the game writes over some of its string literals, and the console's read-only pages do not take that */
+        for (GlobalVariable &g : m.globals()) if (g.isConstant() && g.hasInitializer()) g.setSection(".data.own");
+        /* the port's C reads files and packets at any address: ldr can, ldrd, ldm and vldr can not */
+        if (StringRef(unit).starts_with("port/")) for (Function &f : m) for (Instruction &i : instructions(f)) {
+            if (auto *l = dyn_cast<LoadInst>(&i)) { if (!l->isAtomic()) l->setAlignment(Align(1)); }
+            else if (auto *s = dyn_cast<StoreInst>(&i)) { if (!s->isAtomic()) s->setAlignment(Align(1)); }
+            else if (auto *c = dyn_cast<MemIntrinsic>(&i)) {
+                c->setDestAlignment(Align(1));
+                if (auto *t = dyn_cast<MemTransferInst>(c)) t->setSourceAlignment(Align(1));
+            }
+        }
         m.setTargetTriple(Triple("thumbv7a-none-unknown-eabihf"));
         m.setDataLayout(arm);
         return PreservedAnalyses::none();

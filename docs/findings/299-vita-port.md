@@ -154,6 +154,9 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   game's: the pass now turns such offsets into bytes first. A table of labels (`goto *table[i]`) left an empty function:
   it becomes a switch with its own table. And `port.h` told virtual member functions by the function's low bit, which
   in wasm is a table index that can be odd. `test_arm_pass.py` checks the first two.
+- The first native build ended at once on the console (C2-12828-1) and ran in Vita3K: `func_00208900` writes capitals
+  over a string literal, which was in the program's read-only pages, and Vita3K does not protect those. The units'
+  constants are in writable data now. In a dump, the text and the data segment are each moved by an amount of their own.
 
 - `off_t` is 32 bits in vitasdk and the disc image is 2.5 GB: seeks past 2 GB went wrong. `host_vita.c` has 64-bit ones.
 - vitaGL's precompiled vertex shader takes a float3 position and sets w to 1. Three bytes of it were changed so
