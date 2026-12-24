@@ -22,10 +22,11 @@
 #include <vitashark.h>
 #include "dhd_render.h"
 #include "dhd_render_ext.h"
+#include "../gs/gs_mesh.h"
 
 enum { SCREEN_W = 960, SCREEN_H = 544, SURFACES = 48 };
 enum { F_TEXTURED = 1, F_TCC = 2, F_FOG = 16, F_LINEAR = 32, F_ATEST = 64, F_FAILING = 128, F_TEXA = 256,
-       F_PREMULTIPLIED = 512, F_MESH = 4096, F_TWO_SIDED = 8192, F_AS_COLOUR = 16384 };
+       F_PREMULTIPLIED = 512, F_MESH = 4096, F_TWO_SIDED = 8192, F_AS_COLOUR = 16384, F_STATIC = 32768 };
 enum { D3D_ZERO = 1, D3D_ONE = 2, D3D_SA = 5, D3D_ISA = 6, D3D_DA = 7, D3D_IDA = 8, D3D_DC = 9, D3D_F = 14, D3D_IF = 15 };
 enum { LOOK_PLAIN, LOOK_OPAQUE, LOOK_ALPHA };   /* a copy's alpha: as it is, 255, or alpha as the colour too */
 
@@ -46,7 +47,7 @@ static GLuint program, white, spare_name, spare_frame;
 static uint32_t spare_w, spare_h;
 static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog, u_fog_colour, u_fog_near, u_fog_far;
 /* The meshes' own program (shaders/mesh_*.cg) and its uniforms. */
-static struct { GLuint name; GLint wvp, box, texmat, place, fog, by, add, look, cut, test, fog_colour; } mesh;
+static struct { GLuint name; GLint wvp, box, texmat, place, fog, by, add, look, cut, test, fog_colour, object, tint, shift; } mesh;
 static int emulated = 1;       /* until test_read says otherwise: Vita3K, which shows the CPU nothing of what its GPU drew */
 static float projection[16];   /* the target's, as project left it */
 static struct { uint32_t draws, conversions, zreads, alpha, meshes, gpu, bound_self, highlight, no_room; } counts;
@@ -88,16 +89,11 @@ static void timing(void)
             (spent[4] - before[4]) / 1e3 / pictures, (spent[5] - before[5]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
             (unsigned)counts.draws, (unsigned)(mallinfo().uordblks >> 20), (unsigned)((vglMemTotal(VGL_MEM_ALL) - vglMemFree(VGL_MEM_ALL)) >> 20),
             (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20), mhz[0], mhz[1], mhz[2], mhz[3]);
-    /* DHD_VITA_TRY=1: the three ways to build the meshes in turn, one a line, to compare them on a console */
-    extern unsigned vita_mesh_jobs;
-    static const unsigned ways[3] = {0, 16, 128};
-    static unsigned way;
-    static int tries = -1;
-    if (tries < 0) tries = getenv("DHD_VITA_TRY") != NULL;
-    if (tries) {
-        say("vita try: that was with %u mesh jobs", vita_mesh_jobs);
-        vita_mesh_jobs = ways[way++ % 3];
-    }
+    extern unsigned vita_static_counts[4];
+    static unsigned sent[4];
+    if (since) say("vita static: %u batches a picture sent, %u of them unseen; %u kept, emptied %u times", (vita_static_counts[0] - sent[0]) / pictures,
+                   (vita_static_counts[2] - sent[2]) / pictures, vita_static_counts[1], vita_static_counts[3]);
+    memcpy(sent, vita_static_counts, sizeof sent);
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     since = now;
@@ -199,7 +195,7 @@ static void make_program(void)
     glLinkProgram(mesh.name);
     glUseProgram(mesh.name);
 #define AT(field, called) mesh.field = glGetUniformLocation(mesh.name, called)
-    AT(wvp, "wvp"); AT(box, "box"); AT(texmat, "texmat"); AT(place, "place"); AT(fog, "fog"); AT(by, "by"); AT(add, "add"); AT(look, "look");
+    AT(wvp, "wvp"); AT(box, "box"); AT(texmat, "texmat"); AT(place, "place"); AT(fog, "fog"); AT(by, "by"); AT(add, "add"); AT(look, "look"); AT(object, "object"); AT(tint, "tint"); AT(shift, "shift");
     AT(cut, "alphaCut"); AT(test, "alphaOp"); AT(fog_colour, "fogColor");
 #undef AT
     glUniform1i(glGetUniformLocation(mesh.name, "tex"), 0);
@@ -395,6 +391,9 @@ static uint32_t ring_at, ring_index_at, ring_now;
 static GLuint raw[RINGS], raw_index[RINGS];   /* the picture's own vertices and indices, for draw_mesh */
 static DhdrVertex *raw_memory[RINGS];
 static uint32_t *raw_indices[RINGS];
+/* Meshes that come again every picture, as the VU's pool and strip have them (mesh_static.inc writes them) */
+DhdrVertex *vita_static_vertices;
+static GLuint static_buffer;
 static int raw_ready;                         /* this picture's are there */
 enum { RAW_COMMANDS = 4096 };
 static uint32_t raw_base[RAW_COMMANDS];       /* emulated: where each command's own vertices start */
@@ -610,19 +609,21 @@ static void mesh_fog(const DhdrPicture *p, const DhdrCommand *c, const uint32_t 
    (each from all over the picture) overrun: garbage. There each command gets vertices of its own. */
 static int raw_apart(const DhdrPicture *p, const uint32_t *indices)
 {
-    static uint32_t place[RAW_VERTICES];   /* a picture's vertex: 1 + its place in this command */
+    static uint32_t *place;   /* a picture's or a static vertex: 1 + its place in this command */
+    if (!place && !(place = calloc(RAW_VERTICES > VITA_STATIC_VERTICES ? RAW_VERTICES : VITA_STATIC_VERTICES, 4))) return 0;
     uint32_t at = 0;
     if (p->command_count > RAW_COMMANDS) return 0;
     for (uint32_t i = 0; i < p->command_count; i++) {
         const DhdrCommand *c = &p->commands[i];
         if (c->kind != DHDR_CMD_DRAW || !(c->constants.flags & F_MESH)) continue;
+        const DhdrVertex *from = c->constants.flags & F_STATIC ? vita_static_vertices : p->vertices;
         raw_base[i] = at;
         uint32_t n = 0;
         for (uint32_t k = c->first; k < c->first + c->count; k++) {
             uint32_t *was = &place[indices[k]];
             if (!*was) {
-                if (at + n == RAW_VERTICES) { memset(place, 0, sizeof place); return 0; }
-                raw_memory[ring_now][at + n] = p->vertices[indices[k]];
+                if (at + n == RAW_VERTICES) { free(place); place = NULL; return 0; }
+                raw_memory[ring_now][at + n] = from[indices[k]];
                 *was = ++n;
             }
             raw_indices[ring_now][k] = *was - 1;
@@ -637,12 +638,16 @@ static int raw_apart(const DhdrPicture *p, const uint32_t *indices)
 static void raw_upload(const DhdrPicture *p, const uint32_t *indices, uint32_t index_count)
 {
     raw_ready = 0;
-    if (!indices || !index_count || !p->vertex_count || p->vertex_count > RAW_VERTICES || index_count > RAW_INDICES) return;
+    if (!indices || !index_count || p->vertex_count > RAW_VERTICES || index_count > RAW_INDICES) return;
     if (!raw[ring_now]) {
         raw_memory[ring_now] = mapped(GL_ARRAY_BUFFER, &raw[ring_now], RAW_VERTICES * sizeof(DhdrVertex));
         raw_indices[ring_now] = mapped(GL_ELEMENT_ARRAY_BUFFER, &raw_index[ring_now], RAW_INDICES * 4);
     }
     if (!raw_memory[ring_now] || !raw_indices[ring_now]) return;
+    if (!vita_static_vertices) {   /* from here on the VU thread keeps meshes (mesh_static.inc) */
+        DhdrVertex *at = mapped(GL_ARRAY_BUFFER, &static_buffer, VITA_STATIC_VERTICES * sizeof(DhdrVertex));
+        __atomic_store_n(&vita_static_vertices, at, __ATOMIC_RELEASE);
+    }
     if (emulated) { raw_ready = raw_apart(p, indices); return; }
     memcpy(raw_memory[ring_now], p->vertices, p->vertex_count * sizeof(DhdrVertex));
     memcpy(raw_indices[ring_now], indices, index_count * 4);
@@ -668,8 +673,11 @@ static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], c
     glUniform2f(mesh.look, alpha_colour, (k->flags & F_TEXTURED) != 0);
     glUniform1f(mesh.test, test[0]); glUniform1f(mesh.cut, test[1]);
     glUniform4fv(mesh.fog_colour, 1, fog_colour);
+    static const float as_they_are[22] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
+    const float *object = k->flags & F_STATIC ? k->object : as_they_are;
+    glUniform4fv(mesh.object, 4, object); glUniform4fv(mesh.tint, 1, object + 16); glUniform2fv(mesh.shift, 1, object + 20);
     if (!(k->flags & F_TWO_SIDED)) { glEnable(GL_CULL_FACE); glCullFace(GL_FRONT); }
-    glBindBuffer(GL_ARRAY_BUFFER, raw[ring_now]);
+    glBindBuffer(GL_ARRAY_BUFFER, k->flags & F_STATIC && !emulated ? static_buffer : raw[ring_now]);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, raw_index[ring_now]);
     glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(DhdrVertex), (const void *)(base * sizeof(DhdrVertex) + offsetof(DhdrVertex, x)));
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(DhdrVertex), (const void *)(base * sizeof(DhdrVertex) + offsetof(DhdrVertex, t)));
@@ -954,6 +962,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (box[2] >= s->w) box[2] = 1e5f;
     if (box[3] >= (c->scissor[2] >= 640 ? 448 : s->h)) box[3] = 1e5f;
     if (!ring[ring_now]) room(0);
+    if (flags & F_STATIC && !raw_ready) { counts.no_room++; return; }
     const int gpu = raw_ready && indices && flags & F_MESH;   /* its vertices and its scissor are the GPU's from here on */
     const uint64_t gathering = now_us();
     uint32_t index_first = ring_index_at, triangles = 0, count = gpu ? 0 : gather(p, c, indices, box, &triangles);

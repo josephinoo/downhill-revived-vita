@@ -80,10 +80,9 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - Toolchain: the installed vitasdk (gcc 15.2, built 2026-05-24) for now; a pinned release before any
   package is published.
 
-- The VU thread was the limit (its meshes were about 25 of 36 ms in the menus). `mesh_jobs.inc` copies a
-  batch's input and lets two workers build it, the GS thread taking the items in order. That spreads the
-  work; dropping the batches that are wholly beside the picture (6 to 52% of the mesh vertices in the
-  seven scenes measured) removes it.
+- The VU thread was the limit (its meshes were about 25 of 36 ms in the menus). Two workers that built the batches for
+  it helped in Vita3K and lost on the console (title: 6.9 fps without them, 5.9 and 5.8 with 16 and 128 batches in
+  flight), so they are gone. A batch wholly beside the picture (6 to 52% of the mesh vertices in seven scenes) is dropped.
 - On the console, the menus' 84,000 vertices a picture took the render thread 112 ms to place, cut and colour, and
   vitaGL 2 ms to draw. The meshes now go to the GPU as the VU thread leaves them (`shaders/mesh_*.cg`): the shader
   places them, clip planes are the scissor. On the console drawing fell from about 115 ms to 11 ms a picture; the
@@ -97,10 +96,13 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   a sleep of 20 us really 464 us. The title still runs at 6.9 fps with 118 ms for the VU thread: what is left is the
   number of batches, 1,300 to 2,100 a picture, 1.6 MB of VIF stream unpacked and transformed again every time.
 - Nearly all of them come again unchanged (same strip and pool): 97 to 98 % in a race's fly-by, 75 to 92 % in the
-  menus, under only 50 to 250 different matrices a picture (counted in Vita3K). Next: keep them in GPU memory and send
-  the matrix alone.
-- `DHD_VITA_TRY=1` logs one batch's time alone, a signal's and a sleep's, and changes the number of batches handed to
-  other threads (0, 16, 128) every 3 s, to choose it on a console.
+  menus, under only 50 to 250 different matrices a picture (counted in Vita3K).
+- So `mesh_static.inc` keeps a batch's vertices in GPU memory the second time it comes, and from then on the queue gets
+  its matrix, tint and texture offset (`GsMeshObject`), after a test of its box; the shader does the loop's maths. The
+  lit, highlighted and environment loops and a batch across the near bound are still built. In Vita3K, against the
+  same build with `DHD_VITA_NO_STATIC=1`: 46 fps for 36, 53 for 45 and 53 for 47 in the menus' first scenes; the
+  pictures look the same. A race's fly-by runs at 49 to 56 fps there, the starting
+  grid at 23 to 28 (VU thread 30 to 38 ms). Not yet timed on the console.
 - The console showed solid things half transparent. Colours, which go up to 2, now leave the vertex shader as a
   TEXCOORD, not a COLOR (which may be held to 1). Not yet confirmed on the console.
 - Vita3K copies the range of vertices a draw names, and those of a picture's meshes overran its ring (garbage). There,

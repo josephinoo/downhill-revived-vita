@@ -2,10 +2,15 @@
    bytes over 255 (gl_render.c draw_mesh; native.wgsl native_mesh_vertex is the reference). */
 void main(float4 position, float3 texcoord, float4 color, uniform float4 wvp[4], uniform float4 box, uniform float4 texmat,
           uniform float4 place, uniform float4 fog, uniform float4 by, uniform float4 add, uniform float2 look,
+          uniform float4 object[4], uniform float4 tint, uniform float2 shift,
           float4 out vPosition : POSITION, float2 out vTexcoord : TEXCOORD0, float out vFog : TEXCOORD1,
           float4 out vColor : TEXCOORD2, float out left : CLP0, float out top : CLP1, float out right : CLP2,
           float out bottom : CLP3)
 {
+    /* a static mesh's pool position by its object's matrix; the identity for the others */
+    position = object[0] * position.x + object[1] * position.y + object[2] * position.z + object[3] * position.w;
+    color = min(color * tint, 1.f);
+    texcoord.xy += shift;
     float w = position.w;
     /* pixels and depth, still times w */
     float4 at = float4(position.xy + place.xy * w, clamp(position.z, 0.f, place.z * w) * place.w, w);

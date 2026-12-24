@@ -23,6 +23,7 @@ enum {
     GS_MESH_SHADOW = 1,            /* the VU program ran too and kicked its packet (exact Z probe): no register writes */
     GS_MESH_TEXTURE = 2,           /* ad[] holds the batch's A+D texture qwords (TEX0, TEX1, MIPTBP1, TEXFLUSH) */
     GS_MESH_TWO_SIDED = 4,         /* no back-face culling (the loop draws both sides) */
+    GS_MESH_STATIC = 8,            /* the Vita: no vertices, a GsMeshObject; they are in GPU memory (port/vita/mesh_static.inc) */
     GS_MESH_MAX_VERTICES = 64,     /* a batch's strip */
     /* An item's vertices: the strip's, then those of the fans the loop's clipper makes of the
        triangles that cross the near bound (vu1_mesh.inc, finding 253): at most 9 a triangle. */
@@ -46,6 +47,14 @@ typedef struct {
     float clip[4];                 /* the guard band: x, y and w offsets, bound (VU data 996) */
     float fog[4];                  /* fog = clamp(fog[0] + fog[1] / w, 0, fog[2]) */
 } GsMeshHeader;
+
+/* What a GS_MESH_STATIC item's shader does to the vertices, as the pool and the strip give them. */
+typedef struct {
+    float matrix[16];              /* the loop's (vf1..vf4), column by column */
+    float tint[4], shift[2];       /* the colour's scale, the texture's offset */
+    uint32_t vertex, index;        /* its first in vita_static_vertices, vita_static_indices */
+} GsMeshObject;
+enum { VITA_STATIC_VERTICES = 393216 };   /* 12 MiB */
 
 /* The setting (REVIVED SETTINGS' Native VU, dhd.ini native_vu, DHD_NATIVE_VU1; finding 194) as one
    word: the translated loops, a bit each in vu1_mesh.inc's mesh_programs order (GS_MESH_LOOP_NAMES),

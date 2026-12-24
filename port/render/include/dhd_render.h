@@ -201,6 +201,9 @@ typedef struct DhdrNativeConstants { /* == NativeConstants; native.wgsl's unifor
     uint32_t tex_size[2], wrap[4], region[4];
     float mesh_offset[4];            /* a mesh draw's (flag 4096; findings 164, 249): offset, largest Z, Z scale */
     float mesh_clip[4], mesh_fog[4]; /* its loop's guard band and fog (A, B, max) */
+#ifdef __vita__
+    float object[22];                /* flag 32768 (gs_mesh.h GsMeshObject): matrix, tint, shift; the C renderer's alone */
+#endif
 } DhdrNativeConstants;
 typedef struct DhdrConvertConstants { /* == NativeConvertConstants; native_convert's uniform block */
     uint32_t tex[4], size[4];

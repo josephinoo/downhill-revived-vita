@@ -422,7 +422,6 @@ static void mesh_environment(const ps2_q128 *m, float env[3][2])
    clipped triangle, for arrays that are written before they are read. */
 #ifdef __vita__
 #define MESH_NOT_CLEARED __attribute__((uninitialized))
-extern unsigned vita_mesh_jobs;   /* mesh_jobs.inc */
 #else
 #define MESH_NOT_CLEARED
 #endif
@@ -663,14 +662,11 @@ static int mesh_vertices_neon(const MeshInput *in, const MeshProgram *prog, cons
 }
 #endif
 
-/* The batch at VI2 as a mesh item in in->packet; 0 (and nothing built) for a form the
-   translation does not know, which then runs on the VU. */
-static int mesh_build(MeshInput *in)
+/* The item's header for the batch at in->base: what its packet writes and the constants its loop reads. */
+static int mesh_header(MeshInput *in, const MeshProgram *prog, GsMeshHeader *h)
 {
-    const MeshProgram *prog = &mesh_programs[in->object];
-    MeshCounts *count = in->count;
     const ps2_q128 *m = in->memory;
-    unsigned base = in->base;
+    const unsigned base = in->base;
     const uint32_t *hdr = m[base].w;
     unsigned n = hdr[0] & 0x7FFF;
     if (!(hdr[0] & 0x8000)) return mesh_fail(in, MESH_WHY_EOP);
@@ -682,7 +678,6 @@ static int mesh_build(MeshInput *in)
         return mesh_fail(in, MESH_WHY_TAG);
     unsigned prim = tag1 >> 15 & 0x7FF;
     if ((prim & 7) != 4 || (prim & 0x110) == 0x110) return mesh_fail(in, MESH_WHY_PRIM);   /* a strip, not textured by UV */
-    GsMeshHeader *h = (GsMeshHeader *)in->packet;
     memset(h, 0, sizeof *h);
     h->magic = GS_MESH_MAGIC;
     h->flags = (mesh.mode == MESH_SHADOW ? GS_MESH_SHADOW : 0) | (prog->backface ? 0 : GS_MESH_TWO_SIDED);
@@ -702,9 +697,25 @@ static int mesh_build(MeshInput *in)
     /* the registers the loop reads, as the setup (and any pass since) left them */
     memcpy(h->clip, prog->clip ? in->vf[13].f : m[996].f, sizeof h->clip);   /* the loops without CLIP: data 996 */
     const float *v18 = in->vf[18].f, *v19 = in->vf[19].f;   /* the setup's data 21 and 4 */
-    const float *scale = in->vf[31].f;   /* MESH_COLOUR_SCALED: the colour scale (the setup's data 5) */
     if (prog->fog_max) { h->fog[0] = h->fog[2] = v18[1]; h->fog[1] = 0; }          /* clamp(max) = max */
     else { h->fog[0] = v19[3] + v18[0]; h->fog[1] = v18[3]; h->fog[2] = v18[1]; }
+    return 1;
+}
+
+/* The batch at VI2 as a mesh item in in->packet; 0 (and nothing built) for a form the
+   translation does not know, which then runs on the VU. */
+static int mesh_build(MeshInput *in)
+{
+    const MeshProgram *prog = &mesh_programs[in->object];
+    MeshCounts *count = in->count;
+    const ps2_q128 *m = in->memory;
+    unsigned base = in->base;
+    const uint32_t *hdr = m[base].w;
+    const unsigned n = hdr[0] & 0x7FFF;
+    GsMeshHeader *h = (GsMeshHeader *)in->packet;
+    if (!mesh_header(in, prog, h)) return 0;
+    const float *v19 = in->vf[19].f;
+    const float *scale = in->vf[31].f;   /* MESH_COLOUR_SCALED: the colour scale (the setup's data 5) */
     const float uv[2] = {v19[0], v19[1]};
     const float *d5 = m[5].f, *d20 = m[20].f, *d1015 = m[1015].f;
     const float highlight[3] = {m[6].f[3], m[7].f[3], m[8].f[3]};
@@ -983,7 +994,7 @@ static int mesh_build(MeshInput *in)
 }
 
 #ifdef __vita__
-#include "../vita/mesh_jobs.inc"
+#include "../vita/mesh_static.inc"
 #endif
 
 /* Before a VU1 run: 1 when the run is a translated batch (skip mode: do not run it), 2 when it is
@@ -1073,8 +1084,7 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
     mesh.strip = vu1.vu0_mem[at].w[0] & 0x7FFF;
     mesh.check_base = at; mesh.check_parity = vu1.vu0_mem[at].w[3] & 0x8000 ? 1.0f : -1.0f;
 #ifdef __vita__
-    mesh_measure();
-    if (vita_mesh_jobs && mesh_job_send()) return *packet = NULL, 1;
+    if (mesh_static_send()) return *packet = NULL, 1;
 #endif
     MeshInput in = {.vf = vu1.vf, .memory = vu1.vu0_mem, .base = at, .object = mesh.object, .packet = mesh.packet,
                     .stored = mesh.words_stored, .join = mesh.join, .count = &mesh.count[mesh.object]};
@@ -1107,7 +1117,7 @@ static void mesh_send(uint32_t *packet)
         packet_report();
         report_at = kernel_vsync_count + 3000;
     }
-    if (packet) graphics_gif_feed(GS_PATH_MESH, packet, mesh.words);   /* else a job's (mesh_jobs.inc) */
+    if (packet) graphics_gif_feed(GS_PATH_MESH, packet, mesh.words);   /* else a kept one (mesh_static.inc) */
 }
 
 /* A skipped batch: the state its end leaves (0FF8, 1000-1030; 0170's parity store at 1014). */

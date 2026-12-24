@@ -79,9 +79,13 @@ typedef struct {
     float mesh_offset[4];
     float mesh_clip[4];
     float mesh_fog[4];
+#ifdef __vita__
+    float object[22];                  /* GS_MESH_STATIC: a GsMeshObject's matrix, tint and shift */
+#endif
 } NativeConstants;
 enum { NATIVE_MESH = 4096, NATIVE_MESH_TWO_SIDED = 8192 };   /* constants.flags: a mesh draw (render.rs picks its
                                                               pipeline), drawn without back-face culling */
+enum { NATIVE_STATIC = 32768 };      /* the Vita: indices into vita_static_vertices, and object is set */
 enum { NATIVE_AS_COLOUR = 16384 };   /* constants.flags: the pixel's colour is As (native.wgsl combine) */
 
 typedef struct {
@@ -2407,6 +2411,12 @@ static void native_mesh_constants(NativeConstants *k, const GsMeshHeader *h, con
     k->mesh_offset[2] = (float)n->zmax; k->mesh_offset[3] = n->zscale;
     memcpy(k->mesh_clip, h->clip, sizeof k->mesh_clip);
     memcpy(k->mesh_fog, h->fog, sizeof k->mesh_fog);
+#ifdef __vita__
+    if (h->flags & GS_MESH_STATIC) {
+        k->flags |= NATIVE_STATIC;
+        memcpy(k->object, h + 1, sizeof k->object);
+    }
+#endif
 }
 
 static void native_mesh(Gs *g, const uint32_t *words, size_t count)
@@ -2415,6 +2425,9 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
     Native *n = gpu->native;
     const GsMeshHeader *h = (const GsMeshHeader *)words;
     if (!n->indexed || h->vertices > GS_MESH_MAX_ITEM_VERTICES ||
+#ifdef __vita__
+        !(h->flags & GS_MESH_STATIC) &&
+#endif
         count * 4 < sizeof *h + h->vertices * sizeof(GsMeshVertex) + h->indices * 2) return;
     unsigned prim = (unsigned)((g->reg[GS_PRIM] & 7) |
                     ((g->reg[GS_PRMODECONT] & 1 ? g->reg[GS_PRIM] : g->reg[GS_PRMODE]) & 0x7F8));
@@ -2431,6 +2444,10 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
                k->mesh_offset[0] == offset[0] && k->mesh_offset[1] == offset[1] &&
                !(k->flags & NATIVE_MESH_TWO_SIDED) == !(h->flags & GS_MESH_TWO_SIDED) &&
                !memcmp(k->mesh_clip, h->clip, sizeof k->mesh_clip) && !memcmp(k->mesh_fog, h->fog, sizeof k->mesh_fog);
+#ifdef __vita__
+    const int fixed = (h->flags & GS_MESH_STATIC) != 0;
+    same = same && !(k->flags & NATIVE_STATIC) == !fixed && (!fixed || !memcmp(k->object, h + 1, sizeof k->object));
+#endif
     if (!same) {
         native_close(n, g);
         native_state(n, g, prim, ctxt);
@@ -2445,8 +2462,22 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
     if (n->skip || !h->indices) return;
     NativeFrame *f = n->recording;
     n->box[0] = n->box[1] = -4096; n->box[2] = n->box[3] = 4096;   /* native_close clips it to the scissor */
-    native_reserve(f, h->vertices);
     native_reserve_indices(f, h->indices);
+#ifdef __vita__
+    if (fixed) {
+        extern uint16_t *vita_static_indices;
+        const GsMeshObject *object = (const GsMeshObject *)(h + 1);
+        const uint16_t *from = vita_static_indices + object->index;
+        uint32_t *to = f->indices + f->index_count;
+        for (unsigned i = 0; i < h->indices; i++) to[i] = object->vertex + from[i];
+        f->index_count += h->indices;
+        f->path1 += h->indices / 3;
+        n->stats.primitives += h->indices / 3;
+        n->stats.draws++;
+        return;
+    }
+#endif
+    native_reserve(f, h->vertices);
     const GsMeshVertex *v = (const GsMeshVertex *)(h + 1);
     const uint16_t *index = (const uint16_t *)(v + h->vertices);
     uint32_t base = f->vertex_count, *o = f->indices + f->index_count;

@@ -17,7 +17,7 @@ starts, shows its menus and enters a race. On a real PS Vita it starts and shows
 | Menus, rider and bike selection | Work with the console's buttons |
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
-| Speed | The goal is a steady 30 fps. Not reached: about 16 to 44 fps in a race, lowest at the starting grid |
+| Speed | The goal is a steady 30 fps. Not reached: in Vita3K about 50 to 56 fps in a race's fly-by, 23 to 28 at the starting grid |
 | Real PS Vita | Starts and shows its menus at about 5 fps. Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound, memory card saves | Not tested |
@@ -69,7 +69,7 @@ The Vita code is in [`port/vita`](port/vita):
 |---|---|
 | `build_vita.py` | Compiles everything with [vitasdk](https://vitasdk.org) and makes `game.vpk` |
 | `gl_render.c`, `shaders/` | The renderer on vitaGL |
-| `mesh_jobs.inc` | Shares the geometry work between threads |
+| `mesh_static.inc` | Keeps the geometry that comes again in GPU memory |
 | `guest_memory_vita.c`, `host_vita.c` | The PS2's memory and the console's services |
 | `rust_vita.c` | The Vita's default settings |
 | `run_vita3k.py` | Installs a build in Vita3K, runs it and takes pictures |
