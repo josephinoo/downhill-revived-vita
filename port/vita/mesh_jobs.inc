@@ -35,7 +35,9 @@ static int mesh_job_run(void)
 
 static int mesh_worker(SceSize size, void *unused)
 {
+    void vita_thread_place(const char *name);
     (void)size, (void)unused;
+    vita_thread_place("mesh");
     __asm__ volatile("vmsr fpscr, %0" :: "r"(3u << 24));   /* as graphics_queue.c's threads: NEON's own mode */
     for (;;) {
         while (mesh_job_run()) {}

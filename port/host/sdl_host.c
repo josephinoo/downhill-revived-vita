@@ -210,7 +210,8 @@ static int SDLCALL game_thread(void *start)
 int sdl_host_main(int (*game)(void *), void *arg)
 {
 #ifdef __vita__
-    enum { GAME_STACK = 2 << 20 };
+#include "../vita/fiber_stacks.h"
+    enum { GAME_STACK = VITA_GAME_STACK };
 #else
     enum { GAME_STACK = 64 << 20 };  /* the EE's fibers and wasm2c's frames run on it */
 #endif

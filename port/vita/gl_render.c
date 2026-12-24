@@ -16,8 +16,10 @@
 #include <string.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/display.h>
 #include <psp2/gxm.h>
 #include <vitaGL.h>
+#include <vitashark.h>
 #include "dhd_render.h"
 #include "dhd_render_ext.h"
 
@@ -42,7 +44,7 @@ typedef struct Corner { float x, y, z, w, u, v, r, g, b, a; } Corner;
 
 static GLuint program, white, spare_name, spare_frame;
 static uint32_t spare_w, spare_h;
-static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_clip, u_cut, u_test, u_env, u_fog, u_fog_colour, u_fog_near, u_fog_far;
+static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog, u_fog_colour, u_fog_near, u_fog_far;
 static struct { uint32_t draws, conversions, zreads, alpha, meshes, bound_self, highlight, no_room; } counts;
 
 static void say(const char *format, ...)
@@ -59,11 +61,12 @@ static void say(const char *format, ...)
 
 extern void graphics_wait_seconds(double out[3]);
 extern void host_log_drain(void);
-static uint64_t spent[3];   /* us drawing, presenting, in the swap */
+extern void vita_clocks(int out[4]);   /* host_vita.c */
+static uint64_t spent[6];   /* us drawing, presenting, in the swap; of drawing: gather, vertices, GL */
 static uint64_t now_us(void) { return sceKernelGetProcessTimeWide(); }
 static void timing(void)
 {
-    static uint64_t since, before[3];
+    static uint64_t since, before[6];
     static double waited[3];
     static unsigned pictures;
     uint64_t now = now_us();
@@ -71,13 +74,16 @@ static void timing(void)
     if (since && now - since < 3000000) return;
     double wait[3], wall = (now - since) / 1e3;
     graphics_wait_seconds(wait);
+    int mhz[4];
+    vita_clocks(mhz);
     if (since)
-        say("vita time: %.1f fps, ms a picture: whole %.1f, game %.1f, vu %.1f, gs %.1f, gl draw %.1f, present %.1f, swap %.1f; draws %u; MiB in use: heap %u, GL %u of %u",
+        say("vita time: %.1f fps, ms a picture: whole %.1f, game %.1f, vu %.1f, gs %.1f, gl draw %.1f (gather %.1f, vertices %.1f, GL %.1f), present %.1f, swap %.1f; draws %u; MiB in use: heap %u, GL %u of %u; MHz %d %d %d %d",
             pictures * 1e3 / wall, wall / pictures, (wall - (wait[0] - waited[0]) * 1e3) / pictures,
             (wall - (wait[1] - waited[1]) * 1e3) / pictures, (wall - (wait[2] - waited[2]) * 1e3) / pictures,
-            (spent[0] - before[0]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
+            (spent[0] - before[0]) / 1e3 / pictures, (spent[3] - before[3]) / 1e3 / pictures,
+            (spent[4] - before[4]) / 1e3 / pictures, (spent[5] - before[5]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
             (unsigned)counts.draws, (unsigned)(mallinfo().uordblks >> 20), (unsigned)((vglMemTotal(VGL_MEM_ALL) - vglMemFree(VGL_MEM_ALL)) >> 20),
-            (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20));
+            (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20), mhz[0], mhz[1], mhz[2], mhz[3]);
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     since = now;
@@ -87,18 +93,16 @@ static void timing(void)
 
 /* ---- start ---- */
 
-/* glShaderBinary takes vitaGL's own form: how many matrix uniforms, their parameters' numbers, the GXP. */
-static GLuint shader(GLenum kind, const char *path, uint32_t matrices, const uint32_t *numbers)
+/* glShaderBinary takes vitaGL's own form: how many matrix uniforms (none: ours are arrays of rows), then the GXP. */
+static GLuint shader(GLenum kind, const char *path)
 {
-    FILE *f = fopen(path, "rb");
     static uint32_t data[1024];
-    size_t front = 4 + 4 * matrices, size = 0;
-    data[0] = matrices;
-    if (matrices) memcpy(data + 1, numbers, 4 * matrices);
-    if (f) { size = fread((char *)data + front, 1, sizeof data - front, f); fclose(f); }
+    FILE *f = fopen(path, "rb");
+    size_t size = f ? fread(data + 1, 1, sizeof data - 4, f) : 0;
+    if (f) fclose(f);
     if (!size) { say("vita gl: no shader %s", path); abort(); }
     GLuint s = glCreateShader(kind);
-    glShaderBinary(1, &s, 0, data, front + size);
+    glShaderBinary(1, &s, 0, data, 4 + size);
     return s;
 }
 
@@ -133,6 +137,77 @@ int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxm
     return __real_sceGxmBeginScene(context, flags, target, region, vertex, fragment, colour, depth ? &kept : NULL);
 }
 
+static void matrix(GLint at, const float m[16]) { glUniform4fv(at, 4, m); }
+
+/* DHD_VITA_COMPILE=1: shaders/scene_{v,f}.cg, put in ux0:data/downhill, to the .gxp the package carries, beside
+   them. For the builder's Vita3K with a libshacccg.suprx: players' consoles never compile. */
+static void compiler_says(const char *text, shark_log_level level, int line)
+{
+    say("vita gl: shader compiler, line %d (%d): %s", line, (int)level, text);
+}
+static void compile(const char *name, shark_type kind)
+{
+    static char source[8192];
+    char path[64];
+    snprintf(path, sizeof path, "ux0:data/downhill/%s.cg", name);
+    FILE *f = fopen(path, "rb");
+    uint32_t size = f ? fread(source, 1, sizeof source - 1, f) : 0;
+    if (f) fclose(f);
+    source[size] = 0;
+    shark_install_log_cb(compiler_says);
+    const SceGxmProgram *made = size && shark_init(NULL) >= 0 ? shark_compile_shader_extended(source, &size, kind, SHARK_OPT_FAST, 1, 0, 1) : NULL;
+    snprintf(path, sizeof path, "ux0:data/downhill/%s.gxp", name);
+    f = made ? fopen(path, "wb") : NULL;
+    if (f) { fwrite(made, size, 1, f); fclose(f); }
+    say("vita gl: %s: %s, %u bytes", name, f ? "compiled" : "did not compile", (unsigned)size);
+    shark_clear_output();
+}
+
+static void make_program(void)
+{
+    program = glCreateProgram();
+    glAttachShader(program, shader(GL_VERTEX_SHADER, "app0:scene_v.gxp"));
+    glAttachShader(program, shader(GL_FRAGMENT_SHADER, "app0:scene_f.gxp"));
+    glLinkProgram(program);
+    glUseProgram(program);
+    at_position = glGetAttribLocation(program, "position");
+    at_uv = glGetAttribLocation(program, "texcoord");
+    at_colour = glGetAttribLocation(program, "color");
+    u_wvp = glGetUniformLocation(program, "wvp"); u_texmat = glGetUniformLocation(program, "texmat");
+    u_cut = glGetUniformLocation(program, "alphaCut"); u_test = glGetUniformLocation(program, "alphaOp");
+    u_env = glGetUniformLocation(program, "texEnv"); u_fog = glGetUniformLocation(program, "fog_mode");
+    u_fog_colour = glGetUniformLocation(program, "fogColor");
+    u_fog_near = glGetUniformLocation(program, "fog_near"); u_fog_far = glGetUniformLocation(program, "fog_far");
+    glUniform1f(u_fog, 3); glUniform1i(glGetUniformLocation(program, "tex"), 0);
+    glEnableVertexAttribArray(at_position); glEnableVertexAttribArray(at_uv); glEnableVertexAttribArray(at_colour);
+}
+
+static void project(uint32_t w, uint32_t h, int screen);
+static void fill(uint32_t w, uint32_t h, float grey, float alpha, int depth);
+static GLuint blank(uint32_t w, uint32_t h);
+static GLuint frame_of(GLuint texture, uint32_t w, uint32_t h, int depth);
+static void draw_quad(const Corner q[6]);
+
+/* The left half of a small target in white, at w 2: whether the GPU drew it, and in its place. (Vita3K does
+   not show the CPU what its GPU drew, and always fails this.) */
+static void program_draws(void)
+{
+    enum { SIZE = 64 };
+    GLuint texture = blank(SIZE, SIZE), frame = frame_of(texture, SIZE, SIZE, 0);
+    const float x = SIZE / 2 * 2, y = SIZE * 2;
+    const Corner q[6] = {{0, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {x, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {0, y, 0, 2, 0, 0, 1, 1, 1, 1},
+                         {x, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {x, y, 0, 2, 0, 0, 1, 1, 1, 1}, {0, y, 0, 2, 0, 0, 1, 1, 1, 1}};
+    draw_quad(q);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFinish();
+    glBindTexture(GL_TEXTURE_2D, texture);
+    const volatile uint32_t *pixels = vglGetTexDataPointer(GL_TEXTURE_2D);
+    const uint32_t in = pixels ? pixels[SIZE * 32 + 16] : 0, out = pixels ? pixels[SIZE * 32 + 48] : 0;
+    say("vita gl: self-test: inside %08x (ffffffff wanted), outside %08x (00000000 wanted), error %x", (unsigned)in, (unsigned)out, glGetError());
+    glDeleteFramebuffers(1, &frame);
+    glDeleteTextures(1, &texture);
+}
+
 /* On the render thread, before its first GL call: GXM belongs to the thread that made it. */
 static void start(void)
 {
@@ -142,30 +217,15 @@ static void start(void)
     memory("before");
     if (!vglInitExtended(0, SCREEN_W, SCREEN_H, 32 << 20, SCE_GXM_MULTISAMPLE_NONE)) say("vita gl: vglInitExtended said no");
     memory("after");
-    static const uint32_t matrices[3] = {3, 6, 7};   /* wvp, modelview, texmat */
-    program = glCreateProgram();
-    glAttachShader(program, shader(GL_VERTEX_SHADER, "app0:scene_v.gxp", 3, matrices));
-    glAttachShader(program, shader(GL_FRAGMENT_SHADER, "app0:scene_f.gxp", 0, NULL));
-    glLinkProgram(program);
-    glUseProgram(program);
-    at_position = glGetAttribLocation(program, "position");
-    at_uv = glGetAttribLocation(program, "texcoord");
-    at_colour = glGetAttribLocation(program, "color");
-    u_wvp = glGetUniformLocation(program, "wvp"); u_texmat = glGetUniformLocation(program, "texmat");
-    u_clip = glGetUniformLocation(program, "clip_plane0");
-    u_cut = glGetUniformLocation(program, "alphaCut"); u_test = glGetUniformLocation(program, "alphaOp");
-    u_env = glGetUniformLocation(program, "texEnv"); u_fog = glGetUniformLocation(program, "fog_mode");
-    u_fog_colour = glGetUniformLocation(program, "fogColor");
-    u_fog_near = glGetUniformLocation(program, "fog_near"); u_fog_far = glGetUniformLocation(program, "fog_far");
-    glUniform1i(u_clip, 0); glUniform1i(u_fog, 3); glUniform1i(glGetUniformLocation(program, "tex"), 0);
-    glEnableVertexAttribArray(at_position); glEnableVertexAttribArray(at_uv); glEnableVertexAttribArray(at_colour);
+    if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER); }
+    make_program();
     static const uint32_t pixels[64] = {[0 ... 63] = 0xFFFFFFFF};
     glGenTextures(1, &white);
     glBindTexture(GL_TEXTURE_2D, white);
     upload(pixels, 8, 8);
     glDisable(GL_CULL_FACE);
-    say("vita gl: %s, attributes %d %d %d, uniforms %d %d %d, error %x, free RAM %u KiB VRAM %u KiB", glGetString(GL_VERSION),
-        at_position, at_uv, at_colour, (int)(u_wvp != -1), (int)(u_texmat != -1), (int)(u_test != -1), glGetError(),
+    program_draws();
+    say("vita gl: %s, error %x, free RAM %u KiB VRAM %u KiB", glGetString(GL_VERSION), glGetError(),
         (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10), (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10));
 }
 
@@ -313,6 +373,7 @@ static Corner *room(uint32_t count)
 /* count indices from place first of this picture's, counted from c. */
 static void draw_corners(const Corner *c, uint32_t first, uint32_t count)
 {
+    const uint64_t began = now_us();
     const char *at = (const char *)((c - ring_memory[ring_now]) * sizeof *c);
     glBindBuffer(GL_ARRAY_BUFFER, ring[ring_now]);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring_index[ring_now]);
@@ -320,6 +381,7 @@ static void draw_corners(const Corner *c, uint32_t first, uint32_t count)
     glVertexAttribPointer(at_uv, 2, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, u));
     glVertexAttribPointer(at_colour, 4, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, r));
     glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, (const void *)(uintptr_t)(first * 2));
+    spent[5] += now_us() - began;
 }
 static void draw_quad(const Corner q[6])
 {
@@ -337,13 +399,13 @@ static void project(uint32_t w, uint32_t h, int screen)
 {
     float sy = screen ? -2.0f / h : 2.0f / h, ty = screen ? 1 : -1;
     const float m[16] = {2.0f / w, 0, 0, -1, 0, sy, 0, ty, 0, 0, 2, -1, 0, 0, 0, 1};
-    glUniformMatrix4fv(u_wvp, 1, GL_FALSE, m);
+    matrix(u_wvp, m);
     glViewport(0, 0, w, h);
 }
 static void texture_matrix(float su, float sv, float tu, float tv)
 {
     const float m[16] = {su, 0, 0, tu, 0, sv, 0, tv, 0, 0, 1, 0, 0, 0, 0, 1};
-    glUniformMatrix4fv(u_texmat, 1, GL_FALSE, m);
+    matrix(u_texmat, m);
 }
 
 /* The bound texture as it is, its part (u0, v0)-(u1, v1) over (x0, y0)-(x1, y1). */
@@ -355,7 +417,7 @@ static void copy_quad(float x0, float y0, float x1, float y1, float u0, float v0
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glColorMask(1, 1, 1, 1);
-    glUniform1i(u_test, 7); glUniform1i(u_env, 4);
+    glUniform1f(u_test, 7); glUniform1f(u_env, 4);
     draw_quad(q);
 }
 
@@ -372,7 +434,7 @@ static void fill(uint32_t w, uint32_t h, float grey, float alpha, int depth)
     glColorMask(1, 1, 1, 1);
     if (depth) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); }
     else { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); }
-    glUniform1i(u_test, 7); glUniform1i(u_env, 0);
+    glUniform1f(u_test, 7); glUniform1f(u_env, 0);
     draw_quad(q);
 }
 
@@ -454,7 +516,7 @@ static void alpha_test(const DhdrNativeConstants *k, float unit)
         op = test == 0 ? 6 : test == 1 ? 7 : test == 2 || test == 3 ? 5 : test == 4 ? 3 : test == 7 ? 2 : 0;
         cut = (cut - 0.05f) / unit;
     }
-    glUniform1i(u_test, op);
+    glUniform1f(u_test, op);
     glUniform1f(u_cut, cut);
 }
 
@@ -482,7 +544,7 @@ static void mesh_fog(const DhdrPicture *p, const DhdrCommand *c, const uint32_t 
         if (f > 0.999f) return;
         far_z = 1e6f; near_z = far_z - 1e6f / (f > 1e-3f ? f : 1e-3f);
     }
-    glUniform1i(u_fog, 0);
+    glUniform1f(u_fog, 0);
     const float colour[4] = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 1};
     glUniform4fv(u_fog_colour, 1, colour);
     glUniform1f(u_fog_near, near_z); glUniform1f(u_fog_far, far_z);
@@ -762,7 +824,10 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (box[2] >= s->w) box[2] = 1e9f;
     if (box[3] >= (c->scissor[2] >= 640 ? 448 : s->h)) box[3] = 1e9f;
     if (!ring[ring_now]) room(0);
+    const uint64_t gathering = now_us();
     uint32_t index_first = ring_index_at, triangles, count = gather(p, c, indices, box, &triangles);
+    const uint64_t gathered = now_us();
+    spent[3] += gathered - gathering;
     if (!count) return;
 
     /* the vertices, in GS units over the shader's (dhd_render.h DhdrVertex; native.wgsl combine) */
@@ -818,6 +883,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         }
     }
     if (extra) fogged = 1 - vgetq_lane_f32(least_fog, 0);
+    spent[4] += now_us() - gathered;
 
     int test = c->depth_key & 3, writes = (c->depth_key & 4) != 0;
     static const GLenum compare[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
@@ -830,12 +896,12 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         glBlendFuncSeparate(factor(src), factor(dst), GL_ONE, GL_ZERO);
     } else glDisable(GL_BLEND);
     glColorMask(mask & 1, mask >> 1 & 1, mask >> 2 & 1, alpha_apart ? 0 : mask >> 3 & 1);
-    if (fixed) glUniform1i(u_test, 7);
+    if (fixed) glUniform1f(u_test, 7);
     else alpha_test(k, unit);
-    glUniform1i(u_env, 0);
+    glUniform1f(u_env, 0);
     if (flags & F_FOG && flags & F_MESH) mesh_fog(p, c, indices);
     draw_corners(corners, index_first, triangles);
-    if (flags & F_FOG && flags & F_MESH) glUniform1i(u_fog, 3);
+    if (flags & F_FOG && flags & F_MESH) glUniform1f(u_fog, 3);
     counts.draws++;
     if (!alpha_apart && !(fogged > 1 / 255.0f)) return;
 
@@ -845,7 +911,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (fogged > 1 / 255.0f && mask & 7 && (!(flags & F_ATEST) || writes) && !(key & 1)) {
         /* Cf * (1 - f) + C * f */
         glBindTexture(GL_TEXTURE_2D, white);
-        glUniform1i(u_test, 7);
+        glUniform1f(u_test, 7);
         glEnable(GL_BLEND);
         glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
@@ -946,11 +1012,33 @@ void dhdr_surface_counter(DhdrSurface *s, int on, int server, int race, int ride
     (void)s; (void)on; (void)server; (void)race; (void)riders; (void)seconds;
 }
 void dhdr_surface_touch(DhdrSurface *s, const float *items, uint32_t count, float w, float h) { (void)s; (void)items; (void)count; (void)w; (void)h; }
+/* DHD_VITA_LOOK=n: every n pictures what the screen shows, a quarter of its pixels, in screen-<k>.raw (480 x 272
+   RGBA; the last four), so that a console can be looked at over FTP. */
+static void look(void)
+{
+    static int every = -1;
+    static unsigned pictures, shots;
+    if (every < 0) { const char *v = getenv("DHD_VITA_LOOK"); every = v ? atoi(v) : 0; }
+    if (!every || ++pictures % every) return;
+    SceDisplayFrameBuf shown = {.size = sizeof shown};
+    static uint32_t line[SCREEN_W / 2];
+    char path[64];
+    if (sceDisplayGetFrameBuf(&shown, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 || !shown.base) return;
+    snprintf(path, sizeof path, "ux0:data/downhill/screen-%u.raw", shots++ % 4);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    for (unsigned y = 0; y < shown.height; y += 2) {
+        for (unsigned x = 0; x < SCREEN_W / 2; x++) line[x] = ((const uint32_t *)shown.base)[y * shown.pitch + x * 2];
+        fwrite(line, sizeof line, 1, f);
+    }
+    fclose(f);
+}
 void dhdr_surface_present(DhdrSurface *s)
 {
     (void)s;
     uint64_t t = now_us();
     vglSwapBuffers(GL_FALSE);
+    look();
     spent[2] += now_us() - t;
     timing();
 }

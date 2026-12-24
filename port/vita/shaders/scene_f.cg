@@ -1,0 +1,20 @@
+/* Texture times colour (texEnv 0) or the texture alone, the alpha test and linear fog. alphaOp: 0 GEQUAL,
+   1 GREATER, 2 NOTEQUAL, 3 EQUAL, 4 LEQUAL, 5 LESS, 6 NEVER, 7 ALWAYS (vitaGL's numbers). */
+float4 main(float2 vTexcoord : TEXCOORD0, float4 vColor : COLOR, float4 coords : WPOS, uniform sampler2D tex,
+            uniform float alphaCut, uniform float alphaOp, uniform float texEnv, uniform float fog_mode,
+            uniform float4 fogColor, uniform float fog_near, uniform float fog_far)
+{
+    float4 c = tex2D(tex, vTexcoord);
+    if (texEnv < 0.5f) c *= vColor;
+    if (alphaOp < 6.5f) {
+        if (alphaOp < 0.5f) { if (c.a < alphaCut) discard; }
+        else if (alphaOp < 1.5f) { if (c.a <= alphaCut) discard; }
+        else if (alphaOp < 2.5f) { if (c.a == alphaCut) discard; }
+        else if (alphaOp < 3.5f) { if (c.a != alphaCut) discard; }
+        else if (alphaOp < 4.5f) { if (c.a > alphaCut) discard; }
+        else if (alphaOp < 5.5f) { if (c.a >= alphaCut) discard; }
+        else discard;
+    }
+    if (fog_mode < 0.5f) c.rgb = lerp(fogColor.rgb, c.rgb, clamp((fog_far - coords.z) / (fog_far - fog_near), 0.f, 1.f));
+    return c;
+}

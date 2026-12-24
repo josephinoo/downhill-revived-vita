@@ -9,7 +9,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #elif defined(__vita__)
-#include <malloc.h>
+#include <psp2/kernel/threadmgr.h>
+#include "../vita/fiber_stacks.h"
 #else
 #define _GNU_SOURCE
 #include <sys/mman.h>
@@ -28,7 +29,7 @@
 
 enum { SLOTS=64, ROOT=65, STACK_BASE=0x06000000, STACK_BYTES=0x40000, GUARD=HOST64_PAGE };
 #ifdef __vita__
-enum { NATIVE_STACK=512*1024 };  /* 64 of 8 MiB do not fit its RAM */
+enum { NATIVE_STACK=VITA_FIBER_STACK };  /* 64 of 8 MiB do not fit its RAM */
 #else
 enum { NATIVE_STACK=8*1024*1024 };
 #endif
@@ -55,10 +56,27 @@ static char *stack_map(size_t size) {
     return p;
 }
 static void stack_unmap(char *p,size_t size) { (void)size; VirtualFree(p,0,MEM_RELEASE); }
-#elif defined(__vita__)  /* no guard: user memory has no page protection */
+#elif defined(__vita__)
+/* The console ends the program at a system call made with SP outside the calling thread's own stack (Vita3K
+   does not look), so the fibers' stacks are the low part of the game thread's (port/vita/fiber_stacks.h).
+   No guard: user memory has no page protection. */
 static size_t os_page(void) { return 4096; }
-static char *stack_map(size_t size) { return memalign(4096,size); }
-static void stack_unmap(char *p,size_t size) { (void)size; free(p); }
+static char used[VITA_FIBERS];
+static char *stack_place(int i) {
+    SceKernelThreadInfo info={.size=sizeof info};
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(),&info)<0 || info.stackSize<VITA_GAME_STACK) return NULL;
+    return (char *)info.stack+(size_t)i*(4096+NATIVE_STACK);
+}
+static char *stack_map(size_t size) {
+    (void)size;
+    for (int i=0;i<VITA_FIBERS;i++) if (!used[i]) {
+        char *p=stack_place(i);
+        if (p) used[i]=1;
+        return p;
+    }
+    return NULL;
+}
+static void stack_unmap(char *p,size_t size) { (void)size; used[(p-stack_place(0))/(4096+NATIVE_STACK)]=0; }
 #else
 static size_t os_page(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 static char *stack_map(size_t size) {

@@ -90,8 +90,17 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 ## Surprises
 
 - `off_t` is 32 bits in vitasdk and the disc image is 2.5 GB: seeks past 2 GB went wrong. `host_vita.c` has 64-bit ones.
-- vitaGL's precompiled vertex shader takes a float3 position and sets w to 1. Three bytes of it are changed
-  (`port/vita/shaders/README.md`) so that clip-space positions go through; seen in Vita3K only.
+- vitaGL's precompiled vertex shader takes a float3 position and sets w to 1. Three bytes of it were changed so
+  that clip-space positions go through. Vita3K drew with it; the real GPU drew nothing (a self-test that reads a
+  small target back, `program_draws`, and a black screen). The shaders are now our own, compiled from Cg
+  (`port/vita/shaders/README.md`).
+- The first run on a console ended at once (C2-12828-1): the fibers ran on stacks from malloc, and the kernel kills
+  a system call made with a stack pointer outside the thread's own stack. They live in the game thread's stack now
+  (`port/vita/fiber_stacks.h`).
+- `glCompileShader` in the installed vitaGL crashes when a shader does not compile (its shader cache writes the
+  missing program). Nothing is compiled on the console.
+- First times on a console, in the menus: 3.5 to 5.4 fps; VU thread 186 to 283 ms a picture, GL drawing 107 to 150,
+  game 61 to 100, GS 52 to 114. Threads had no core of their own and the clocks were not raised then.
 - The FPSCR's rounding and denormal modes made the VU's maths two to three times slower; the graphics
   threads stay in NEON's own mode, so results are to nearest and not toward zero.
 - Out of memory showed as the game closing: newlib's `_exit` freed the heap under the running threads.

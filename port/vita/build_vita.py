@@ -21,12 +21,21 @@ ScePower_stub SceIofilemgr_stub SceProcessmgr_stub SceKernelThreadMgr_stub SceRt
 SceNetCtl_stub ScePspnetAdhoc_stub SceVshBridge_stub""".split()
 
 
+def own_picture(path):
+    """The builder's own LiveArea picture of the same name in build/vita/sce_sys (never committed), or ours."""
+    own = OUT.parent / path.relative_to(ROOT / "port/vita")
+    return own if own.is_file() else path
+
+
 def pack(tools):
     """game.elf -> game.vpk. ATTRIBUTE2=12: the extended memory budget, which the guest's memory needs."""
     for command in (["vita-elf-create", "game.elf", "game.velf"], ["vita-make-fself", "-c", "game.velf", "eboot.bin"],
                     ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "Downhill Revived", "param.sfo"],
                     ["vita-pack-vpk", "-s", "param.sfo", "-b", "eboot.bin",
-                     *(a for s in ("scene_v.gxp", "scene_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")), "game.vpk"]):
+                     *(a for s in ("scene_v.gxp", "scene_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
+                     # the LiveArea: made from port/res/icon.png; the console takes only 8-bit indexed PNGs
+                     *(a for s in sorted((ROOT / "port/vita/sce_sys").rglob("*.*")) if s.suffix in (".png", ".xml")
+                       for a in ("-a", f"{own_picture(s)}={s.relative_to(ROOT / 'port/vita').as_posix()}")), "game.vpk"]):
         subprocess.run([tools + command[0], *command[1:]], cwd=OUT, check=True, stdout=subprocess.DEVNULL)
     print(OUT / "game.vpk")
 

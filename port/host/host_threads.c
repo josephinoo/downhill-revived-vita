@@ -119,6 +119,8 @@ void host_thread_name(const char *name)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 #elif defined(__vita__)  /* named when SDL makes it */
+    void vita_thread_place(const char *name);  /* port/vita/host_vita.c */
+    vita_thread_place(name);
 #else
     /* Linux and Android: the main thread's name is the process's own (ps, top, pgrep, a desktop's
        system monitor), so that thread keeps "dhd" (a crash report then says thread dhd) */

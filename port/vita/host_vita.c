@@ -1,6 +1,8 @@
 /* The Vita's half of host_api.h: what host_posix.c is on the other POSIX hosts (finding 299). No page
    protection and no access-fault guard: both report that they are not there. */
 #include <errno.h>
+#include <psp2/power.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <pthread.h>
@@ -13,7 +15,7 @@
 #include "host_os.h"
 
 #define DATA "ux0:data/downhill"
-int _newlib_heap_size_user = 160 * 1024 * 1024;   /* vitaGL takes what is left of the memory (gl_render.c start) */
+int _newlib_heap_size_user = 146 * 1024 * 1024;   /* vitaGL takes what is left of the memory (gl_render.c start) */
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 /* newlib's descriptor (its vitadescriptor.h): the system's file comes first. */
@@ -162,4 +164,34 @@ int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
 {
     if (param == 12) memset(out, 0, 12);
     return __real_sceAppMgrAppParamGetString(pid, param, out, size);
+}
+
+/* Each busy thread on a core of its own, the GS thread and the mesh workers wherever there is room: the
+   fourth core too where the CapUnlocker plugin opens it (else the call fails and the wider mask stays off). */
+enum { CORE_ANY = 0x70000, CORE_FOURTH = 0x80000 };
+void vita_thread_place(const char *name)
+{
+    const int id = sceKernelGetThreadId();
+    const int core = !strcmp(name, "game") ? 0x10000 : !strcmp(name, "vu") ? 0x20000 : !strcmp(name, "native") ? 0x40000 : 0;
+    int fourth = 0;
+    if (core) sceKernelChangeThreadCpuAffinityMask(id, core);
+    else if (!strcmp(name, "gs") || !strcmp(name, "mesh")) {
+        fourth = sceKernelChangeThreadCpuAffinityMask(id, CORE_ANY | CORE_FOURTH) >= 0;
+        if (!fourth) sceKernelChangeThreadCpuAffinityMask(id, CORE_ANY);
+    } else return;
+    fprintf(stderr, "vita: thread %s on cores %x\n", name, core ? core >> 16 : (CORE_ANY | (fourth ? CORE_FOURTH : 0)) >> 16);
+}
+
+/* The most a retail console gives a game; an overclock plugin's own setting wins over it. */
+__attribute__((constructor)) static void clocks(void)
+{
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
+}
+void vita_clocks(int out[4])
+{
+    out[0] = scePowerGetArmClockFrequency(); out[1] = scePowerGetBusClockFrequency();
+    out[2] = scePowerGetGpuClockFrequency(); out[3] = scePowerGetGpuXbarClockFrequency();
 }

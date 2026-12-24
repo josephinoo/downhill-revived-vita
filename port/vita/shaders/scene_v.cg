@@ -1,0 +1,9 @@
+/* A picture's vertices: pixels to clip space, and the texture's part. Matrices come as rows. */
+void main(float4 position, float2 texcoord, float4 color, uniform float4 wvp[4], uniform float4 texmat[4],
+          float4 out vPosition : POSITION, float2 out vTexcoord : TEXCOORD0, float4 out vColor : COLOR)
+{
+    vPosition = float4(dot(wvp[0], position), dot(wvp[1], position), dot(wvp[2], position), dot(wvp[3], position));
+    float4 uv = float4(texcoord, 0.f, 1.f);
+    vTexcoord = float2(dot(texmat[0], uv), dot(texmat[1], uv));
+    vColor = color;
+}
