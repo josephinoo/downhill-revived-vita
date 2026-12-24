@@ -70,6 +70,7 @@ The Vita code is in [`port/vita`](port/vita):
 | `build_vita.py` | Compiles everything with [vitasdk](https://vitasdk.org) and makes `game.vpk` |
 | `gl_render.c`, `shaders/` | The renderer on vitaGL |
 | `mesh_static.inc` | Keeps the geometry that comes again in GPU memory |
+| `mesh_blocks.inc` | Sends the geometry that comes again without unpacking it |
 | `unpack_neon.inc` | Unpacks the game's geometry several values at a time |
 | `profile.inc`, `profile.py` | Show where each thread's time goes on a real console |
 | `guest_memory_vita.c`, `host_vita.c` | The PS2's memory and the console's services |

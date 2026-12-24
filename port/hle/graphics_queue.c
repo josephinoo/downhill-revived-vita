@@ -289,6 +289,10 @@ static int SDLCALL consume(void *unused)
         const Packet *packet = (const Packet *)(ring + (at & (RING_BYTES - 1)));
         if (packet->unit != UINT32_MAX) {
             double start = worker_begin();
+#ifdef __vita__
+            extern uint32_t vif_block_source;   /* ../vita/mesh_blocks.inc */
+            vif_block_source = packet->padding;
+#endif
             execute(packet->unit, (const uint32_t *)(packet + 1), packet->words);
             worker_end(start);
         }
@@ -408,7 +412,7 @@ static void feed_words(int unit, const uint32_t *words, uint32_t count)
             at += wrap;
         }
         Packet *packet = (Packet *)(ring + (at & (RING_BYTES - 1)));
-        *packet = (Packet){bytes, (unsigned)unit, take, 0};
+        *packet = (Packet){bytes, (unsigned)unit, take, unit == 1 ? GADDR(words) : 0};
         memcpy(packet + 1, words, take * 4);
         atomic_exchange(&written, at + bytes);
         if (position(&sleeping)) wake(available);

@@ -15,7 +15,7 @@
 #include "host_os.h"
 
 #define DATA "ux0:data/downhill"
-int _newlib_heap_size_user = 146 * 1024 * 1024;   /* vitaGL takes what is left of the memory (gl_render.c start) */
+int _newlib_heap_size_user = 160 * 1024 * 1024;   /* vitaGL takes what is left of the memory (gl_render.c start) */
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 /* newlib's descriptor (its vitadescriptor.h): the system's file comes first. */

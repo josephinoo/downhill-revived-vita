@@ -94,6 +94,12 @@ static void timing(void)
     if (since) say("vita static: %u batches a picture sent, %u of them unseen; %u kept, emptied %u times", (vita_static_counts[0] - sent[0]) / pictures,
                    (vita_static_counts[2] - sent[2]) / pictures, vita_static_counts[1], vita_static_counts[3]);
     memcpy(sent, vita_static_counts, sizeof sent);
+    extern unsigned vita_block_counts[6];
+    static unsigned blocks[6];
+    if (since) say("vita blocks: %u a picture sent whole, %u of %u words; %u made after all; %u changed, %u wrong",
+                   (vita_block_counts[0] - blocks[0]) / pictures, (vita_block_counts[1] - blocks[1]) / pictures,
+                   (vita_block_counts[3] - blocks[3]) / pictures, (vita_block_counts[2] - blocks[2]) / pictures, vita_block_counts[4], vita_block_counts[5]);
+    memcpy(blocks, vita_block_counts, sizeof blocks);
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     since = now;
@@ -152,8 +158,10 @@ int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxm
 {
     SceGxmDepthStencilSurface kept;
     if (depth) {
+        static int load = -1;   /* DHD_VITA_ZLOAD=0: never, to tell whether the race's stripes on a console come from it */
+        if (load < 0) { const char *v = getenv("DHD_VITA_ZLOAD"); load = !v || atoi(v); }
         kept = *depth;
-        sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, z_was_stored(kept.depthData) ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED
+        sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, z_was_stored(kept.depthData) && load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED
                                                                                       : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&kept, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     }
@@ -254,6 +262,9 @@ static void start(void)
     __asm__ volatile("vmsr fpscr, %0" :: "r"(3u << 24));   /* NEON's own mode, as the other graphics threads (graphics_queue.c) */
     /* what stays free for the rest of the game (threads, sound) of the memory vitaGL would take */
     memory("before");
+    vglSetCircularPoolSize(4 << 20);   /* for vertices handed over from the CPU, 32 MiB unless said: all of ours are in buffers */
+    const char *triangles = getenv("DHD_VITA_PARAM");   /* MiB for the GPU's list of triangles, 16 unless said */
+    if (triangles && atoi(triangles) >= 16 && atoi(triangles) <= 48) vglSetParamBufferSize((uint32_t)atoi(triangles) << 20);
     if (!vglInitExtended(0, SCREEN_W, SCREEN_H, 32 << 20, SCE_GXM_MULTISAMPLE_NONE)) say("vita gl: vglInitExtended said no");
     memory("after");
     if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER);

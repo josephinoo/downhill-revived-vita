@@ -3,7 +3,7 @@
    kept in GPU memory, as the pool and the strip give them; from then on the queue gets a GsMeshObject, the batch's
    box says whether it is seen, and the shader does the loop's maths. The lit, highlighted and environment loops, a
    batch that reaches behind the near bound and one that changes every picture stay with mesh_build. */
-enum { STATIC_SETS = 4096, STATIC_WAYS = 4, STATIC_INDICES = 1 << 20 };
+enum { STATIC_SETS = 1024, STATIC_WAYS = 16, STATIC_INDICES = 1 << 20 };
 typedef struct {
     uint32_t key[4];
     uint32_t vertex, index;
@@ -105,6 +105,12 @@ static int mesh_static_seen(const MeshStatic *e, const ps2_q128 *matrix, const f
     return w - depth > 0 && w - depth >= near_bound ? 1 : 2;
 }
 
+static MeshStatic *block_batch, *mesh_static_last;   /* mesh_blocks.inc: the batch when already known; the last one's */
+static unsigned mesh_static_base;
+static int block_object;
+static void block_break(void);
+static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q128 *m, unsigned base, unsigned n);
+
 /* The VU thread: the batch as an object in the queue; 0 when it has to be built. */
 static int mesh_static_send(void)
 {
@@ -120,6 +126,11 @@ static int mesh_static_send(void)
         mesh_statics = calloc(STATIC_SETS * STATIC_WAYS, sizeof *mesh_statics);
         vita_static_indices = malloc(STATIC_INDICES * sizeof *vita_static_indices);
         if (!mesh_statics || !vita_static_indices) { on = 0; return 0; }
+    }
+    if (block_batch) {
+        if (mesh.object == block_object && mesh_static_draw(block_batch, prog, m, base, n)) return 1;
+        block_break();
+        return 0;
     }
     uint32_t key[4];
     unsigned entries;
@@ -141,7 +152,12 @@ static int mesh_static_send(void)
         vita_static_counts[1] += e->state == 2;
     }
     if (e->state != 2) return 0;
+    mesh_static_last = e; mesh_static_base = base;
+    return mesh_static_draw(e, prog, m, base, n);
+}
 
+static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q128 *m, unsigned base, unsigned n)
+{
     static MeshCounts counts;
     static struct { GsMeshHeader h; GsMeshObject o; } item;
     MeshInput in = {.vf = vu1.vf, .memory = vu1.vu0_mem, .base = base, .object = mesh.object, .count = &counts};

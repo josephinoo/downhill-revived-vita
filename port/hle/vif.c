@@ -524,6 +524,14 @@ static void capture_representative(unsigned addr, unsigned top, unsigned itop)
 
 #endif
 
+#if defined(__vita__) && !defined(DHD_VIF0_ONLY)
+static int block_quiet;                /* ../vita/mesh_blocks.inc */
+static void blocks_before(uint32_t addr, int mscnt);
+static void block_ran(const Vif *v);
+static void block_refuse(void);
+static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num);
+#endif
+
 static void run_micro(Vif *v, uint32_t addr)
 {
 #if !defined(_WIN64) && !defined(__x86_64__) && !defined(__aarch64__) && !defined(__arm__)
@@ -540,6 +548,11 @@ static void run_micro(Vif *v, uint32_t addr)
     v->top = v->tops & 1023;
     v->dbf ^= 1;
     v->tops = (v->base + (v->dbf ? v->offset : 0)) & 1023;
+#ifdef __vita__
+    if (block_quiet) return;
+    blocks_before(addr, (v->code >> 24 & 0x7f) == MSCNT);
+    mesh_static_last = NULL;
+#endif
     *(uint32_t *)GUEST(0x10003C00) = v->dbf << 7;
     *(uint32_t *)GUEST(0x10003CE0) = v->top;
     *(uint32_t *)GUEST(0x10003CC0) = v->tops;
@@ -602,6 +615,9 @@ static void run_micro(Vif *v, uint32_t addr)
     if (profile_start) vu_profile_end(profile_start, profile_overlay, graphics_provenance.program, addr, (v->code >> 24 & 0x7f) == MSCNT);
     if (watch && gs.suspect_draws != suspects) save_suspect("DHD_VU_SUSPECT", "suspect");
     v->tpc = vu1.vu0_ctrl[10] / 8;
+#ifdef __vita__
+    block_ran(v);
+#endif
 #endif
 }
 
@@ -1008,6 +1024,9 @@ static uint32_t command(Vif *v, uint32_t code)
         v->buf_words = 0;
         v->bit = 0;
         unpack_stats(v, cmd, num ? num : 256);
+#if defined(__vita__) && !defined(DHD_VIF0_ONLY)
+        block_unpack(v, cmd, num ? num : 256);
+#endif
         return unpack_words(v, cmd, num ? num : 256);
     }
     switch (cmd) {
@@ -1034,9 +1053,15 @@ static uint32_t command(Vif *v, uint32_t code)
     case STMASK: return 1;
     case STROW: case STCOL: return 4;
     case MPG:
+#if defined(__vita__) && !defined(DHD_VIF0_ONLY)
+        block_refuse();
+#endif
         v->addr = imm * 8u;
         return (num ? num : 256) * 2u;
     case DIRECT: case DIRECTHL:
+#if defined(__vita__) && !defined(DHD_VIF0_ONLY)
+        block_refuse();
+#endif
         return (imm ? imm : 0x10000) * 4u;
     }
     if (!(unknown & 1u << (cmd & 31))) {
@@ -1046,6 +1071,12 @@ static uint32_t command(Vif *v, uint32_t code)
     return 0;
 }
 
+#if defined(__vita__) && !defined(DHD_VIF0_ONLY)
+#include "../vita/mesh_blocks.inc"
+#endif
+
+static void vif_words(Vif *v, const uint32_t *words, uint32_t n);
+
 /* The words of one DMA transfer to VIF unit (0 or 1), in order. */
 void vif_feed(int unit, const uint32_t *words, uint32_t n)
 {
@@ -1054,14 +1085,25 @@ void vif_feed(int unit, const uint32_t *words, uint32_t n)
 #elif defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__)
     if (unit!=1) abort();
 #endif
-    Vif *v = &vif[unit];
-    uint32_t i = 0;
 #if !defined(DHD_VIF0_ONLY)
     if (unit && layout.state == 2 && layout_window() >= 0) layout.words += n;
 #endif
+#if defined(__vita__) && !defined(DHD_VIF0_ONLY)
+    if (block_feed(&vif[unit], words, n)) return;
+#endif
+    vif_words(&vif[unit], words, n);
+}
+
+static void vif_words(Vif *v, const uint32_t *words, uint32_t n)
+{
+    const int unit = v->unit;
+    uint32_t i = 0;
     while (i < n) {
         uint32_t cmd, take;
         if (v->need == 0) {
+#if defined(__vita__) && !defined(DHD_VIF0_ONLY)
+            if (!block_quiet) block_record.at = i;
+#endif
             v->need = command(v, words[i++]);
             continue;
         }

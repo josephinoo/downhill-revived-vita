@@ -114,6 +114,15 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `snd_adsr_tick`), about 20 % VU0 programs, the rest flat over hundreds of functions. The GS thread: about 35 % turning
   textures' pixels one by one (`gs_pixel_address`, `gs_image_pixel`, with a software division each).
 - The GL memory is full in a race (163 of 164 MB): textures of 256 KiB were refused.
+  Each refusal makes vitaGL finish the GPU and try again: 243 of them, and pictures of up to 1.6 s. 32 MB of it was
+  vitaGL's pool for vertices handed over from the CPU, which nothing here uses: it is 4 MB now, the rest went to the
+  heap and to GL. On the console, in a race: no refusal, and drawing a picture takes 36 ms at most.
+- `mesh_blocks.inc`: a block of VIF1 words that comes again from the same address (92 % of them in the fly-by) sends the
+  meshes it made before, with nothing unpacked. The title's VU thread went from 160 to 175 ms to 112 to 147, a race's
+  start only from about 230 to 215: the riders' blocks change. `DHD_VITA_BLOCKS=0` turns it off, 2 compares.
+- Broken horizontal lines over a race, on the console alone, come from loading a stored Z buffer again: they are gone
+  with `DHD_VITA_ZLOAD=0`. That is a switch to find the cause, not the cure: without the load, what is drawn after a
+  shadow has no Z to test against.
 - The console showed solid things half transparent. Colours, which go up to 2, now leave the vertex shader as a
   TEXCOORD, not a COLOR (which may be held to 1). Not yet confirmed on the console.
 - Vita3K copies the range of vertices a draw names, and those of a picture's meshes overran its ring (garbage). There,
