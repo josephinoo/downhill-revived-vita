@@ -13,6 +13,9 @@ extern Particle D_0067E180[];
 int stride(int slot) { return D_0067E180[slot].rest[1]; }
 void upper(char *text);
 int literal(int x) { upper("mega"); return x; }
+static int helper(int x) { return x + 7; }
+static int hidden(int x) { return x + 9; }
+int use_static(int x) { return helper(x) + hidden(x); }
 int labels(int which)
 {
     static const void *table[3] = {&&a, &&b, &&c};
@@ -28,16 +31,24 @@ def main():
     front = [f for f in arm.wasm.BASE if f != "-c"] + ["-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes"]
     ir = arm.run([arm.LLVM / "clang", *front, "-x", "c", "-", "-o", "-"], input=SOURCE).stdout
     table = arm.OUT / "test_table.txt"
-    table.write_text("f stride ii\nf labels ii\nf literal ii\nf upper vi\n")
+    table.write_text("f stride ii\nf labels ii\nf literal ii\nf upper vi\nf helper ii\nf use_static ii\nl test|helper 1\n")
     p = arm.run([arm.LLVM / "opt", f"-load-pass-plugin={arm.OUT / 'arm_pass.dylib'}", f"-passes={arm.PASSES}", "-S"],
                 input=arm.label_tables(ir), env={**os.environ, "DHD_ARM_TABLE": str(table), "DHD_ARM_UNIT": "test"})
     table.unlink()
     assert p.returncode == 0, p.stderr[:800]
-    code = arm.run([arm.LLVM / "clang", *arm.ARM, "-x", "ir", "-S", "-", "-o", "-"], input=p.stdout).stdout
+    code = arm.run([arm.LLVM / "clang", "-O2", *arm.ARM, "-x", "ir", "-S", "-", "-o", "-"], input=p.stdout).stdout
     assert re.search(r"lsl #5|lsls\s+r\d+, r\d+, #5", code) and not re.search(r"#24\b", code), "the structure's size:\n" + code
     assert all(n in p.stdout for n in ("11", "22", "33")) and "indirectbr" not in p.stdout, "the label table:\n" + p.stdout
     assert re.search(r"\.section\s+\.data\.own[^\n]*\n(?:[^\n]*\n){0,6}[^\n]*mega", code), "a literal in read-only memory:\n" + code
-    print("arm_pass: structure layout, label tables and literals OK")
+    assert "define i32 @w2c_core_helper(" in p.stdout and "define internal i32 @hidden.arm(" in p.stdout, "local export:\n" + p.stdout
+    rsrc = "extern struct { unsigned gpr[32]; } ps2; void rc_test(unsigned *p) { ps2.gpr[1] = 1; *p = 2; ps2.gpr[1] = 3; }"
+    rir = arm.run([arm.LLVM / "clang", *front, "-x", "c", "-", "-o", "-"], input=rsrc).stdout
+    table.write_text("f rc_test vi\nd |ps2 10000\n")
+    rp = arm.run([arm.LLVM / "opt", f"-load-pass-plugin={arm.OUT / 'arm_pass.dylib'}", f"-passes={arm.PASSES}", "-S"],
+                 input=arm.label_tables(rir), env={**os.environ, "DHD_ARM_TABLE": str(table), "DHD_ARM_UNIT": "recomp/test"})
+    table.unlink()
+    assert rp.returncode == 0 and "!alias.scope" in rp.stdout and "!noalias" in rp.stdout, "recomp noalias:\n" + rp.stdout
+    print("arm_pass: structure layout, label tables, literals, owned locals and recomp noalias OK")
 
 
 if __name__ == "__main__":

@@ -1433,6 +1433,16 @@ static unsigned native_pass(Vu *u, unsigned i)
 #include "vu0_native_words.inc"
 #endif
 
+#if (defined(PS2_VU0_COMPILED) || defined(PS2_VU_AOT) || defined(PS2_VU0_NATIVE)) && !defined(PS2_VU_REFERENCE)
+static int vu0_is_game_code(const uint8_t *code)
+{
+    static const uint8_t *game_code;
+    if (code && code == game_code) return 1;
+    if (GADDR(code) == 0x11000000u) { game_code = code; return 1; }
+    return 0;
+}
+#endif
+
 #if defined(PS2_VU0_COMPILED) && !defined(PS2_VU_REFERENCE)
 /* The compiled VU0 microprograms (port/tools/vu0_aot.py, finding 090 SP1): one C function per
    vcallms entry, with the interpreter's timing (stalls, the flag queue) resolved when it was
@@ -1568,7 +1578,7 @@ static int vu0_compiled_find(const ps2_cpu *cpu, unsigned addr)
     }
     const int k = index[(addr / 8) & 511];
     if (k < 0 || !vu0c_loaded || cpu->vi[0]) return -1;
-    if (GADDR(cpu->vu0_code) != 0x11000000u) return vu0_compiled_compare(cpu, (unsigned)k) ? k : -1;
+    if (!vu0_is_game_code(cpu->vu0_code)) return vu0_compiled_compare(cpu, (unsigned)k) ? k : -1;
     if (checked[k] != ps2_vu0_code_version + 1) {
         matched[k] = (uint8_t)vu0_compiled_compare(cpu, (unsigned)k);
         checked[k] = ps2_vu0_code_version + 1;
@@ -1826,16 +1836,13 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
    memories and the VU1 VF/VI file VU0 sees at 0x4000) for port/tools/test_vu0_pcsx2.py.
    DHD_VU0_CAPTURE_AT delays it (seconds since start); DHD_VU0_CAPTURE_COUNT per entry, 8 by
    default. The files hold game microcode, so the directory must stay outside version control. */
-static void capture(const ps2_cpu *cpu, unsigned addr)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void capture_write(const ps2_cpu *cpu, unsigned addr, const char *dir, double after, unsigned limit)
 {
-    static int initialized; static const char *dir; static double after; static unsigned limit;
     static unsigned seen[512];
-    if (!initialized) {
-        const char *at = getenv("DHD_VU0_CAPTURE_AT"), *count = getenv("DHD_VU0_CAPTURE_COUNT");
-        initialized = 1; dir = getenv("DHD_VU0_CAPTURE"); after = at ? atof(at) : 0;
-        limit = count ? (unsigned)atoi(count) : 8;
-    }
-    if (!dir || (double)clock() / CLOCKS_PER_SEC < after || seen[(addr / 8) & 511] >= limit) return;
+    if ((double)clock() / CLOCKS_PER_SEC < after || seen[(addr / 8) & 511] >= limit) return;
     unsigned n = seen[(addr / 8) & 511]++;
     char path[1024];
     snprintf(path, sizeof path, "%s/vu0-%04X-%u.bin", dir, addr, n);
@@ -1848,6 +1855,17 @@ static void capture(const ps2_cpu *cpu, unsigned addr)
     fwrite(cpu->vu0_code, 4096, 1, f); fwrite(cpu->vu0_mem, 4096, 1, f);
     fwrite(vu1_file, sizeof vu1_file, 1, f);
     fclose(f);
+}
+
+static void capture(const ps2_cpu *cpu, unsigned addr)
+{
+    static int initialized; static const char *dir; static double after; static unsigned limit;
+    if (!initialized) {
+        const char *at = getenv("DHD_VU0_CAPTURE_AT"), *count = getenv("DHD_VU0_CAPTURE_COUNT");
+        initialized = 1; dir = getenv("DHD_VU0_CAPTURE"); after = at ? atof(at) : 0;
+        limit = count ? (unsigned)atoi(count) : 8;
+    }
+    if (dir) capture_write(cpu, addr, dir, after, limit);
 }
 
 /* DHD_VU0_STATS=N: every N interpreted VU0 microprograms, the calls and time stamp counter
@@ -1887,7 +1905,7 @@ static int vu0_native_code(const ps2_cpu *cpu, unsigned which, unsigned at, cons
     static uint64_t checked[5];  /* ps2_vu0_code_version + 1 */
     static uint8_t matched[5];
     static int verify = -1;
-    if (GADDR(cpu->vu0_code) != 0x11000000u) return words[0] && !memcmp(cpu->vu0_code + at, words, bytes);
+    if (!vu0_is_game_code(cpu->vu0_code)) return words[0] && !memcmp(cpu->vu0_code + at, words, bytes);
     if (checked[which] != ps2_vu0_code_version + 1) {
         matched[which] = (uint8_t)(words[0] && !memcmp(cpu->vu0_code + at, words, bytes));
         checked[which] = ps2_vu0_code_version + 1;
@@ -1904,6 +1922,11 @@ static int vu0_native_code(const ps2_cpu *cpu, unsigned which, unsigned at, cons
     return matched[which];
 }
 #endif
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int vu0_run_interp(ps2_cpu *cpu, unsigned addr) { return run(cpu, addr, 0, 0, 0, NULL, NULL); }
 
 int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
 {
@@ -1928,10 +1951,20 @@ int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
        own mode (fp_mode.c HOST_FP_EE) is the same word but for the sticky exception flags, which
        nothing reads: under it, and under a vcallms (ps2asm.c), the word stays as it is (finding
        090 SP15: two host calls per call). */
+#if defined(__arm__) && defined(PS2_VU0_NO_STICKY)
+    uint32_t fpscr;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+    const int set_mode = (fpscr & (7u << 22)) != (7u << 22);
+    if (set_mode) {
+        const uint32_t v = fpscr | (7u << 22);
+        __asm__ volatile("vmsr fpscr, %0" :: "r"(v) : "memory");
+    }
+#else
     unsigned control = host_fp_csr();
     const int set_mode = (control & ~0x3Fu) != 0xFFC0u;
     if (set_mode)
         host_fp_set_csr((control & ~0x603F) | 0xFFC0);
+#endif
     int result;
 #if defined(PS2_VU0_COMPILED) && !defined(PS2_VU_REFERENCE)
     /* The compiled microprograms (vu0_aot.inc), after the native routines. DHD_VU0_COMPILED=0,
@@ -1991,9 +2024,14 @@ int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
         result = 0;
     } else
 #endif
-        result = run(cpu, addr, 0, 0, 0, NULL, NULL);
+        result = vu0_run_interp(cpu, addr);
+#if defined(__arm__) && defined(PS2_VU0_NO_STICKY)
+    if (set_mode)
+        __asm__ volatile("vmsr fpscr, %0" :: "r"(fpscr) : "memory");
+#else
     if (set_mode)
         host_fp_set_csr(control);
+#endif
     if (timing) vu0_stats(addr, host_cycles() - start);
     return result;
 }

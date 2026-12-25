@@ -31,9 +31,12 @@ extern ps2_cpu *ps2_vu1_regs;
 
 int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
 {
-    static uint32_t seen = ~0u;
+    static uint32_t seen = ~0u, last_at;
     static int usable = -1;
-    ps2_cpu *cpu = GUEST(at);
+    static ps2_cpu *cached_cpu;
+    static uint8_t *last_code, *cached_code;
+    static ps2_q128 *last_mem, *cached_mem;
+    ps2_cpu *cpu = at == last_at && cached_cpu ? cached_cpu : (last_at = at, cached_cpu = GUEST(at));
     if (usable < 0) {   /* the registers in one piece of the console's memory: a window's edge may cut them */
         const char *off = getenv("DHD_VITA_VU0");   /* 0: in the core, to compare */
         usable = (!off || atoi(off)) && (uint8_t *)GUEST(at + sizeof *cpu - 1) == (uint8_t *)cpu + sizeof *cpu - 1;
@@ -46,8 +49,10 @@ int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
     vu0n_vu1_regs = ps2_vu1_regs;
     uint8_t *const code = cpu->vu0_code;
     ps2_q128 *const memory = cpu->vu0_mem;
-    cpu->vu0_code = GUEST((uint32_t)(uintptr_t)code);
-    cpu->vu0_mem = GUEST((uint32_t)(uintptr_t)memory);
+    if (code != last_code) { last_code = code; cached_code = GUEST((uint32_t)(uintptr_t)code); }
+    if (memory != last_mem) { last_mem = memory; cached_mem = GUEST((uint32_t)(uintptr_t)memory); }
+    cpu->vu0_code = cached_code;
+    cpu->vu0_mem = cached_mem;
     const int failed = vu0n_run(cpu, addr);
     cpu->vu0_code = code; cpu->vu0_mem = memory;
     return failed;

@@ -23,7 +23,13 @@
 
 #include "sound_gaussian.h"
 
-int32_t snd_gaussian_sample(const int16_t samples[4], unsigned phase)
+#if defined(__GNUC__) || defined(__clang__)
+#define SND_INLINE static inline __attribute__((always_inline))
+#else
+#define SND_INLINE static inline
+#endif
+
+SND_INLINE int32_t gaussian_sample(const int16_t samples[4], unsigned phase)
 {
     const int16_t *coefficients = snd_gaussian_table[phase & 255];
     /* Reconstruct four signed-32 products, then shift each independently.
@@ -36,6 +42,8 @@ int32_t snd_gaussian_sample(const int16_t samples[4], unsigned phase)
     product = _mm_add_epi32(product, _mm_shuffle_epi32(product, _MM_SHUFFLE(2,3,0,1)));
     return _mm_cvtsi128_si32(product);
 }
+
+int32_t snd_gaussian_sample(const int16_t samples[4], unsigned phase) { return gaussian_sample(samples, phase); }
 
 extern volatile int32_t D_004CD380[]; /* disc-read status (iop.c, finding 020) */
 
@@ -178,7 +186,7 @@ void snd_adsr_release(SndAdsr *e)
     if (e->phase < 3) { e->phase = 3; e->counter = 0; }
 }
 
-int32_t snd_adsr_tick(SndAdsr *e)
+SND_INLINE int32_t adsr_tick(SndAdsr *e)
 {
     if (!e->direct && e->phase < 4) {
         uint32_t inc;
@@ -220,6 +228,8 @@ int32_t snd_adsr_tick(SndAdsr *e)
     }
     return e->level;
 }
+
+int32_t snd_adsr_tick(SndAdsr *e) { return adsr_tick(e); }
 
 /* ---------------- bank (.BNK, 989snd SBlk) ----------------
    The file attributes describe metadata and sample chunks. Version-1 sound
@@ -585,12 +595,12 @@ static void duckers_tick(void);
 static void stream_clear(Stream *s);
 static int stream_next(Stream *s);
 
-static int32_t voice_interpolated(Voice *v)
+SND_INLINE int32_t voice_interpolated(Voice *v)
 {
     int16_t window[4];
     int i;
     if (v->sample <= BLOCK_SAMPLES - 4)
-        return snd_gaussian_sample(v->decoded + v->sample, v->frac >> 8);
+        return gaussian_sample(v->decoded + v->sample, v->frac >> 8);
     if (v->sample > BLOCK_SAMPLES - 4 && !v->preview_ready) {
         uint32_t next = v->block + 1;
         SndAdpcm decoder = v->dec;
@@ -606,7 +616,7 @@ static int32_t voice_interpolated(Voice *v)
         int at = v->sample + i;
         window[i] = at < BLOCK_SAMPLES ? v->decoded[at] : v->preview[at - BLOCK_SAMPLES];
     }
-    return snd_gaussian_sample(window, v->frac >> 8);
+    return gaussian_sample(window, v->frac >> 8);
 }
 
 static uint8_t stream_decode_block(const Stream *s, uint32_t block, int ch,
@@ -619,19 +629,19 @@ static uint8_t stream_decode_block(const Stream *s, uint32_t block, int ch,
     return snd_adpcm_block(decoder, s->image[s->image[1] ? ch : 0] + off, pcm);
 }
 
-static int32_t stream_interpolated(Stream *s, int ch)
+SND_INLINE int32_t stream_interpolated_at(Stream *s, int ch, uint64_t now)
 {
     int16_t window[4];
     int i;
     if (s->sample <= BLOCK_SAMPLES - 4)
-        return snd_gaussian_sample(s->pcm[ch] + s->sample, s->frac >> 4);
+        return gaussian_sample(s->pcm[ch] + s->sample, s->frac >> 4);
     if (s->sample > BLOCK_SAMPLES - 4 && !s->preview_ready) {
         const Stream *next = s;
         uint32_t block = s->block + 1;
         int channel;
         if (s->ended || block * 16 >= s->info.channel_bytes) {
             if (s->flags & 4) block = 0;
-            else if (s->queue && grain_samples >= s->queue->play_at) { next = s->queue; block = 0; }
+            else if (s->queue && now >= s->queue->play_at) { next = s->queue; block = 0; }
             else if (s->info.loop_byte || (!s->disc_managed && s->repeat))
                 block = s->info.loop_byte ? s->info.loop_byte / 16 : s->loop_block;
             else next = NULL;
@@ -648,7 +658,12 @@ static int32_t stream_interpolated(Stream *s, int ch)
         int at = s->sample + i;
         window[i] = at < BLOCK_SAMPLES ? s->pcm[ch][at] : s->preview[ch][at - BLOCK_SAMPLES];
     }
-    return snd_gaussian_sample(window, s->frac >> 4);
+    return gaussian_sample(window, s->frac >> 4);
+}
+
+static int32_t stream_interpolated(Stream *s, int ch)
+{
+    return stream_interpolated_at(s, ch, grain_samples);
 }
 
 static void stream_mix_parameters(Stream *s)
@@ -861,6 +876,141 @@ int movie_playing(void);                     /* port/hle/movie.c */
 void movie_audio(int32_t *mix, int frames);  /* adds the movie's sound, moves its clock on */
 #endif
 
+/* Mixes up to 200 samples (between 240-Hz grain ticks) voice-outer, keeping each active voice's state
+   on the local stack so ARM native code avoids per-sample guest page lookups and 64-bit divisions. */
+static void mix_block(int32_t dry[][2], int n, uint64_t g0)
+{
+    int32_t wet[2][200][2];
+    int wet_any[2] = {0, 0};
+    int i;
+    memset(dry, 0, (size_t)n * sizeof dry[0]);
+    for (i = 0; i < SND_VOICES; i++) {
+        Voice *vp = &voices[i];
+        Voice lv;
+        int k, is_dry, is_wet, core, sweep;
+        if (!vp->used || vp->paused || vp->env.phase == 4) continue;
+        lv = *vp;
+        is_dry = !(lv.tone.flags & 16);
+        is_wet = (lv.tone.flags & (1 | 16)) != 0;
+        core = lv.core;
+        if (is_wet && !wet_any[core]) {
+            memset(wet[core], 0, (size_t)n * sizeof wet[0][0]);
+            wet_any[core] = 1;
+        }
+        sweep = lv.owner && ((lv.gain[0].reg | lv.gain[1].reg) & 0x8000);
+        for (k = 0; k < n; k++) {
+            int32_t s, level, left, right;
+            if (lv.finite_endpoint &&
+                (int32_t)(lv.prefetch_write - (lv.block * BLOCK_SAMPLES + lv.sample)) <= 12) {
+                lv.prefetch_write += 4;
+                if (lv.prefetch_write >= (lv.adpcm_len / 16) * BLOCK_SAMPLES) {
+                    lv.env.phase = 4; lv.env.level = 0;
+                    if (!lv.owner) lv.used = 0;
+                    break;
+                }
+            }
+            level = adsr_tick(&lv.env);
+            if (lv.env.phase == 4) {
+                if (!lv.owner) lv.used = 0;
+                break;
+            }
+            s = voice_interpolated(&lv);
+            if (sweep) {
+                lv.vol_l = snd_volume_tick(&lv.gain[0]);
+                lv.vol_r = snd_volume_tick(&lv.gain[1]);
+            }
+            s = (s * level) >> 15;
+            left = (s * lv.vol_l) >> 15; right = (s * lv.vol_r) >> 15;
+            if (is_dry) { dry[k][0] += left; dry[k][1] += right; }
+            if (is_wet) { wet[core][k][0] += left; wet[core][k][1] += right; }
+            lv.frac += lv.step;
+            while (lv.frac >= 0x10000) {
+                lv.frac -= 0x10000;
+                if (++lv.sample >= BLOCK_SAMPLES) {
+                    lv.sample = 0;
+                    lv.preview_ready = 0;
+                    lv.block++;
+                    if ((lv.flags & 1) || (lv.block + 1) * 16 > lv.adpcm_len) {
+                        if ((lv.flags & 3) == 3) {
+                            lv.block = lv.loop_block;
+                        } else {
+                            lv.env.phase = 4; lv.env.level = 0;
+                            if (!lv.owner) lv.used = 0;
+                            break;
+                        }
+                    }
+                    lv.flags = snd_adpcm_block(&lv.dec, lv.adpcm + lv.block * 16, lv.decoded);
+                    if (lv.flags & 4) lv.loop_block = lv.block;
+                }
+            }
+            if (lv.env.phase == 4) {
+                if (!lv.owner && lv.releasing) lv.used = 0;
+                break;
+            }
+        }
+        *vp = lv;
+    }
+    for (i = 0; i < SND_STREAMS; i++) {
+        Stream *sp = &streams[i];
+        Stream ls;
+        int k;
+        if (!sp->used || sp->paused || g0 + (uint64_t)n <= sp->play_at) continue;
+        ls = *sp;
+        stream_mix_parameters(&ls);
+        for (k = 0; k < n; k++) {
+            uint64_t g = g0 + 1 + (uint64_t)k;
+            int ch, level;
+            if (!ls.used) break;
+            if (g <= ls.play_at) continue;
+            level = adsr_tick(&ls.env);
+            if (!ls.decoded) {
+                for (ch = 0; ch < (int)ls.info.channels; ch++) {
+                    uint8_t flags = stream_decode_block(&ls, ls.block, ch, &ls.dec[ch], ls.pcm[ch]);
+                    if (ch == 0 && (flags & 4)) ls.loop_block = ls.block;
+                    if (ch == 0) {
+                        ls.repeat = (flags & 3) == 3;
+                        ls.ended = (flags & 1) != 0;
+                    }
+                }
+                ls.decoded = 1;
+            }
+            for (ch = 0; ch < (int)ls.info.channels; ch++) {
+                int32_t sample = (stream_interpolated_at(&ls, ch, g) * level) >> 15;
+                dry[k][0] += snd_q15(sample, ls.mix_gain[ch][0]);
+                dry[k][1] += snd_q15(sample, ls.mix_gain[ch][1]);
+            }
+            ls.frac += ls.pitch;
+            while (ls.frac >= 4096 && ls.used) {
+                ls.frac -= 4096;
+                ls.source_samples++;
+                if (++ls.sample == BLOCK_SAMPLES) {
+                    ls.sample = 0;
+                    ls.block++;
+                    ls.decoded = 0;
+                    ls.preview_ready = 0;
+                    if (ls.ended || ls.block * 16 >= ls.info.channel_bytes) {
+                        if (ls.flags & 4) {
+                            ls.block = 0;
+                            ls.source_samples = 0;
+                        } else if (ls.queue) {
+                            stream_next(&ls);
+                            stream_mix_parameters(&ls);
+                        } else if (ls.info.loop_byte || (!ls.disc_managed && ls.repeat)) {
+                            ls.block = ls.info.loop_byte ? ls.info.loop_byte / 16 : ls.loop_block;
+                            ls.source_samples = ls.block * BLOCK_SAMPLES;
+                        } else
+                            ls.used = 0;
+                    }
+                }
+            }
+        }
+        *sp = ls;
+    }
+    for (i = 0; i < 2; i++)
+        reverb_block(&reverbs[i], wet_any[i] ? wet[i] : NULL, dry, n,
+                     reverb_depth[i][0], reverb_depth[i][1], &snd_wet_samples[i]);
+}
+
 static void render(int16_t *stereo, int samples)
 {
     int i;
@@ -873,6 +1023,37 @@ static void render(int16_t *stereo, int samples)
         host_service_movie_audio(GADDR(movie), samples);
     }
 #endif
+    if (!snd_voice_trace && !snd_gain) {
+        int32_t block[200][2];
+        int done = 0;
+        while (done < samples) {
+            uint32_t mod200 = (uint32_t)(grain_samples % 200);
+            int n, k;
+            if (grain_samples && mod200 == 0) {
+                handlers_tick(); stream_parameters_tick();
+                if (grain_samples % 800 == 0) duckers_tick();
+            }
+            n = (int)(200 - mod200);
+            if (n > samples - done) n = samples - done;
+            mix_block(block, n, grain_samples);
+            grain_samples += (uint64_t)n;
+            for (k = 0; k < n; k++) {
+                int32_t l = block[k][0], r = block[k][1];
+#ifndef SND_NO_HOST
+                if (with_movie) { l += movie[(done + k) * 2]; r += movie[(done + k) * 2 + 1]; }
+#endif
+                if (l > 32767) { l = 32767; snd_mix_clipped[0]++; }
+                if (l < -32768) { l = -32768; snd_mix_clipped[0]++; }
+                if (r > 32767) { r = 32767; snd_mix_clipped[1]++; }
+                if (r < -32768) { r = -32768; snd_mix_clipped[1]++; }
+                stereo[(done + k) * 2] = (int16_t)snd_q15(l, master_vol);
+                stereo[(done + k) * 2 + 1] = (int16_t)snd_q15(r, master_vol);
+            }
+            done += n;
+        }
+        rendered_samples += (uint32_t)samples;
+        return;
+    }
     for (i = 0; i < samples; i++) {
         int32_t mix[2];
         mix_sample(mix);

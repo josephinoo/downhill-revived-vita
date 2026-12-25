@@ -1,4 +1,5 @@
 /* Runtime of recompiled MIPS functions (recomp.h). */
+#define PS2_RECOMP_IMPL
 #include "recomp.h"
 #include "ps2float.h"
 #include "../hle/timer.h"  /* the virtual EE clock (ps2_mfc0 under DHD_FRAME_CLOCK) */

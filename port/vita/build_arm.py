@@ -11,9 +11,10 @@ LLVM = pathlib.Path(os.environ["CLANG"]).parent
 LETTER = {"void": "v", "u32": "i", "u64": "l", "f32": "f", "f64": "d"}
 NATIVE = {"runtime/vu0_interp.c"}   # vu0_native.c
 PASSES = "function(indirectbr-expand),always-inline,function(sroa,early-cse),dhd-arm,verify"
-ARM = ["--target=thumbv7a-none-eabihf", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloat-abi=hard", "-mthumb", "-O2", "-ffp-contract=off",
+ARM = ["--target=thumbv7a-none-eabihf", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloat-abi=hard", "-mthumb", "-ffp-contract=off",
        "-ffunction-sections", "-fdata-sections", "-fno-short-enums", "-w",
        "-mllvm", "-trap-unreachable", "-mllvm", "-no-trap-after-noreturn"]   # not on into the next function
+HOT_UNITS = set()
 
 
 def run(args, **more):
@@ -32,10 +33,12 @@ def plain(name):
 
 def table(prepared):
     # ps2asm.c's own for these units (PS2_VITA_ARM): the core, compiled without them, has none
-    lines, tables = ["f ps2_vita_io_address ii", "f ps2_vita_io_load ii"], {}
+    lines, tables, core_funcs = ["f ps2_vita_io_address ii", "f ps2_vita_io_load ii"], {}, set()
     for name, kind in (("chunks/core-impl.h", "core"), ("core.h", "env")):
         for ret, f, args in re.findall(rf"^(\w+) w2c_{kind}_(\w+)\(([^)]*)\);", (prepared / name).read_text(), re.M):
             lines.append(f"{'f' if kind == 'core' else 'e'} {plain(f)} {signature(ret, args)}")
+            if kind == "core":
+                core_funcs.add(plain(f))
             if plain(f) != f and kind == "core":
                 lines.append(f"x {plain(f)} {f}")
     for chunk in (prepared / "chunks").glob("*.c"):
@@ -52,7 +55,12 @@ def table(prepared):
             places[plain(f)].append(int(first) + n)
     lines += [f"i {f} {at[0]}" for f, at in places.items() if len(at) == 1]
     unit, common = "", collections.defaultdict(set)
+    code_count, code_unit = collections.Counter(), {}
     for row in (WASM / "dhd.map").read_text().splitlines():
+        cm = re.match(r"\s*-\s+[0-9a-f]+\s+[0-9a-f]+\s+.*/build/wasm/obj/(.+?)\.o:\(([^)]+)\)$", row)
+        if cm:
+            code_count[cm[2]] += 1
+            code_unit[cm[2]] = cm[1]
         m = re.match(r" *([0-9a-f]{8}) +\S+ +\S+ (\s*)(.*)$", row)
         if not m:
             continue
@@ -62,6 +70,10 @@ def table(prepared):
             lines.append(f"d {unit}|{m[3]} {m[1]}")
             common[m[3]].add(m[1])
     lines += [f"d |{n} {min(at)}" for n, at in common.items() if len(at) == 1]
+    lines += [f"l {code_unit[fn]}|{fn} 1" for fn, n in code_count.items() if n == 1 and fn in core_funcs]
+    hot = {n.removeprefix("w2c_core_") for n in (ROOT / "port/vita/hot_functions.txt").read_text().split()}
+    HOT_UNITS.clear()
+    HOT_UNITS.update(code_unit[fn] for fn in hot if fn in code_unit)
     calls = "".join(f"""wasm_rt_function_ptr_t *arm_table_{n}(w2c_core *core, u32 at)
 {{
     if (at >= core->w2c_T{n}.size || !core->w2c_T{n}.data[at].func) {{
@@ -162,7 +174,8 @@ def compile_unit(job):
     if not any(r[0] == "arm" for r in rows):
         obj.unlink(missing_ok=True)
         return unit, None, rows, ""
-    p = run([LLVM / "clang", *ARM, "-x", "ir", "-c", "-", "-o", obj], input=p.stdout)
+    opt = "-O2" if unit.startswith("port/") or unit in HOT_UNITS else "-Os"
+    p = run([LLVM / "clang", *ARM, opt, "-x", "ir", "-c", "-", "-o", obj], input=p.stdout)
     return (unit, None, rows, "back: " + p.stderr[-400:]) if p.returncode else (unit, obj, rows, "")
 
 

@@ -531,6 +531,13 @@ void ps2_vu0_register_micro(unsigned addr, ps2_vu0_micro_fn fn)
 static int vcallms(unsigned addr)
 {
     ps2_vu0_micro_fn fn = micro[(addr / 8) % (sizeof micro / sizeof *micro)];
+#if defined(__wasm__) && defined(PS2_VITA_ARM)
+    /* On Vita ARM, host_vu0_run -> vu0n_run manages FPSCR directly; skip redundant host_fp_csr + ps2_vu0_run trampoline. */
+    if (!fn) {
+        const int r = host_vu0_run((uint32_t)(uintptr_t)&ps2, addr, (uint32_t)ps2_vu0_code_version);
+        if (r != -2) return r;
+    }
+#endif
     unsigned control = host_fp_csr();
     int failed = 0;
     /* The EE's mode (fp_mode.c HOST_FP_EE) is this word but for the sticky exception flags, which

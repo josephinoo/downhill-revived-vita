@@ -32,7 +32,7 @@ def pack(tools):
     for command in (["vita-elf-create", "game.elf", "game.velf"], ["vita-make-fself", "-c", "game.velf", "eboot.bin"],
                     ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "Downhill Revived", "param.sfo"],
                     ["vita-pack-vpk", "-s", "param.sfo", "-b", "eboot.bin",
-                     *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "skin_v.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
+                     *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "mesh_opaque_f.gxp", "skin_v.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
                      # the LiveArea: made from port/res/icon.png; the console takes only 8-bit indexed PNGs
                      *(a for s in sorted((ROOT / "port/vita/sce_sys").rglob("*.*")) if s.suffix in (".png", ".xml")
                        for a in ("-a", f"{own_picture(s)}={s.relative_to(ROOT / 'port/vita').as_posix()}")), "game.vpk"]):
@@ -75,8 +75,9 @@ def main():
         objects.append(str(o))
         lines += [f"build {o}: {'chunk' if source.parent.name == 'chunks' else 'cc'} {source}", f"  opt = {opt}"]
         if source.name in ("vu0_interp.c", "vu0_native.c"):
-            # the translated VU programs: gcc does not get through them in 7 minutes, clang does in 3
-            lines += [f"  cc = {env['CLANG']}", "  opt = -O1 --target=armv7a-none-eabihf -fno-short-enums -D__vita__ "
+            # the translated VU1 programs: gcc does not get through them in 7 minutes, clang does in 3; vu0_native has none
+            opt_level = "-O2" if source.name == "vu0_native.c" else "-O1"
+            lines += [f"  cc = {env['CLANG']}", f"  opt = {opt_level} --target=armv7a-none-eabihf -fno-short-enums -D__vita__ "
                       f"-isystem {env['VITASDK']}/arm-vita-eabi/include -idirafter {ROOT}/build/wasm"]   # vu0_aot.inc
     objects += (arm / "objects.txt").read_text().split()
     libs = "-Wl,--start-group " + " ".join("-l" + l for l in LIBS) + \

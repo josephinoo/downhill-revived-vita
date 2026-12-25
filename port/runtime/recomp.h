@@ -68,14 +68,22 @@ static inline void rc_store32(uintptr_t address, uint32_t value)
     if (RC_IO(address))
         ps2_store32(address, value);
     else
+#ifdef PS2_VITA_ARM
+        *(uint32_t *)ps2_ram_canonical(address) = value;
+#else
         *(volatile uint32_t *)ps2_ram_canonical(address) = value;
+#endif
 }
 static inline void rc_store64(uintptr_t address, uint64_t value)
 {
     if (RC_IO(address))
         ps2_store64(address, value);
     else
+#ifdef PS2_VITA_ARM
+        *(uint64_t *)ps2_ram_canonical(address) = value;
+#else
         *(volatile uint64_t *)ps2_ram_canonical(address) = value;
+#endif
 }
 static inline void rc_store128(uintptr_t address, const ps2_q128 *value)
 {
@@ -143,10 +151,41 @@ void ps2_div(int32_t a, int32_t b);
 void ps2_divu(uint32_t a, uint32_t b);
 
 /* Unaligned loads (little-endian ldl/ldr, lwl/lwr). */
+#if defined(PS2_VITA_ARM) && !defined(PS2_RECOMP_IMPL)
+static inline uint64_t ps2_ldl(uint64_t rt, uintptr_t addr)
+{
+    unsigned s = (unsigned)(addr & 7);
+    uint64_t d = *(uint64_t *)(ps2_ram_canonical(addr) & ~(uintptr_t)7);
+    unsigned keep = (7 - s) * 8;
+    return keep ? (d << keep) | (rt & ((1ull << keep) - 1)) : d;
+}
+static inline uint64_t ps2_ldr(uint64_t rt, uintptr_t addr)
+{
+    unsigned s = (unsigned)(addr & 7);
+    uint64_t d = *(uint64_t *)(ps2_ram_canonical(addr) & ~(uintptr_t)7);
+    return s ? (d >> (s * 8)) | (rt & ~(~0ull >> (s * 8))) : d;
+}
+static inline uint64_t ps2_lwl(uint64_t rt, uintptr_t addr)
+{
+    unsigned s = (unsigned)(addr & 3);
+    uint32_t w = *(uint32_t *)(ps2_ram_canonical(addr) & ~(uintptr_t)3);
+    unsigned keep = (3 - s) * 8;
+    uint32_t r = keep ? (w << keep) | ((uint32_t)rt & ((1u << keep) - 1)) : w;
+    return S32(r);
+}
+static inline uint64_t ps2_lwr(uint64_t rt, uintptr_t addr)
+{
+    unsigned s = (unsigned)(addr & 3);
+    uint32_t w = *(uint32_t *)(ps2_ram_canonical(addr) & ~(uintptr_t)3);
+    uint32_t r = s ? (w >> (s * 8)) | ((uint32_t)rt & ~(~0u >> (s * 8))) : w;
+    return s ? (rt & ~0xFFFFFFFFull) | r : S32(r);
+}
+#else
 uint64_t ps2_ldl(uint64_t rt, uintptr_t addr);
 uint64_t ps2_ldr(uint64_t rt, uintptr_t addr);
 uint64_t ps2_lwl(uint64_t rt, uintptr_t addr);
 uint64_t ps2_lwr(uint64_t rt, uintptr_t addr);
+#endif
 
 /* Unaligned stores (sdl/sdr, swl/swr). */
 void ps2_sdl(uint64_t rt, uintptr_t addr);

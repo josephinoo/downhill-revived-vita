@@ -32,9 +32,10 @@
 using namespace llvm;
 
 namespace {
-struct Table {   /* "i name index" (in the function table), "f name sig", "e name sig" (an import), "t sig table", "d object|name address", "m mangled name", "x name wasm2c's" */
+struct Table {   /* "i name index" (in the function table), "f name sig", "e name sig" (an import), "t sig table", "d object|name address", "m mangled name", "x name wasm2c's", "l unit|name 1" (unique static in the core) */
     std::map<std::string, std::string> functions, imports, tables, names, written;
     std::map<std::string, uint32_t> data, indices;
+    std::set<std::string> locals;
     Table()
     {
         std::ifstream in(getenv("DHD_ARM_TABLE"));
@@ -46,6 +47,7 @@ struct Table {   /* "i name index" (in the function table), "f name sig", "e nam
             else if (kind == "t") tables[a] = b;
             else if (kind == "m") names[a] = b;
             else if (kind == "x") written[a] = b;
+            else if (kind == "l") locals.insert(a);
             else if (kind == "i") indices[a] = (uint32_t)strtoul(b.c_str(), nullptr, 10);
             else data[a] = (uint32_t)strtoul(b.c_str(), nullptr, 16);
         }
@@ -74,6 +76,8 @@ struct ArmPass : PassInfoMixin<ArmPass> {
     Table table;
     std::map<Function *, std::string> refused;
     std::set<GlobalVariable *> lost;
+    uint32_t ps2_base = 0;
+    MDNode *list_ps2 = nullptr, *list_mem = nullptr;
 
     std::string retail(Function *f)
     {
@@ -356,6 +360,7 @@ struct ArmPass : PassInfoMixin<ArmPass> {
         IRBuilder<> b(i);
         APInt offset(32, 0);
         Value *base = p->stripAndAccumulateConstantOffsets(m.getDataLayout(), offset, true);
+        const bool tag = ps2_base && (isa<LoadInst>(i) || isa<StoreInst>(i));
         /* the fields of one object share one lookup: it is in one piece of the console's memory */
         if (isa<ConstantExpr>(base)) {
             auto *cast = llvm::cast<ConstantExpr>(base);
@@ -364,11 +369,20 @@ struct ArmPass : PassInfoMixin<ArmPass> {
                 const uint32_t where = (uint32_t)at->getZExtValue() + (uint32_t)offset.getSExtValue();
                 Value *block = ConstantExpr::getIntToPtr(b.getInt32(where & ~4095u), b.getPtrTy());
                 i->setOperand(operand, b.CreateGEP(b.getInt8Ty(), host(b, m, block), b.getInt32(where & 4095)));
+                if (tag) {
+                    const bool is_ps2 = where >= ps2_base && where < ps2_base + 4096;
+                    i->setMetadata(LLVMContext::MD_alias_scope, is_ps2 ? list_ps2 : list_mem);
+                    i->setMetadata(LLVMContext::MD_noalias, is_ps2 ? list_mem : list_ps2);
+                }
                 return;
             }
         }
         if (isa<Constant>(base) || offset.getSExtValue() < 0 || offset.getSExtValue() >= 4096) i->setOperand(operand, host(b, m, p));
         else i->setOperand(operand, b.CreateGEP(b.getInt8Ty(), host(b, m, base), b.getInt32((uint32_t)offset.getZExtValue())));
+        if (tag) {
+            i->setMetadata(LLVMContext::MD_alias_scope, list_mem);
+            i->setMetadata(LLVMContext::MD_noalias, list_ps2);
+        }
     }
 
     void convert(Module &m, Function *f, Value *instance, std::map<Function *, Function *> &made)
@@ -543,9 +557,12 @@ struct ArmPass : PassInfoMixin<ArmPass> {
                 if (part != table.data.end() && StringRef(part->first).starts_with(std::string(unit) + "|" + name + ".")) lost.insert(g);
             }
         }
+        auto owned = [&](Function *f) {
+            return !f->hasLocalLinkage() || (unit && table.locals.count(std::string(unit) + "|" + retail(f)));
+        };
         /* a function's address is its place in the core's table */
         SmallVector<Function *, 64> named;
-        for (Function &f : m) if (!f.isIntrinsic() && f.hasAddressTaken() && table.indices.count(retail(&f)) && !f.hasLocalLinkage()) named.push_back(&f);
+        for (Function &f : m) if (!f.isIntrinsic() && f.hasAddressTaken() && table.indices.count(retail(&f)) && owned(&f)) named.push_back(&f);
         for (Function *f : named) {
             Function *calls = Function::Create(f->getFunctionType(), GlobalValue::ExternalLinkage, "calls", &m);
             f->replaceUsesWithIf(calls, [](Use &u) { auto *call = dyn_cast<CallBase>(u.getUser()); return call && call->isCallee(&u); });
@@ -567,9 +584,11 @@ struct ArmPass : PassInfoMixin<ArmPass> {
             if (count) fprintf(stderr, "%s\t%s\t%s\n", refused.count(f) ? "core" : "arm", retail(f).c_str(), refused[f].c_str());
             if (count && refused[f].empty()) refused.erase(f);
             if (refused.count(f)) continue;
-            const bool known = !f->hasLocalLinkage() && table.functions.count(retail(f));
+            const std::string name = retail(f);
+            auto it = table.functions.find(name);
+            const bool known = it != table.functions.end() && (!f->hasLocalLinkage() || (owned(f) && it->second == signature(f->getFunctionType())));
             Function *n = Function::Create(with_instance(f->getFunctionType()), known ? GlobalValue::ExternalLinkage : GlobalValue::InternalLinkage,
-                                           known ? core(retail(f)) : (f->getName() + ".arm").str(), &m);
+                                           known ? core(name) : (f->getName() + ".arm").str(), &m);
             n->setAttributes(extensions(c, f->getAttributes(), f->arg_size(), true));
             for (auto k : {Attribute::NoInline, Attribute::AlwaysInline, Attribute::NullPointerIsValid, Attribute::NoReturn})
                 if (f->hasFnAttribute(k)) n->addFnAttr(k);
@@ -579,6 +598,19 @@ struct ArmPass : PassInfoMixin<ArmPass> {
         for (auto &[f, n] : made) {
             n->splice(n->begin(), f);
             for (unsigned i = 0; i < f->arg_size(); i++) { f->getArg(i)->replaceAllUsesWith(n->getArg(i + 1)); n->getArg(i + 1)->takeName(f->getArg(i)); }
+        }
+        /* in recompiled MIPS units, guest loads/stores never alias the emulator's ps2 register file */
+        ps2_base = 0; list_ps2 = list_mem = nullptr;
+        if (unit && StringRef(unit).starts_with("recomp/")) {
+            auto pit = table.data.find("|ps2");
+            if (pit != table.data.end() && pit->second) {
+                ps2_base = pit->second;
+                MDNode *dom = MDNode::getDistinct(c, {MDString::get(c, "dhd.recomp")});
+                MDNode *sp = MDNode::getDistinct(c, {MDString::get(c, "ps2"), dom});
+                MDNode *sm = MDNode::getDistinct(c, {MDString::get(c, "mem"), dom});
+                list_ps2 = MDNode::get(c, {sp});
+                list_mem = MDNode::get(c, {sm});
+            }
         }
         for (auto &[f, n] : made) convert(m, n, n->getArg(0), made);
         for (Function *f : bodies) if (refused.count(f)) f->deleteBody();
@@ -595,11 +627,12 @@ struct ArmPass : PassInfoMixin<ArmPass> {
         for (GlobalVariable &g : m.globals()) if (g.isConstant() && g.hasInitializer()) g.setSection(".data.own");
         /* the port's C reads files and packets at any address: ldr can, ldrd, ldm and vldr can not */
         if (StringRef(unit).starts_with("port/")) for (Function &f : m) for (Instruction &i : instructions(f)) {
-            if (auto *l = dyn_cast<LoadInst>(&i)) { if (!l->isAtomic()) l->setAlignment(Align(1)); }
-            else if (auto *s = dyn_cast<StoreInst>(&i)) { if (!s->isAtomic()) s->setAlignment(Align(1)); }
+            if (auto *l = dyn_cast<LoadInst>(&i)) { if (!l->isAtomic() && !isa<AllocaInst>(getUnderlyingObject(l->getPointerOperand(), 0))) l->setAlignment(Align(1)); }
+            else if (auto *s = dyn_cast<StoreInst>(&i)) { if (!s->isAtomic() && !isa<AllocaInst>(getUnderlyingObject(s->getPointerOperand(), 0))) s->setAlignment(Align(1)); }
             else if (auto *c = dyn_cast<MemIntrinsic>(&i)) {
-                c->setDestAlignment(Align(1));
-                if (auto *t = dyn_cast<MemTransferInst>(c)) t->setSourceAlignment(Align(1));
+                if (!isa<AllocaInst>(getUnderlyingObject(c->getRawDest(), 0))) c->setDestAlignment(Align(1));
+                if (auto *t = dyn_cast<MemTransferInst>(c))
+                    if (!isa<AllocaInst>(getUnderlyingObject(t->getRawSource(), 0))) t->setSourceAlignment(Align(1));
             }
         }
         m.setTargetTriple(Triple("thumbv7a-none-unknown-eabihf"));

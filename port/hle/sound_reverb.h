@@ -207,3 +207,70 @@ static void reverb_sample(SndReverb *r, const int32_t input[2], int32_t output[2
     if (channel && ++r->delay_cursor == r->size) r->delay_cursor = 0;
     r->cycles++;
 }
+
+/* Block variant of reverb_sample: keeps the FIR rings and register tables on the stack for up to 200
+   samples so ARM native code avoids per-sample guest page lookups inside the 39-tap half-band filters. */
+static void reverb_block(SndReverb *r, const int32_t (*input)[2], int32_t (*dry)[2], int n,
+                         int32_t dl, int32_t dr, uint64_t *wet_samples)
+{
+    int16_t down[2][128], up[2][128];
+    uint16_t reg[32];
+    uint32_t addr[32], apf[4];
+    uint32_t size = r->size, pos = r->pos, cur = r->delay_cursor;
+    uint64_t cyc = r->cycles;
+    int k;
+    if (!r->mode || !size) { r->cycles = cyc + (uint64_t)n; return; }
+    memcpy(down, r->down, sizeof down);
+    memcpy(up, r->up, sizeof up);
+    memcpy(reg, r->reg, sizeof reg);
+    memcpy(addr, r->address, sizeof addr);
+    memcpy(apf, r->apf_delay, sizeof apf);
+#define R_AT(off) ((uint32_t)((int32_t)cur + (off) >= (int32_t)size ? (int32_t)cur + (off) - (int32_t)size : \
+                              (int32_t)cur + (off) < 0 ? (int32_t)cur + (off) + (int32_t)size : (int32_t)cur + (off)))
+    for (k = 0; k < n; k++) {
+        int channel = (int)(cyc & 1), i;
+        int32_t same, diff, value, stage[2], delayed, previous, filtered, out0, out1;
+        uint32_t same_dst, diff_dst, apf_dst[2];
+        int16_t in0 = input ? reverb_clip(input[k][0]) : 0;
+        int16_t in1 = input ? reverb_clip(input[k][1]) : 0;
+        down[0][pos] = down[0][pos + 64] = in0;
+        down[1][pos] = down[1][pos + 64] = in1;
+        filtered = snd_q15(reverb_fir(down[channel], pos, 0), (int16_t)reg[30 + channel]);
+        same_dst = R_AT((int32_t)addr[10 + channel]);
+        previous = r->ram[R_AT((int32_t)addr[10 + channel] - 1)];
+        value = r->ram[R_AT((int32_t)addr[16 + channel])];
+        same = previous + snd_q15(filtered + snd_q15(value, (int16_t)reg[7]) - previous, (int16_t)reg[2]);
+        diff_dst = R_AT((int32_t)addr[18 + channel]);
+        previous = r->ram[R_AT((int32_t)addr[18 + channel] - 1)];
+        value = r->ram[R_AT((int32_t)addr[24 + !channel])];
+        diff = previous + snd_q15(filtered + snd_q15(value, (int16_t)reg[7]) - previous, (int16_t)reg[2]);
+        value = 0;
+        for (i = 0; i < 4; i++) {
+            int idx = (i < 2 ? 12 : 16) + i * 2 + channel;
+            value += snd_q15(r->ram[R_AT((int32_t)addr[idx])], (int16_t)reg[3 + i]);
+        }
+        for (i = 0; i < 2; i++) {
+            int idx = 26 + i * 2 + channel;
+            apf_dst[i] = R_AT((int32_t)addr[idx]);
+            delayed = r->ram[R_AT((int32_t)apf[i * 2 + channel])];
+            stage[i] = value - snd_q15(delayed, (int16_t)reg[8 + i]);
+            value = delayed + snd_q15(stage[i], (int16_t)reg[8 + i]);
+        }
+        r->ram[same_dst] = reverb_clip(same); r->ram[diff_dst] = reverb_clip(diff);
+        r->ram[apf_dst[0]] = reverb_clip(stage[0]); r->ram[apf_dst[1]] = reverb_clip(stage[1]);
+        up[channel][pos] = reverb_clip(value); up[!channel][pos] = 0;
+        up[0][pos + 64] = up[0][pos];
+        up[1][pos + 64] = up[1][pos];
+        pos = (pos + 1) & 63;
+        out0 = reverb_fir(up[0], pos, 1); out1 = reverb_fir(up[1], pos, 1);
+        if (channel && ++cur == size) cur = 0;
+        cyc++;
+        if (out0 || out1) (*wet_samples)++;
+        dry[k][0] += snd_q15(out0, dl);
+        dry[k][1] += snd_q15(out1, dr);
+    }
+#undef R_AT
+    memcpy(r->down, down, sizeof down);
+    memcpy(r->up, up, sizeof up);
+    r->pos = pos; r->delay_cursor = cur; r->cycles = cyc;
+}
