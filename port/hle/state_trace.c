@@ -162,7 +162,7 @@ static struct {
     size_t mask_count;
     unsigned long long dump[64];
     unsigned dump_count;
-    int dumping;                /* any DHD_STATE_DUMP field: keep the field's PCM and packets */
+    int dumping;                /* the field under way is one of DHD_STATE_DUMP: keep its PCM and packets */
     unsigned long long stop;    /* 0: run until killed */
     char prefix[400];
     XXH64_state_t pcm, packets; /* this field's streams; reset at each row */
@@ -378,6 +378,13 @@ static void apply_flips(uint64_t field)
     }
 }
 
+static int dump_wanted(uint64_t field)
+{
+    for (unsigned i = 0; i < st.dump_count; i++)
+        if (st.dump[i] == field) return 1;
+    return 0;
+}
+
 static void parse_dump(const char *list)
 {
     while (*list && st.dump_count < 64) {
@@ -387,14 +394,7 @@ static void parse_dump(const char *list)
         st.dump[st.dump_count++] = field;
         list = *end == ',' ? end + 1 : end;
     }
-    st.dumping = st.dump_count > 0;
-}
-
-static int dump_wanted(uint64_t field)
-{
-    for (unsigned i = 0; i < st.dump_count; i++)
-        if (st.dump[i] == field) return 1;
-    return 0;
+    st.dumping = dump_wanted(0);
 }
 
 /* The environment that the determinism rules depend on: copied into the header line. */
@@ -634,19 +634,14 @@ void state_trace_field(uint64_t field, uint64_t next_vsync)
 
     stack_words = 0;
 
-    int dump_now = st.dumping && dump_wanted(field);
+    int dump_now = dump_wanted(field);
 
     /* ram: a normalised copy (the hashed bytes; dumped as ee.bin), then the masked words and the
        code-pointer words zeroed (the code section hashes those). ee-raw.bin keeps them. */
     const uint8_t *ram = st.ram_copy;
     memcpy(st.ram_copy, (const void *)(uintptr_t)PS2_PTR(0), RAM_SIZE);
     norm_bytes(st.ram_copy, RAM_SIZE);
-    uint8_t *ram_raw = NULL;
-    if (dump_now) {
-        ram_raw = malloc(RAM_SIZE);
-        if (!ram_raw) { fprintf(stderr, "state-trace: out of memory\n"); host_exit(3); }
-        memcpy(ram_raw, st.ram_copy, RAM_SIZE);
-    }
+    if (dump_now) write_file(field, "ee-raw.bin", ram, RAM_SIZE);  /* the code-pointer and masked words as they are */
     for (size_t i = 0; i < st.mask_count; i++) memset(st.ram_copy + st.mask[i], 0, 4);
     for (size_t i = 0; i < code_word_count; i++) memset(st.ram_copy + code_words[i], 0, 4);
     uint64_t h_ram = XXH64(ram, RAM_SIZE, 0);
@@ -768,10 +763,8 @@ void state_trace_field(uint64_t field, uint64_t next_vsync)
 
     if (dump_now) {
         write_file(field, "ee.bin", ram, RAM_SIZE);
-        write_file(field, "ee-raw.bin", ram_raw, RAM_SIZE);  /* the code-pointer and masked words as they are */
         write_file(field, "code.tsv", code_dump.p, code_dump.n);  /* addr, value, tag, id, offset */
         free(code_dump.p);
-        free(ram_raw);
         write_file(field, "scratch.bin", st.scratch_copy, SCRATCH_SIZE);
         write_file(field, "hw.bin", hw_bytes.p, hw_bytes.n);
         write_file(field, "cpu.bin", st.cpu.p, st.cpu.n);
@@ -798,6 +791,7 @@ void state_trace_field(uint64_t field, uint64_t next_vsync)
     free(hw_bytes.p);
     buf_reset(&st.packet_log);
     buf_reset(&st.pcm_log);
+    st.dumping = dump_wanted(field + 1);
 
     if (st.stop && field >= st.stop) {
         fclose(st.tsv);

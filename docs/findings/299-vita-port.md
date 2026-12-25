@@ -450,6 +450,17 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   nodes in view are over 50 pixels. Not timed on the console yet.
 - One console session froze in a race: the render thread stopped first, inside a draw, then all but the game thread
   slept. Cause unknown.
+- Less code for the recompiled functions: `recomp.py` stores only the registers changed since the last flush, keeps the
+  saved ones over calls through a pointer, and carries constants over labels; `arm_pass.cpp` looks an object's address up
+  once for all its fields and keeps `ps2`'s and the scratchpad's in registers. ARM text of the recompiled functions
+  1,041,871 to 640,873 bytes (`func_0021B8A8` 37,765 to 25,181). Speed on the console: not measured yet.
+- `arm_pass.cpp` told LLVM that a load through a variable index (`ps2.vf[reg]`, `ps2asm.c`) never is one of `ps2`, so it
+  could pass a store of it. That was wrong before too: 6 words of VU0 memory differed from a build without the claim,
+  and with the smaller code a pair of points in a race moved by 0.04 (field 577). Now such an access makes no claim (`may_be_ps2`).
+- State trace in Vita3K, 1500 fields of a race, before and after: GS packets, registers and memory, sound, scratchpad and
+  hardware registers are the same in every field. RAM differs in 3 words in the fields dumped (13, 300, 577, 1400), of
+  a stack no longer in use; VU0 memory in 6 to 8, where the new build equals the one without the claim (field 13).
+- `build_vita.py` took the first `build/host64-*` by name, an old one if there was one; now the newest.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

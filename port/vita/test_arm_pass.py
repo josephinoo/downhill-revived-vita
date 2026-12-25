@@ -46,6 +46,12 @@ def main():
     table.write_text("f rc_test vi\nd |ps2 10000\n")
     rp = arm.run([arm.LLVM / "opt", f"-load-pass-plugin={arm.OUT / 'arm_pass.dylib'}", f"-passes={arm.PASSES}", "-S"],
                  input=arm.label_tables(rir), env={**os.environ, "DHD_ARM_TABLE": str(table), "DHD_ARM_UNIT": "recomp/test"})
+    # a register chosen by an index is one of ps2's too: marked as guest memory, its store passed a load of ps2
+    isrc = "extern struct { unsigned gpr[32]; } ps2; void rc_test(unsigned n) { ps2.gpr[n] = 1; }"
+    iir = arm.run([arm.LLVM / "clang", *front, "-x", "c", "-", "-o", "-"], input=isrc).stdout
+    ip = arm.run([arm.LLVM / "opt", f"-load-pass-plugin={arm.OUT / 'arm_pass.dylib'}", f"-passes={arm.PASSES}", "-S"],
+                 input=arm.label_tables(iir), env={**os.environ, "DHD_ARM_TABLE": str(table), "DHD_ARM_UNIT": "recomp/test"})
+    assert ip.returncode == 0 and "store i32 1" in ip.stdout and not re.search(r"store i32 1,.*!noalias", ip.stdout), "indexed ps2:\n" + ip.stdout
     table.unlink()
     assert rp.returncode == 0 and "!alias.scope" in rp.stdout and "!noalias" in rp.stdout, "recomp noalias:\n" + rp.stdout
     print("arm_pass: structure layout, label tables, literals, owned locals and recomp noalias OK")

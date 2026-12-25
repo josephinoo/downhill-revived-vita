@@ -15,7 +15,7 @@ ELF) becomes <OUT>/<name>.c (build_wasm.py: build/wasm/recomp, signatures from b
   (port/tools/data.py).
 This is a bridge to a running game, not readable code: a function's matching C replaces it.
 usage: python port/tools/recomp.py NAME...   (normally run by port/tools/build_wasm.py)"""
-import glob, hashlib, json, os, re, subprocess, sys
+import functools, glob, hashlib, json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 P = ''  # the module's C symbols carry no prefix (data.LABEL_PREFIX)
@@ -507,13 +507,26 @@ RELOAD_ALL = 'RC_RELOAD_ALL;'
 RELOAD_SOME = re.compile(r'^RC_RELOAD\(([\d,]*)\);$')
 FLUSH_ALL = 'RC_FLUSH_ALL;'
 RELOAD_NATIVE = 'RC_RELOAD_NATIVE;'  # after a C function: only its results can have changed
+FLUSH_RETURN = 'RC_FLUSH_RETURN;'  # at the end of compiled code: its results and what it saves
 FLUSH_NATIVE = 'RC_FLUSH_NATIVE;'    # before one: what it, or recompiled code below it, may look at
 RELOAD_KEPT = re.compile(r'^RC_RELOAD_BUT\(([\w,]*)\);$')  # after recompiled code: all but these
 SAVED_GPRS = frozenset([*range(16, 24), 28, 30])  # the EE ABI's callee-saved registers
 SAVED_FPRS = frozenset(range(20, 32))
+# after a call through a pointer: whatever it leads to is ordinary compiled code, or the game would not work either
+RELOAD_POINTED = 'RC_RELOAD_BUT(%s);' % ','.join([str(r) for r in sorted(SAVED_GPRS)] + ['f%d' % r for r in sorted(SAVED_FPRS)])
 # Handwritten renderer code: func_0021CC44 is only called by func_0021B8A8, with the scratchpad in $s0.
 KNOWN_GPRS = {'func_0021CC44': (16, 0x70000000)}
 _kept = {}
+
+
+@functools.lru_cache(None)
+def by_hand(name):
+    """Whether a function was written in assembly: it may take and leave values in any register."""
+    path = os.path.join(ASM, data_entries().get(name, (name, None))[0] + '.s')
+    with open(path, encoding='utf-8', errors='replace') as f:
+        marked = 'Handwritten function' in f.read()
+    with open(os.path.join(ROOT, 'config', 'handwritten.txt'), encoding='utf-8') as f:
+        return marked or re.search(r'^%s\b' % name, f.read(), re.M) is not None
 
 
 def kept_registers(name, recompiled, above=()):
@@ -579,6 +592,157 @@ REG_SET = re.compile(r'\b(GPR|FPR|FPRW)\((\d+)\)\s*=(?!=)')
 DIRECT_GPR = re.compile(r'\bps2\.gpr\[(\d+)\](?:\.d\[\d\])?\s*=(?!=)|(?<!_store128\()(?<!, )&ps2\.gpr\[(\d+)\]')
 ANY_DIRECT_GPR = re.compile(r'\bps2\.gpr\[(\d+)\]')
 ACC_SET = re.compile(r'\bps2\.fpu_acc\s*=(?!=)')
+
+
+SET_LOCAL = re.compile(r'\brg(\d+) =(?!=)\s*(.*?);')
+GOTO = re.compile(r'\bgoto (L_\w+)')
+WIDE, NARROW = 'wide', 'narrow'  # what is known of a register, or its constant 32-bit value
+
+
+def _fact(expr, known):
+    """What the value of an assignment to a register's local is: a constant, a sign-extended 32-bit number or neither."""
+    m = re.fullmatch(r'S32\((0x[0-9A-F]+)u\)', expr)
+    if m:
+        return int(m[1], 16)
+    m = re.fullmatch(r'rg(\d+) \+ \(\(uint64_t\)0\)', expr) or re.fullmatch(r'\(\(uint64_t\)0\) \+ rg(\d+)', expr)
+    if m:
+        return known.get(int(m[1]), WIDE)
+    m = re.fullmatch(r'S32\((?:0u \+ \(\(uint32_t\)rg(\d+)\)|\(\(uint32_t\)rg(\d+)\) \+ 0u)\)', expr)
+    if m:
+        fact = known.get(int(m[1] or m[2]), WIDE)
+        return fact if isinstance(fact, int) else NARROW
+    if re.fullmatch(r'S32\(.*\)', expr) and expr.count('S32(') == 1:
+        depth = 0
+        for at, ch in enumerate(expr):
+            depth += {'(': 1, ')': -1}.get(ch, 0)
+            if ch == ')' and not depth:
+                return NARROW if at == len(expr) - 1 else WIDE
+    if re.fullmatch(r'rg\d+ & \(uint64_t\)\d+', expr) or expr == '((uint64_t)0)' or re.fullmatch(r'\(\(uint64_t\)0\) \| \(uint64_t\)\d+', expr):
+        return NARROW
+    m = re.fullmatch(r'rg(\d+) [|&^] (?:rg(\d+)|\(uint64_t\)\d+)', expr)
+    if m and all(known.get(int(r), WIDE) != WIDE for r in m.groups() if r):
+        return NARROW
+    return WIDE
+
+
+def flow(lines, start, step, meet):
+    """The state before every line of a body (None: not reached): step(line, state) after it, meet(old, new) where
+    ways join. Any jump it could take is taken; None if it can not tell."""
+    labels = {m[1]: i for i, l in enumerate(lines) if (m := re.match(r'(L_\w+):;$', l))}
+    if any('goto *' in l for l in lines):
+        return None
+    after = [[] for _ in lines]
+    blocks = []  # open braces: the line of an `if (...) {` or a switch, else None
+    for i, l in enumerate(lines):
+        to = [labels[x] for x in GOTO.findall(l)]
+        jumps = re.match(r'(goto L_\w+|return);', l.strip())
+        if not jumps and i + 1 < len(lines):
+            to.append(i + 1)
+        after[i] = to
+        for ch in l:
+            if ch == '{':
+                # a block with a way around it: from its own line, for an else from the end of the block before
+                blocks.append(i if re.match(r'\s*(if|switch) \(', l) else i - 1 if l.strip() == '} else {' else None)
+            elif ch == '}':
+                opened = blocks.pop()
+                if opened is not None and i + 1 < len(lines):
+                    after[opened].append(i + 1)
+    state = [None] * len(lines)
+    state[0], work = start, [0]
+    while work:
+        i = work.pop()
+        new = step(lines[i], state[i])
+        for t in after[i]:
+            joined = new if state[t] is None else meet(state[t], new)
+            if joined != state[t]:
+                state[t] = joined
+                work.append(t)
+    return state
+
+
+def add_facts(lines):
+    """The body with what is known of its registers at every label (recomp.h RC_FACTS), so that the compiler need not
+    carry the upper halves of 32-bit values, nor look a constant address up again, around the loops."""
+    def step(l, known):
+        if l.startswith('RC_RELOAD_KEPT('):  # nothing on the Vita
+            return known
+        known = dict(known)
+        for m in SET_LOCAL.finditer(l):
+            known[int(m[1])] = _fact(m[2], known)
+        return {r: f for r, f in known.items() if f != WIDE}
+    state = flow(lines, {}, step, lambda old, new: {r: f if f == old[r] else NARROW for r, f in new.items() if r in old})
+    if state is None:
+        return lines
+    out = []
+    for i, l in enumerate(lines):
+        out.append(l)
+        if state[i] and re.match(r'L_\w+:;$', l):
+            out.append('RC_FACTS(%s)' % ' '.join('rg%d = S32(%s);' % (r, '0x%Xu' % f if isinstance(f, int) else 'rg%d' % r)
+                                                 for r, f in sorted(state[i].items())))
+    return out
+
+
+SET_ANY = re.compile(r'\b(rg|rf|rfacc)(\d*)(?:\.[fw])? =(?!=)\s*(ps2\.gpr\[\2\]\.d\[0\];|\*\(int32_t \*\)&ps2\.fpr\[\2\];|ps2\.fpu_acc;)?')
+FLUSH = re.compile(r'(?:ps2\.|\*\(int32_t \*\)&ps2\.)[\w.\[\]]+ = ((?:rg|rf)\d+|rfacc)(?:\.w)?;')
+
+
+KEPT_LOCALS = {'rg%d' % r for r in SAVED_GPRS} | {'rf%d' % r for r in SAVED_FPRS}
+
+
+def flush_changed(lines):
+    """The body without the RC_FLUSH of what ps2 has already: a local is behind only between its assignment and the
+    next flush of it. What a call leaves alone (RC_RELOAD_KEPT) it leaves alone in ps2 too."""
+    def step(l, behind):
+        if l.startswith('RC_FLUSH('):
+            return behind - {m[1] for m in FLUSH.finditer(l)}
+        if l.startswith('RC_RELOAD_KEPT('):  # of the other registers it may have left anything in ps2
+            return behind | {m[1] + m[2] for m in SET_ANY.finditer(l)} - KEPT_LOCALS
+        for m in SET_ANY.finditer(l):
+            behind = behind - {m[1] + m[2]} if m[3] else behind | {m[1] + m[2]}
+        return behind
+    state = flow(lines, frozenset(), step, lambda old, new: old | new)
+    if state is None:
+        return lines
+    out = []
+    for l, behind in zip(lines, state):
+        if l.startswith('RC_FLUSH(') and behind is not None:
+            left = [m[0] for m in FLUSH.finditer(l) if m[1] in behind]
+            if not left:
+                continue
+            l = 'RC_FLUSH(%s)' % ' '.join(left)
+        out.append(l)
+    return out
+
+
+ACCESS = re.compile(r'\b(M8|MU8|M16|MU16|M32|MU32|MF32|M64|rc_store32|rc_store64)\(RADDR\(')
+
+
+def by_base(line):
+    """The line with its loads and stores named by base register and offset (recomp.h RC_GET, RC_PUT, RC_STORE)."""
+    m = re.fullmatch(r'(ps2\.\w+\[\d+\]) = M128\(RADDR\((rg\d+), (-?\d+)\)\);', line)
+    if m and int(m[3]) % 16 == 0:
+        return 'RC_LOADQ%s(%s, %s, %s);' % ('R' * (m[2] == 'rg29'), *m.groups())
+    m = re.fullmatch(r'rc_store128\(\(RADDR\((rg\d+), (-?\d+)\)\) & ~\(uintptr_t\)15, (&ps2\.\w+\[\d+\])\);', line)
+    if m and int(m[2]) % 16 == 0:
+        return 'RC_STOREQ%s(%s, %s, %s);' % ('R' * (m[1] == 'rg29'), *m.groups())
+    m = ACCESS.search(line)
+    if not m:
+        return line
+    def closing(at):  # the index after the ')' that closes the '(' before `at`
+        depth = 1
+        while depth:
+            depth += {'(': 1, ')': -1}.get(line[at], 0)
+            at += 1
+        return at
+    end = closing(m.end())
+    place = line[m.end():end - 1]
+    kind, r, rest = m[1], 'R' if place.startswith('rg29,') else '', line[end:]
+    if kind.startswith('rc_store'):  # rc_store32(RADDR(b, o), value);
+        return line[:m.start()] + 'RC_STORE%s(%s, %s%s' % (r, kind[8:], place, by_base(rest))
+    put = re.match(r'\) = (.*);$', rest)
+    if put:
+        return line[:m.start()] + 'RC_PUT%s(%s, %s, %s);' % (r, kind, place, by_base(put[1]))
+    return line[:m.start()] + 'RC_GET%s(%s, %s' % (r, kind, place) + by_base(rest)
 
 
 def cache_registers(lines):
@@ -673,6 +837,10 @@ def cache_registers(lines):
         if l == FLUSH_ALL:
             out += flush(written_gprs, written_fprs, True)
             continue
+        if l == FLUSH_RETURN:
+            out += flush(written_gprs & ({2, 3, 29, 31} | SAVED_GPRS), written_fprs & ({0, 1, 2, 3} | SAVED_FPRS))
+            out.append('return;')
+            continue
         m = RELOAD_SOME.match(l)
         if m:
             out += reload({int(x) for x in m.group(1).split(',') if x})
@@ -694,13 +862,13 @@ def cache_registers(lines):
         l = REG_SET.sub(lambda m: assign(m), l)
         l = REG_USE.sub(use, l)
         l = l.replace('ps2.fpu_acc', 'rfacc').replace('\x01', 'RC_W_ACC rfacc =')
-        out.append(l)
+        out.append(by_base(l))
         out += reload(direct)
     decls = ['uint64_t rg%d = ps2.gpr[%d].d[0];' % (n, n) for n in sorted(gprs)]
     decls += ['rc_fpr rf%d; rf%d.w = *(int32_t *)&ps2.fpr[%d];' % (n, n, n) for n in sorted(fprs)]
     if acc:
         decls.append('float rfacc = ps2.fpu_acc;')
-    return decls, out
+    return decls, add_facts(flush_changed(out))
 
 
 def c_ident(name):
@@ -1112,7 +1280,7 @@ def translate(name, recompiled, sigs):
         if callee in recompiled:
             fn.callees.add(callee)
             if WASM_EMIT:
-                L.append(FLUSH_ALL)
+                L.append(FLUSH_ALL if by_hand(callee) or by_hand(name) else FLUSH_NATIVE)
             L.append('rc_%s();' % callee)
             if WASM_EMIT:
                 L.append('RC_RELOAD_BUT(%s);' % ','.join(sorted(kept_registers(callee, recompiled))))
@@ -1268,15 +1436,15 @@ def translate(name, recompiled, sigs):
             delay()
             reg = fn.gpr(a[-1])
             if WASM_EMIT:
-                L.append(FLUSH_ALL)
+                L.append(FLUSH_ALL if by_hand(name) else FLUSH_NATIVE)
                 L.append('if (!ps2_recomp_scalar_call(UW(%d))) {' % reg)
                 L.append('uint32_t _rc_ret = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, '
                          'uint32_t, uint32_t))(uintptr_t)UW(%d))(UW(4), UW(5), UW(6), UW(7), UW(8), UW(9), UW(10), '
                          'UW(11));' % reg)
-                L.append(RELOAD_ALL)
+                L.append(RELOAD_POINTED)
                 L.append('GPR(2) = S32(_rc_ret);')
                 L.append('} else {')
-                L.append(RELOAD_ALL)
+                L.append(RELOAD_POINTED)
                 L.append('}')
             else:
                 L.append('if (!ps2_recomp_scalar_call(UW(%d)))' % reg)
@@ -1320,6 +1488,8 @@ def write(name, recompiled, sigs):
             out.append('extern %s;' % prototype(c, sigs[c]))
     sig = sigs[name]
     lines_with_ret = fn.lines + ['return;']
+    if WASM_EMIT and not by_hand(name):
+        lines_with_ret = [FLUSH_RETURN if l.strip() == 'return;' else l for l in lines_with_ret]
     decls, body = cache_registers(lines_with_ret) if WASM_EMIT else ([], lines_with_ret)
     out += ['', 'void rc_%s(void)' % name, '{', '    int fcc = 0;', '    (void)fcc;']
     out += ['    ' + l for l in decls]

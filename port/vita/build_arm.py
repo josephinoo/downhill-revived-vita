@@ -182,11 +182,12 @@ def compile_unit(job):
 def main():
     global TABLE
     OUT.mkdir(parents=True, exist_ok=True)
-    prepared = next(p for p in sorted(ROOT.glob("build/host64-*")) if (p / "chunks").is_dir())
+    prepared = max((p for p in ROOT.glob("build/host64-*") if (p / "chunks").is_dir()), key=lambda p: (p / "prepared.json").stat().st_mtime)
     TABLE = "\n".join(table(prepared)) + "\n"
     source = pathlib.Path(__file__).with_name("arm_pass.cpp")
     key = hashlib.sha256(b"".join([pathlib.Path(__file__).read_bytes(), source.read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
-                                   *(p.read_bytes() for p in sorted((pathlib.Path(wasm.PORT_OUT) / "runtime").glob("ps2asm*.[ch]")) + [pathlib.Path(wasm.PORT_OUT) / "runtime/recomp.h"])])).hexdigest()
+                                   *(p.read_bytes() for p in sorted((pathlib.Path(wasm.PORT_OUT) / "runtime").glob("ps2asm*.[ch]")) + [pathlib.Path(wasm.PORT_OUT) / "runtime/recomp.h"]
+                                     + sorted((WASM / "recomp").glob("*.c")))])).hexdigest()
     if (OUT / "key").exists() and (OUT / "key").read_text() == key:
         print("arm: up to date")
         return

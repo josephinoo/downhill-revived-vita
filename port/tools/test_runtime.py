@@ -56,7 +56,8 @@ def templates():
 def guest_tests():
     """The core's code: the asm runtime, the recompiler's ABI, the ABI fixtures and the module's
     hle units."""
-    from test_recomp import prepare, check_forwarders
+    from test_recomp import prepare, check_forwarders, check_flushes
+    check_flushes()
     from test_data import check
     from test_abi import prepare as prepare_abi
     from test_integer_abi import prepare as prepare_integer_abi

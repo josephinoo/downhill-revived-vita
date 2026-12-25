@@ -42,7 +42,7 @@ def pack(tools):
 
 def main():
     env = {k: os.environ[k] for k in ("VITASDK", "WABT_DIR", "SIMDE_DIR", "CLANG")}
-    prepared = next((p for p in sorted(ROOT.glob("build/host64-*")) if (p / "chunks").is_dir()), None)
+    prepared = max((p for p in ROOT.glob("build/host64-*") if (p / "chunks").is_dir()), key=lambda p: (p / "prepared.json").stat().st_mtime, default=None)
     if not prepared:
         sys.exit("no prepared core: run port/tools/build_host64.py first")
     OUT.mkdir(parents=True, exist_ok=True)

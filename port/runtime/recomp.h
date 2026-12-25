@@ -64,6 +64,7 @@ typedef int16_t rc_i16x8 __attribute__((vector_size(16), aligned(8)));
    whose value there is always the same (KNOWN_GPRS), so the compiler knows its addresses. */
 #define RC_RELOAD_KEPT(x)
 #define RC_KNOWN(n, v) rg##n = v;
+#define RC_FACTS(x) x   /* recomp.py add_facts: true as they are, said for the compiler */
 #else
 #define RC_W_GPR(n) ps2.gpr[n].d[0] =
 #define RC_W_FPR(n) ps2.fpr[n] =
@@ -72,6 +73,7 @@ typedef int16_t rc_i16x8 __attribute__((vector_size(16), aligned(8)));
 #define RC_FLUSH(x)
 #define RC_RELOAD_KEPT(x) x
 #define RC_KNOWN(n, v)
+#define RC_FACTS(x)
 #endif
 #define RADDR(base, off) ((uintptr_t)(uint32_t)((uint32_t)(base) + (int32_t)(off)))
 /* An integer moved into the FPU (mtc1) is opaque to the optimizer: the EE rounds toward zero at
@@ -114,6 +116,51 @@ PS2_INLINE void rc_store128(uintptr_t address, const ps2_q128 *value)
     else
         __builtin_memcpy((void *)ps2_ram_canonical(address), value, 16);
 }
+/* A load or store by its base register and offset (recomp.py by_base). The Vita tests the base for I/O, not the sum:
+   an object is on one side of it, so the accesses through one register share the test and the lookup in vita_pages
+   (arm_pass.cpp). The R forms are for a base that is never I/O ($sp) and test nothing. */
+#ifdef PS2_VITA_ARM
+#define RC_GET(m, base, off) rc_get_##m(base, off)
+#define RC_PUT(m, base, off, value) rc_put_##m(base, off, value)
+#define RC_STORE(bits, base, off, value) rc_put##bits(base, off, value)
+#define RC_GETR(m, base, off) (*(rc_##m *)(uintptr_t)((uint32_t)(base) + (int32_t)(off)))
+#define RC_PUTR(m, base, off, value) RC_GETR(m, base, off) = value
+#define RC_STORER(bits, base, off, value) *(uint##bits##_t *)(uintptr_t)((uint32_t)(base) + (int32_t)(off)) = value
+#define RC_ACCESS(m, type) typedef type rc_##m; \
+PS2_INLINE type rc_get_##m(uint32_t base, int32_t off) \
+{ return PS2_VITA_IO(base) ? *(type *)ps2_vita_io_load(base + off) : *(type *)(uintptr_t)(base + off); } \
+PS2_INLINE void rc_put_##m(uint32_t base, int32_t off, type value) \
+{ if (PS2_VITA_IO(base)) *(type *)ps2_vita_io_load(base + off) = value; else *(type *)(uintptr_t)(base + off) = value; }
+RC_ACCESS(M8, int8_t) RC_ACCESS(MU8, uint8_t) RC_ACCESS(M16, int16_t) RC_ACCESS(MU16, uint16_t)
+RC_ACCESS(M32, int32_t) RC_ACCESS(MU32, uint32_t) RC_ACCESS(MF32, float) RC_ACCESS(M64, uint64_t)
+/* lq, sq, lqc2, sqc2 with an offset of whole quadwords; two doubles, as vldr and vstr take an offset and vld1 has none */
+#define RC_LOADQ(to, base, off) do { const uint32_t b_ = (base); if (PS2_VITA_IO(b_)) (to) = M128(b_ + (off)); \
+    else rc_copy128(&(to), (const void *)(uintptr_t)((b_ & ~15u) + (off))); } while (0)
+#define RC_STOREQ(base, off, from) do { const uint32_t b_ = (base); if (PS2_VITA_IO(b_)) ps2_store128((b_ + (off)) & ~15u, from); \
+    else rc_copy128((void *)(uintptr_t)((b_ & ~15u) + (off)), from); } while (0)
+#define RC_LOADQR(to, base, off) rc_copy128(&(to), (const void *)(uintptr_t)(((uint32_t)(base) & ~15u) + (off)))
+#define RC_STOREQR(base, off, from) rc_copy128((void *)(uintptr_t)(((uint32_t)(base) & ~15u) + (off)), from)
+PS2_INLINE void rc_copy128(void *to, const void *from)
+{
+    const double a = ((const double *)from)[0], b = ((const double *)from)[1];
+    ((double *)to)[0] = a; ((double *)to)[1] = b;
+}
+PS2_INLINE void rc_put32(uint32_t base, int32_t off, uint32_t value)
+{ if (PS2_VITA_IO(base)) ps2_store32(base + off, value); else *(uint32_t *)(uintptr_t)(base + off) = value; }
+PS2_INLINE void rc_put64(uint32_t base, int32_t off, uint64_t value)
+{ if (PS2_VITA_IO(base)) ps2_store64(base + off, value); else *(uint64_t *)(uintptr_t)(base + off) = value; }
+#else
+#define RC_GET(m, base, off) m(RADDR(base, off))
+#define RC_PUT(m, base, off, value) m(RADDR(base, off)) = value
+#define RC_STORE(bits, base, off, value) rc_store##bits(RADDR(base, off), value)
+#define RC_GETR RC_GET
+#define RC_PUTR RC_PUT
+#define RC_STORER RC_STORE
+#define RC_LOADQ(to, base, off) to = M128(RADDR(base, off))
+#define RC_STOREQ(base, off, from) rc_store128((RADDR(base, off)) & ~(uintptr_t)15, from)
+#define RC_LOADQR RC_LOADQ
+#define RC_STOREQR RC_STOREQ
+#endif
 /* EE MUL/ADD/SUB in single precision, the same bits as ps2float.h's double forms on clamped
    (finite, normal or zero) operands, in any rounding mode, with or without FTZ/DAZ:
    - the double product of two floats is exact, so (float) of it is one rounding of the exact

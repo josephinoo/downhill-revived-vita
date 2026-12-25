@@ -13,6 +13,7 @@
 #include "llvm/Analysis/Utils/Local.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
@@ -353,6 +354,80 @@ struct ArmPass : PassInfoMixin<ArmPass> {
         return isa<AllocaInst>(o) || isa<GlobalVariable>(o);
     }
 
+    /* The register that a number was made from by adding constants, which go to offset (up to 32 KiB). Not below zero
+       unless told: memory goes on after an object's start, but a stack's top may be where its piece of memory ends. */
+    static Value *apart(IRBuilder<> &b, Value *v, APInt &offset, bool below = false)
+    {
+        APInt so_far = offset;
+        for (Value *at = v;;) {
+            auto *op = dyn_cast<BinaryOperator>(at);
+            auto *by = op ? dyn_cast<ConstantInt>(op->getOperand(1)) : nullptr;
+            if (!by) return v;
+            if (op->getOpcode() == Instruction::Add) {
+                so_far += by->getValue();
+                at = op->getOperand(0);
+            } else if (op->getOpcode() == Instruction::And && by->getSExtValue() == -16) {   /* lq, sq: x & ~15 */
+                APInt more(32, 0);
+                Value *of = apart(b, op->getOperand(0), more, below);
+                if (of == op->getOperand(0) || more.getZExtValue() & 15) return v;
+                so_far += more;
+                at = b.CreateAnd(of, by);
+            } else return v;
+            if (so_far.sge(32768) || so_far.slt(-32768)) return v;
+            if (below || !so_far.isNegative()) { v = at; offset = so_far; }
+        }
+    }
+    /* The test for I/O (PS2_VITA_IO) of a moved pointer is that of the pointer: an object is on one side of it. */
+    static void test_the_base(Function *f)
+    {
+        for (Instruction &i : instructions(f)) {
+            auto *test = dyn_cast<ICmpInst>(&i);
+            auto *size = test && test->getPredicate() == ICmpInst::ICMP_ULT ? dyn_cast<ConstantInt>(test->getOperand(1)) : nullptr;
+            auto *from = size && size->getValue() == 0x04000000 ? dyn_cast<BinaryOperator>(test->getOperand(0)) : nullptr;
+            auto *start = from && from->getOpcode() == Instruction::Add ? dyn_cast<ConstantInt>(from->getOperand(1)) : nullptr;
+            if (!start || start->getValue() != (uint32_t)-0x10000000) continue;
+            IRBuilder<> b(from);
+            APInt offset(32, 0);
+            Value *base = apart(b, from->getOperand(0), offset, true);
+            if (base != from->getOperand(0) && !isa<Constant>(base)) { b.SetInsertPoint(test); test->setOperand(0, b.CreateAdd(base, start)); }
+        }
+    }
+
+    /* The register file and the scratchpad keep their host addresses in registers of recompiled code: hidden from the
+       optimizer, which would otherwise make each field's address of two halves and a sum. */
+    std::map<std::pair<Function *, uint32_t>, Value *> anchors;
+    Value *anchor(Instruction *i, Module &m, uint32_t block)
+    {
+        Function *f = i->getFunction();
+        Value *&at = anchors[{f, block}];
+        if (!at) {
+            IRBuilder<> b(&*f->getEntryBlock().getFirstNonPHIOrDbgOrAlloca());
+            Type *ptr = b.getPtrTy();
+            Value *address = host(b, m, ConstantExpr::getIntToPtr(b.getInt32(block), ptr));
+            auto *call = b.CreateCall(InlineAsm::get(FunctionType::get(ptr, {ptr}, false), "", "=r,0", false), {address});
+            call->setDoesNotAccessMemory(); call->setDoesNotThrow();
+            at = call;
+        }
+        return at;
+    }
+
+    bool tag_memory(Instruction *i) { return ps2_base && (isa<LoadInst>(i) || isa<StoreInst>(i)); }
+
+    /* Whether p may be into ps2 by a variable index (ps2.vf[reg], in ps2asm.c): that is no guest memory. */
+    bool may_be_ps2(const Value *p) const
+    {
+        SmallVector<const Value *, 4> from;
+        getUnderlyingObjects(p, from);
+        for (const Value *v : from) {
+            if (isa<Constant>(v)) return true;
+            auto *cast = dyn_cast<IntToPtrInst>(v);
+            auto *sum = cast ? dyn_cast<BinaryOperator>(cast->getOperand(0)) : nullptr;
+            if (sum) for (const Value *part : sum->operands())
+                if (auto *at = dyn_cast<ConstantInt>(part)) if (at->getZExtValue() - ps2_base < 4096) return true;
+        }
+        return false;
+    }
+
     void translate(Module &m, Instruction *i, unsigned operand)
     {
         Value *p = i->getOperand(operand);
@@ -360,7 +435,19 @@ struct ArmPass : PassInfoMixin<ArmPass> {
         IRBuilder<> b(i);
         APInt offset(32, 0);
         Value *base = p->stripAndAccumulateConstantOffsets(m.getDataLayout(), offset, true);
-        const bool tag = ps2_base && (isa<LoadInst>(i) || isa<StoreInst>(i));
+        /* recompiled MIPS code has its bases as numbers: base register + offset */
+        Value *number = nullptr;
+        if (auto *cast = dyn_cast<IntToPtrInst>(base)) if (cast->getOperand(0)->getType()->isIntegerTy(32)) number = apart(b, cast->getOperand(0), offset);
+        if (number && !isa<Constant>(number) && number != llvm::cast<IntToPtrInst>(base)->getOperand(0)) {
+            base = number;
+            i->setOperand(operand, b.CreateGEP(b.getInt8Ty(), host(b, m, b.CreateIntToPtr(base, b.getPtrTy())), b.getInt32((uint32_t)offset.getSExtValue())));
+            if (tag_memory(i)) {
+                i->setMetadata(LLVMContext::MD_alias_scope, list_mem);
+                i->setMetadata(LLVMContext::MD_noalias, list_ps2);
+            }
+            return;
+        }
+        const bool tag = tag_memory(i), indexed = tag && may_be_ps2(base);
         /* the fields of one object share one lookup: it is in one piece of the console's memory */
         if (isa<ConstantExpr>(base)) {
             auto *cast = llvm::cast<ConstantExpr>(base);
@@ -368,7 +455,11 @@ struct ArmPass : PassInfoMixin<ArmPass> {
             if (at) {   /* data of the core: the lookup is by 4 KiB, which one register then reaches */
                 const uint32_t where = (uint32_t)at->getZExtValue() + (uint32_t)offset.getSExtValue();
                 Value *block = ConstantExpr::getIntToPtr(b.getInt32(where & ~4095u), b.getPtrTy());
-                i->setOperand(operand, b.CreateGEP(b.getInt8Ty(), host(b, m, block), b.getInt32(where & 4095)));
+                /* vldr reaches 1020 bytes: the VU0 registers, 1 KiB into ps2, have an address of their own */
+                const uint32_t kept = !ps2_base ? 0 : where >> 12 == 0x70000 ? 0x70000000 : where < ps2_base || where >= ps2_base + 4096 ? 0 :
+                                      where < ps2_base + 1024 ? ps2_base : ps2_base + 1024;
+                i->setOperand(operand, kept ? b.CreateGEP(b.getInt8Ty(), anchor(i, m, kept), b.getInt32(where - kept))
+                                            : b.CreateGEP(b.getInt8Ty(), host(b, m, block), b.getInt32(where & 4095)));
                 if (tag) {
                     const bool is_ps2 = where >= ps2_base && where < ps2_base + 4096;
                     i->setMetadata(LLVMContext::MD_alias_scope, is_ps2 ? list_ps2 : list_mem);
@@ -379,7 +470,7 @@ struct ArmPass : PassInfoMixin<ArmPass> {
         }
         if (isa<Constant>(base) || offset.getSExtValue() < 0 || offset.getSExtValue() >= 4096) i->setOperand(operand, host(b, m, p));
         else i->setOperand(operand, b.CreateGEP(b.getInt8Ty(), host(b, m, base), b.getInt32((uint32_t)offset.getZExtValue())));
-        if (tag) {
+        if (tag && !indexed) {
             i->setMetadata(LLVMContext::MD_alias_scope, list_mem);
             i->setMetadata(LLVMContext::MD_noalias, list_ps2);
         }
@@ -612,7 +703,8 @@ struct ArmPass : PassInfoMixin<ArmPass> {
                 list_mem = MDNode::get(c, {sm});
             }
         }
-        for (auto &[f, n] : made) convert(m, n, n->getArg(0), made);
+        anchors.clear();
+        for (auto &[f, n] : made) { if (ps2_base) test_the_base(n); convert(m, n, n->getArg(0), made); }
         for (Function *f : bodies) if (refused.count(f)) f->deleteBody();
         for (Function *f : bodies) { f->setComdat(nullptr); f->setLinkage(GlobalValue::ExternalLinkage); }
         for (bool again = true; again;) {

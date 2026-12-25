@@ -101,3 +101,12 @@ int main(void) {
 '''
     path = out / 'test_thunk.c'; path.write_text(source)
     return str(path)
+
+
+def check_flushes():
+    """A register is behind ps2 on every way to a flush, the one around an else too."""
+    body = ['L_1:;', 'if (!x) {', 'RC_W_GPR(2) rg2 = S32(_rc_ret);', '} else {', 'rg2 = ps2.gpr[2].d[0];', '}',
+            'RC_FLUSH(ps2.gpr[2].d[0] = rg2;)', 'return;']
+    assert recomp.flush_changed(body) == body
+    body[2] = body[4]
+    assert not any('RC_FLUSH' in l for l in recomp.flush_changed(body))
