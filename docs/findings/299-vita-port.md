@@ -457,9 +457,13 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - `arm_pass.cpp` told LLVM that a load through a variable index (`ps2.vf[reg]`, `ps2asm.c`) never is one of `ps2`, so it
   could pass a store of it. That was wrong before too: 6 words of VU0 memory differed from a build without the claim,
   and with the smaller code a pair of points in a race moved by 0.04 (field 577). Now such an access makes no claim (`may_be_ps2`).
-- State trace in Vita3K, 1500 fields of a race, before and after: GS packets, registers and memory, sound, scratchpad and
-  hardware registers are the same in every field. RAM differs in 3 words in the fields dumped (13, 300, 577, 1400), of
-  a stack no longer in use; VU0 memory in 6 to 8, where the new build equals the one without the claim (field 13).
+- State trace in Vita3K, 4200 fields: menus, the fly-by, the countdown and 25 s of riding (GO is at field 2707; the
+  first 1500 fields alone are no riding). The new build against the old one with `ps2asm.c` built without the claim: VU0
+  memory, GS packets, registers and memory, sound, scratchpad and hardware registers are the same in every field. RAM
+  differs in 3 words in the field dumped (4200), of a stack no longer in use. The console reads a `DHD_RACE_PAD` of the
+  first 20 presses, not the recipe's whole list.
+- Textures do not look like what holds the frame rate back: the GS packets of one riding field name 8-bit and 4-bit ones,
+  mostly 64 x 64 and 64 x 32, and ask for no smaller levels (MXL 0). The countdown's black 3, 2, 1 look like the HUD's LCD digits.
 - `build_vita.py` took the first `build/host64-*` by name, an old one if there was one; now the newest.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
