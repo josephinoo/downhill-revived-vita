@@ -1,0 +1,43 @@
+/* A posed or lit object's vertices (GsMeshSkinVertex): the pool as the game sends it, one to three bones a vertex and
+   the light, as overlay B's programs 0000, 0010, 0020 and 0040 leave them, and the colours the loops 1110, 13A0 and
+   1510 make of that (gl_render.c draw_mesh, a GsMeshSkin's numbers). The rest is mesh_v.cg's. */
+void main(float3 position, float4 bone, float2 weight, float3 normal, float3 texcoord, float4 color,
+          uniform float4 wvp[4], uniform float4 box, uniform float4 texmat, uniform float4 place, uniform float4 fog,
+          uniform float4 by, uniform float4 add, uniform float2 look, uniform float4 object[4], uniform float2 shift,
+          uniform float4 light[3], uniform float4 lamp[3], uniform float4 tint, uniform float4 base, uniform float4 shine,
+          uniform float4 bones[112],
+          float4 out vPosition : POSITION, float2 out vTexcoord : TEXCOORD0, float out vFog : TEXCOORD1,
+          float4 out vColor : TEXCOORD2, float out left : CLP0, float out top : CLP1, float out right : CLP2,
+          float out bottom : CLP3, float out front : CLP4)
+{
+    int a = (int)bone.x, b = (int)bone.y, c = (int)bone.z;   /* each its first of four rows: the axes and the place */
+    float third = 1.f - (weight.x + weight.y);
+    float4 x = bones[a], y = bones[a + 1], z = bones[a + 2];
+    int d = (int)bone.w;                                     /* one bone turns the normal */
+    float3 n = bones[d].xyz * normal.x + bones[d + 1].xyz * normal.y + bones[d + 2].xyz * normal.z;
+    float4 p = (x * weight.x + bones[b] * weight.y + bones[c] * third) * position.x +
+               (y * weight.x + bones[b + 1] * weight.y + bones[c + 1] * third) * position.y +
+               (z * weight.x + bones[b + 2] * weight.y + bones[c + 2] * third) * position.z +
+               (bones[a + 3] * weight.x + bones[b + 3] * weight.y + bones[c + 3] * third);
+    float4 l = max(light[0] * n.x + light[1] * n.y + light[2] * n.z, 0.f);
+    float gleam = l.w * l.w;
+    gleam *= gleam; gleam *= gleam;                          /* ^8; the highlight's (lamp[0].w: 1) ^16 */
+    gleam *= lamp[0].w > 0.5f ? gleam : 1.f;
+    float3 lit = lamp[0].xyz * l.x + lamp[1].xyz * l.y + lamp[2].xyz * l.z + lamp[1].www;   /* lamp[1].w: 1 without light */
+    color = clamp(float4(color.rgb * lit, color.a) * tint + shine * gleam + base, 0.f, 1.f);
+
+    float4 q = object[0] * p.x + object[1] * p.y + object[2] * p.z + object[3];
+    texcoord.xy += shift;
+    float w = q.w;
+    float depth = w < fog.w ? q.z : clamp(q.z, 0.f, place.z * w);
+    float4 at = float4(q.xy + place.xy * w, depth * place.w, w);
+    float over = look.y > 0.5f ? 1.f / texcoord.z : 1.f;
+    at *= over;
+    left = at.x - box.x * at.w; top = at.y - box.y * at.w;
+    right = box.z * at.w - at.x; bottom = box.w * at.w - at.y;
+    front = at.w - fog.w * over;
+    vPosition = float4(dot(wvp[0], at), dot(wvp[1], at), dot(wvp[2], at), dot(wvp[3], at));
+    vTexcoord = texcoord.xy * over * texmat.xy + texmat.zw;
+    vFog = clamp(fog.x + fog.y / max(w, fog.w), 0.f, fog.z);
+    vColor = float4(look.x > 0.5f ? color.aaa : color.rgb, color.a) * by + add;
+}

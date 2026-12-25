@@ -69,10 +69,14 @@ static _Thread_local double spin_end, spin_returned;  /* this thread's wait's sp
 static uint32_t position(_Atomic uint32_t *p) { return atomic_load_explicit(p, memory_order_acquire); }
 
 /* An auto-reset event: wakes the sleeper, or makes its next wait return at once. Set only while
-   it is clear, so a burst of packets leaves one wakeup, not one per packet. */
-static void wake(SDL_Semaphore *event)
+   it is clear, so a burst of packets leaves one wakeup, not one per packet. SIGNALLED beside the
+   sleepers' count says it is set: asking the semaphore is a system call (finding 299). */
+#define SIGNALLED 0x80000000u
+static void wake(_Atomic uint32_t *flag, SDL_Semaphore *event)
 {
-    if (!SDL_GetSemaphoreValue(event)) SDL_SignalSemaphore(event);
+    uint32_t sleepers = position(flag);
+    if (!sleepers || (sleepers & SIGNALLED) || (atomic_fetch_or(flag, SIGNALLED) & SIGNALLED)) return;
+    SDL_SignalSemaphore(event);
 }
 
 #include "graphics_timeline.h"
@@ -149,6 +153,7 @@ static void idle_wait(_Atomic uint32_t *p, uint32_t at, _Atomic uint32_t *flag, 
         int64_t park_start = tl_begin();
 #endif
         bool woken = SDL_WaitSemaphoreTimeout(event, timeout);
+        if (woken) atomic_fetch_and(flag, ~SIGNALLED);  /* before the caller looks at *p again */
 #if !defined(GRAPHICS_QUEUE_TEST) || defined(GS_QUEUE_TEST)
         tl_add(TL_EE_PARK + 2 * tl_role, park_start);
 #endif
@@ -297,7 +302,7 @@ static int SDLCALL consume(void *unused)
             worker_end(start);
         }
         atomic_exchange(&consumed, at + packet->bytes);
-        if (position(&waiting)) wake(retired);
+        wake(&waiting, retired);
     }
 }
 
@@ -415,7 +420,7 @@ static void feed_words(int unit, const uint32_t *words, uint32_t count)
         *packet = (Packet){bytes, (unsigned)unit, take, unit == 1 ? GADDR(words) : 0};
         memcpy(packet + 1, words, take * 4);
         atomic_exchange(&written, at + bytes);
-        if (position(&sleeping)) wake(available);
+        wake(&sleeping, available);
         words += take; count -= take;
     }
 }

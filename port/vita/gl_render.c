@@ -47,8 +47,8 @@ typedef struct Corner { float x, y, z, w, u, v, r, g, b, a; } Corner;
 static GLuint program, white, spare_name, spare_frame;
 static uint32_t spare_w, spare_h;
 static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog, u_fog_colour, u_fog_near, u_fog_far;
-/* The meshes' own program (shaders/mesh_*.cg) and its uniforms. */
-static struct { GLuint name; GLint wvp, box, texmat, place, fog, by, add, look, cut, test, fog_colour, object, tint, shift; } mesh;
+/* The meshes' own programs (shaders/mesh_*.cg; skin_v.cg for a posed or lit object) and their uniforms. */
+static struct MeshShader { GLuint name; GLint wvp, box, texmat, place, fog, by, add, look, cut, test, fog_colour, object, tint, shift, light, lamp, base, shine, bones; } mesh, skin;
 static int emulated = 1;       /* until test_read says otherwise: Vita3K, which shows the CPU nothing of what its GPU drew */
 static float projection[16];   /* the target's, as project left it */
 static struct { uint32_t draws, conversions, zreads, alpha, meshes, gpu, bound_self, highlight, no_room; } counts;
@@ -127,10 +127,11 @@ static void timing(void)
     }
     sounded = sound;
     memcpy(idled, idle, sizeof idled);
-    extern unsigned vita_static_counts[4];
-    static unsigned sent[4];
-    if (since) say("vita static: %u batches a picture sent, %u of them unseen; %u kept, emptied %u times", (vita_static_counts[0] - sent[0]) / pictures,
-                   (vita_static_counts[2] - sent[2]) / pictures, vita_static_counts[1], vita_static_counts[3]);
+    extern unsigned vita_static_counts[7];
+    static unsigned sent[7];
+    if (since) say("vita static: %u batches a picture sent, %u of them unseen; %u kept, emptied %u times; %u riders' passes a picture, %u pools kept, %u given up",
+                   (vita_static_counts[0] - sent[0]) / pictures, (vita_static_counts[2] - sent[2]) / pictures, vita_static_counts[1], vita_static_counts[3],
+                   (vita_static_counts[4] - sent[4]) / pictures, vita_static_counts[5], vita_static_counts[6]);
     memcpy(sent, vita_static_counts, sizeof sent);
     extern unsigned vita_block_counts[6];
     static unsigned blocks[6];
@@ -138,6 +139,11 @@ static void timing(void)
                    (vita_block_counts[0] - blocks[0]) / pictures, (vita_block_counts[1] - blocks[1]) / pictures,
                    (vita_block_counts[3] - blocks[3]) / pictures, (vita_block_counts[2] - blocks[2]) / pictures, vita_block_counts[4], vita_block_counts[5]);
     memcpy(blocks, vita_block_counts, sizeof blocks);
+    {   /* DEBUG */
+        extern unsigned vita_block_why[32]; static unsigned was[32]; char line[400]; int at = 0;
+        for (int i = 0; i < 32; i++) { if (vita_block_why[i] != was[i]) at += snprintf(line + at, sizeof line - at, " %d:%u", i, (vita_block_why[i] - was[i]) / pictures); was[i] = vita_block_why[i]; }
+        if (since) say("vita why:%s", at ? line : " none");
+    }
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     since = now;
@@ -236,19 +242,27 @@ static void compile(const char *name, shark_type kind)
     shark_clear_output();
 }
 
-static void make_program(void)
+static void make_mesh_program(struct MeshShader *s, const char *vertex, const char *const *attributes)
 {
-    mesh.name = glCreateProgram();
-    glAttachShader(mesh.name, shader(GL_VERTEX_SHADER, "app0:mesh_v.gxp"));
-    glAttachShader(mesh.name, shader(GL_FRAGMENT_SHADER, "app0:mesh_f.gxp"));
-    glBindAttribLocation(mesh.name, 0, "position"); glBindAttribLocation(mesh.name, 1, "texcoord"); glBindAttribLocation(mesh.name, 2, "color");
-    glLinkProgram(mesh.name);
-    glUseProgram(mesh.name);
-#define AT(field, called) mesh.field = glGetUniformLocation(mesh.name, called)
+    s->name = glCreateProgram();
+    glAttachShader(s->name, shader(GL_VERTEX_SHADER, vertex));
+    glAttachShader(s->name, shader(GL_FRAGMENT_SHADER, "app0:mesh_f.gxp"));
+    for (GLuint i = 0; attributes[i]; i++) glBindAttribLocation(s->name, i, attributes[i]);
+    glLinkProgram(s->name);
+    glUseProgram(s->name);
+#define AT(field, called) s->field = glGetUniformLocation(s->name, called)
     AT(wvp, "wvp"); AT(box, "box"); AT(texmat, "texmat"); AT(place, "place"); AT(fog, "fog"); AT(by, "by"); AT(add, "add"); AT(look, "look"); AT(object, "object"); AT(tint, "tint"); AT(shift, "shift");
+    AT(light, "light"); AT(lamp, "lamp"); AT(base, "base"); AT(shine, "shine"); AT(bones, "bones");
     AT(cut, "alphaCut"); AT(test, "alphaOp"); AT(fog_colour, "fogColor");
 #undef AT
-    glUniform1i(glGetUniformLocation(mesh.name, "tex"), 0);
+    glUniform1i(glGetUniformLocation(s->name, "tex"), 0);
+}
+
+static void make_program(void)
+{
+    static const char *const plain[] = {"position", "texcoord", "color", NULL}, *const posed[] = {"position", "texcoord", "color", "bone", "weight", "normal", NULL};
+    make_mesh_program(&mesh, "app0:mesh_v.gxp", plain);
+    make_mesh_program(&skin, "app0:skin_v.gxp", posed);
     program = glCreateProgram();
     glAttachShader(program, shader(GL_VERTEX_SHADER, "app0:scene_v.gxp"));
     glAttachShader(program, shader(GL_FRAGMENT_SHADER, "app0:scene_f.gxp"));
@@ -310,7 +324,7 @@ static void start(void)
     if (!vglInitExtended(0, SCREEN_W, SCREEN_H, 32 << 20, SCE_GXM_MULTISAMPLE_NONE)) say("vita gl: vglInitExtended said no");
     memory("after");
     if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER);
-        compile("mesh_v", SHARK_VERTEX_SHADER); compile("mesh_f", SHARK_FRAGMENT_SHADER); }
+        compile("mesh_v", SHARK_VERTEX_SHADER); compile("mesh_f", SHARK_FRAGMENT_SHADER); compile("skin_v", SHARK_VERTEX_SHADER); }
     make_program();
     static const uint32_t pixels[64] = {[0 ... 63] = 0xFFFFFFFF};
     glGenTextures(1, &white);
@@ -698,8 +712,18 @@ static void mesh_fog(const DhdrPicture *p, const DhdrCommand *c, const uint32_t 
     glUniform1f(u_fog_near, near_z); glUniform1f(u_fog_far, far_z);
 }
 
+/* The GsMeshSkin of a posed or lit object's command, or NULL. */
+extern GsMeshSkin *vita_skins;   /* mesh_static.inc */
+static const GsMeshSkin *skin_of(const DhdrNativeConstants *k)
+{
+    uint32_t at = 0;
+    if (k->flags & F_STATIC) memcpy(&at, &k->object[22], 4);
+    return at ? &vita_skins[at - 1] : NULL;
+}
+
 /* Vita3K copies a draw's vertices, from the first to the last it names, into a ring that a picture's meshes
-   (each from all over the picture) overrun: garbage. There each command gets vertices of its own. */
+   (each from all over the picture) overrun: garbage. There each command gets vertices of its own; a posed object's
+   lie side by side already. */
 static int raw_apart(const DhdrPicture *p, const uint32_t *indices)
 {
     static uint32_t *place;   /* a picture's or a static vertex: 1 + its place in this command */
@@ -710,6 +734,13 @@ static int raw_apart(const DhdrPicture *p, const uint32_t *indices)
         const DhdrCommand *c = &p->commands[i];
         if (c->kind != DHDR_CMD_DRAW || !(c->constants.flags & F_MESH)) continue;
         const DhdrVertex *from = c->constants.flags & F_STATIC ? vita_static_vertices : p->vertices;
+        if (skin_of(&c->constants)) {
+            uint32_t low = ~0u;
+            for (uint32_t k = c->first; k < c->first + c->count; k++) if (indices[k] < low) low = indices[k];
+            for (uint32_t k = c->first; k < c->first + c->count; k++) raw_indices[ring_now][k] = indices[k] - low;
+            raw_base[i] = low;
+            continue;
+        }
         raw_base[i] = at;
         uint32_t n = 0;
         for (uint32_t k = c->first; k < c->first + c->count; k++) {
@@ -760,24 +791,43 @@ static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], c
     const float fog_colour[4] = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 1};
     float scale[4];
     for (int i = 0; i < 4; i++) scale[i] = by[i] * 255;
-    glUseProgram(mesh.name);
-    glUniform4fv(mesh.wvp, 4, projection); glUniform4fv(mesh.box, 1, box);
-    glUniform4fv(mesh.texmat, 1, uv); glUniform4fv(mesh.place, 1, place); glUniform4fv(mesh.fog, 1, fog);
-    glUniform4fv(mesh.by, 1, scale); glUniform4fv(mesh.add, 1, add);
-    glUniform2f(mesh.look, alpha_colour, (k->flags & F_TEXTURED) != 0);
-    glUniform1f(mesh.test, test[0]); glUniform1f(mesh.cut, test[1]);
-    glUniform4fv(mesh.fog_colour, 1, fog_colour);
+    const GsMeshSkin *posed = skin_of(k);
+    const struct MeshShader *s = posed ? &skin : &mesh;
+    glUseProgram(s->name);
+    glUniform4fv(s->wvp, 4, projection); glUniform4fv(s->box, 1, box);
+    glUniform4fv(s->texmat, 1, uv); glUniform4fv(s->place, 1, place); glUniform4fv(s->fog, 1, fog);
+    glUniform4fv(s->by, 1, scale); glUniform4fv(s->add, 1, add);
+    glUniform2f(s->look, alpha_colour, (k->flags & F_TEXTURED) != 0);
+    glUniform1f(s->test, test[0]); glUniform1f(s->cut, test[1]);
+    glUniform4fv(s->fog_colour, 1, fog_colour);
     static const float as_they_are[22] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
     const float *object = k->flags & F_STATIC ? k->object : as_they_are;
-    glUniform4fv(mesh.object, 4, object); glUniform4fv(mesh.tint, 1, object + 16); glUniform2fv(mesh.shift, 1, object + 20);
+    glUniform4fv(s->object, 4, object); glUniform4fv(s->tint, 1, posed ? posed->tint : object + 16); glUniform2fv(s->shift, 1, object + 20);
     if (!(k->flags & F_TWO_SIDED)) { glEnable(GL_CULL_FACE); glCullFace(GL_FRONT); }
-    glBindBuffer(GL_ARRAY_BUFFER, k->flags & F_STATIC && !emulated ? static_buffer : raw[ring_now]);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, raw_index[ring_now]);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(DhdrVertex), (const void *)(base * sizeof(DhdrVertex) + offsetof(DhdrVertex, x)));
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(DhdrVertex), (const void *)(base * sizeof(DhdrVertex) + offsetof(DhdrVertex, t)));
-    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(DhdrVertex), (const void *)(base * sizeof(DhdrVertex) + offsetof(DhdrVertex, rgba)));
+#define FROM(vertex, field) sizeof(vertex), (const void *)(base * sizeof(vertex) + offsetof(vertex, field))
+    if (posed) {
+        glUniform4fv(s->light, 3, posed->light[0]); glUniform4fv(s->lamp, 3, posed->lamp[0]);
+        glUniform4fv(s->base, 1, posed->base); glUniform4fv(s->shine, 1, posed->shine);
+        glUniform4fv(s->bones, posed->rows, posed->bones[0]);
+        glBindBuffer(GL_ARRAY_BUFFER, static_buffer);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, x));
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, u));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, FROM(GsMeshSkinVertex, rgba));
+        glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, FROM(GsMeshSkinVertex, bone));
+        glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, weight));
+        glVertexAttribPointer(5, 4, GL_SHORT, GL_FALSE, FROM(GsMeshSkinVertex, normal));
+        for (GLuint i = 3; i < 6; i++) glEnableVertexAttribArray(i);
+    } else {
+        glBindBuffer(GL_ARRAY_BUFFER, k->flags & F_STATIC && !emulated ? static_buffer : raw[ring_now]);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, FROM(DhdrVertex, x));
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, FROM(DhdrVertex, t));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, FROM(DhdrVertex, rgba));
+    }
+#undef FROM
     glDrawElements(GL_TRIANGLES, c->count, GL_UNSIGNED_INT, (const void *)(uintptr_t)(c->first * 4));
     if (!(k->flags & F_TWO_SIDED)) glDisable(GL_CULL_FACE);
+    if (posed) for (GLuint i = 3; i < 6; i++) glDisableVertexAttribArray(i);
     glUseProgram(program);
     spent[5] += now_us() - began;
 }

@@ -80,7 +80,7 @@ typedef struct {
     float mesh_clip[4];
     float mesh_fog[4];
 #ifdef __vita__
-    float object[22];                  /* GS_MESH_STATIC: a GsMeshObject's matrix, tint and shift */
+    float object[23];                  /* GS_MESH_STATIC: a GsMeshObject's matrix, tint, shift and skin */
 #endif
 } NativeConstants;
 enum { NATIVE_MESH = 4096, NATIVE_MESH_TWO_SIDED = 8192 };   /* constants.flags: a mesh draw (render.rs picks its
@@ -102,6 +102,8 @@ typedef struct {
     unsigned page, bw, wide, depth;    /* wide: 16-bit pixel layout (64x64 pages) */
     unsigned zpsm;                     /* depth: the Z format it was last drawn with */
     volatile long extent[2];           /* pixels claimed so far (GS worker; only grows) */
+    uint64_t claim_state;              /* native_owner_state at its last claim (native_claim), */
+    unsigned claim_psm; int claim[4];  /* and that claim's format and pixels (inclusive) */
     unsigned scale, size[2];           /* render thread: its resolution scale; texture size (scaled pixels) */
     NATIVE_SURFACE_GPU                 /* texture; srv: the view draws sample */
 } NativeSurface;
@@ -269,6 +271,7 @@ typedef struct Native {
     volatile long surface_count;
     int16_t owner[512];
     uint32_t owner_writes[512];
+    uint64_t owner_changes;          /* counts the pages that changed hands, and the fields */
     uint64_t upload_epoch, alpha_epoch[512];
     unsigned alpha_command[512];
     uint16_t color_pixel[2048];       /* GS word within a page -> row-major colour pixel */
@@ -591,10 +594,22 @@ static void native_import_page(Native *n, Gs *g, int surface, unsigned page)
     n->stats.imports++;
 }
 
+/* Stands still while every page keeps its owner (native_owner): both counts only grow. */
+static uint64_t native_owner_state(const Native *n, const Gs *g) { return n->owner_changes + g->pixels_written; }
+
+/* Whether the surface's last claim holds the rectangle and still stands. The draws of a picture
+   claim the same scissor hundreds of times. */
+static int native_claimed(const Native *n, const Gs *g, const NativeSurface *s, unsigned psm, int x0, int y0, int x1, int y1)
+{
+    return s->claim_state == native_owner_state(n, g) && s->claim_psm == psm && x0 >= s->claim[0] && y0 >= s->claim[1] &&
+           x1 <= s->claim[2] && y1 <= s->claim[3];
+}
+
 /* Makes the surface own every page of a rectangle, importing the colour pages it did not own. */
 static void native_claim(Native *n, Gs *g, int surface, unsigned psm, int x0, int y0, int x1, int y1)
 {
     NativeSurface *s = &n->surfaces[surface];
+    if (native_claimed(n, g, s, psm, x0, y0, x1, y1)) return;
     uint32_t pages[16] = {0};
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
@@ -609,10 +624,13 @@ static void native_claim(Native *n, Gs *g, int surface, unsigned psm, int x0, in
             unsigned page = word * 32 + native_bit_first(bits);
             if (native_owner(n, g, page) == surface) continue;
             if (!s->depth) native_import_page(n, g, surface, page);
+            n->owner_changes++;
             n->owner[page] = (int16_t)surface;
             n->owner_writes[page] = g->page_writes[page];
             if (!s->depth && !s->wide) { n->top_owner[page] = (int16_t)surface; n->top_writes[page] = g->page_writes[page]; }
         }
+    s->claim_state = native_owner_state(n, g); s->claim_psm = psm;
+    s->claim[0] = x0; s->claim[1] = y0; s->claim[2] = x1; s->claim[3] = y1;
 }
 
 /* ---- textures ---- */
@@ -1260,21 +1278,24 @@ static void native_close(Native *n, Gs *g)
     if (!n->current_valid) return;
     n->current_valid = 0;
     unsigned draws = 1 + n->passes, at = f->command_count - draws;
-    NativeCommand saved[2];
-    memcpy(saved, &f->commands[at], draws * sizeof *saved);
-    unsigned count = native_next(n, f) - saved[0].first;
+    NativeCommand *c = &f->commands[at];
+    unsigned count = native_next(n, f) - c->first;
     if (!count) { f->command_count = at; return; }
-    saved[0].count = saved[draws - 1].count = count;
-    const NativeRect *s = &saved[0].scissor;
+    c[0].count = c[draws - 1].count = count;
+    const NativeRect *s = &c->scissor;
     int x0 = n->box[0] > s->left ? n->box[0] : s->left, y0 = n->box[1] > s->top ? n->box[1] : s->top;
     int x1 = n->box[2] < s->right - 1 ? n->box[2] : s->right - 1, y1 = n->box[3] < s->bottom - 1 ? n->box[3] : s->bottom - 1;
-    f->command_count = at;
-    native_claim(n, g, saved[0].target, n->target_psm, x0, y0, x1, y1);
-    if (saved[0].depth >= 0) native_claim(n, g, saved[0].depth, n->depth_psm, x0, y0, x1, y1);
-    NativeCommand *c = native_command(n);
-    *c = saved[0];
-    if (draws == 2) { c = native_command(n); *c = saved[1]; }
-    if (n->usage) native_note_usage(n, &saved[0]);
+    const int target = c->target, depth = c->depth;
+    if (!native_claimed(n, g, &n->surfaces[target], n->target_psm, x0, y0, x1, y1) ||
+        (depth >= 0 && !native_claimed(n, g, &n->surfaces[depth], n->depth_psm, x0, y0, x1, y1))) {
+        NativeCommand saved[2] PS2_NO_AUTO_INIT;   /* as many as are read */
+        memcpy(saved, c, draws * sizeof *saved);
+        f->command_count = at;
+        native_claim(n, g, target, n->target_psm, x0, y0, x1, y1);
+        if (depth >= 0) native_claim(n, g, depth, n->depth_psm, x0, y0, x1, y1);
+        for (unsigned i = 0; i < draws; i++) *native_command(n) = saved[i];
+    }
+    if (n->usage) native_note_usage(n, &f->commands[f->command_count - draws]);
 }
 
 static void native_set(NativeVertex *o, const GsVertex *v, const GsVertex *colour, const Native *n,
@@ -3391,6 +3412,7 @@ void gs_native_vsync_handed(Gs *g, unsigned *width, unsigned *height, int resize
     f->output_aspect = output_aspect;
     f->card_2d = card_2d;
     f->field = ++n->field;
+    n->owner_changes++;   /* the browser may take pages back between fields (native_rescale) */
     if (n->texpack) texpack_field(n->field);
     f->time = host_wall_seconds();
     f->due = due, f->began = began, f->handed = handed;
@@ -3662,6 +3684,7 @@ static Native *native_create(NativeExact *exact)
     n->indexed = !n->interp && !(indexed && atoi(indexed) == 0);
     n->logs[1].state_version = UINT64_MAX;
     for (unsigned i = 0; i < 512; i++) n->owner[i] = n->top_owner[i] = -1;
+    n->owner_changes = 1;   /* a new surface has claimed nothing */
     /* DHD_SCALE (dhd.ini "scale"): 1 to NATIVE_SCALE_MAX (default 2), 1.25, 1.5 or 1.75 (finding
        287), or "window" for the smallest
        scale whose picture is as tall as the window. Upscaling draws only the pictures; the exact

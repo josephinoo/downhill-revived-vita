@@ -42,7 +42,7 @@ print(best.1)
 '''
 
 
-def set_up():
+def set_up(own=()):
     if not FS.exists():
         partial = HOME / 'fs.partial'
         shutil.rmtree(partial, ignore_errors=True)
@@ -56,7 +56,7 @@ def set_up():
             subprocess.run(['cp', '-Rc', user, partial / 'ux0/user'], check=True)
         partial.rename(FS)
     settings = (INSTALLED / 'config.yml').read_text()
-    for name, value in (('pref-path', FS), ('check-for-updates-mode', 0), ('discord-rich-presence', 'false')):
+    for name, value in (('pref-path', FS), ('check-for-updates-mode', 0), ('discord-rich-presence', 'false'), *own):
         settings = re.sub(r'(?m)^%s:.*$' % name, lambda m: '%s: %s' % (name, value), settings)
     (HOME / 'config.yml').write_text(settings)
 
@@ -105,6 +105,8 @@ def main():
     p.add_argument('--after', type=float, default=1, help='seconds from ready to the picture')
     p.add_argument('--data', type=Path, action='append', default=[], help='a file to copy into ux0:data/downhill (NAME=PATH renames)')
     p.add_argument('--env', action='append', default=[], help='DHD_NAME=value for the game (its ux0:data/downhill/vita.txt)')
+    p.add_argument('--set', action='append', default=[], help="NAME=value of the emulator's config.yml for this run "
+                   "(disable-surface-sync=false: the game's own pictures, DHD_VITA_LOOK, are black without it)")
     p.add_argument('--shots', type=int, default=1, help='pictures, spread over --after seconds (screen-N.png; the last is screen.png)')
     p.add_argument('--out', type=Path, default=Path('build/vita/run'))
     a = p.parse_args()
@@ -114,7 +116,7 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     out = a.out.resolve()
     tool = window_tool(out)  # before the emulator: a failure here leaves nothing running
-    set_up()
+    set_up([item.split('=', 1) for item in a.set])
     title = install(a.vpk)
     log = FS / 'ux0/data/downhill' / a.log
     log.unlink(missing_ok=True)

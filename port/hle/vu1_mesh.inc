@@ -1082,12 +1082,17 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
     for (unsigned p = 0; p < MESH_PROGRAMS; p++)
         if (vu1.vi[13] == mesh_programs[p].vi13 && (mesh.enabled >> p & 1)) mesh.object = (int)p;
     if (mesh.object < 0 || !mesh_overlay_b()) return mesh.object = -1, 0;
+#ifdef __vita__
+    const int pass_ran = !mesh_posed;   /* else the shader does it and the pool stays as it came (mesh_static.inc) */
+#else
+    enum { pass_ran = 1 };
+#endif
     /* 0590 (after the skinning pass): its JR's delay slot stores the pass's last vertex (SQ vf20,
        -2(vi8)); the VU repeats it in shadow mode */
-    if (addr == 0x0590) memcpy(vu1.vu0_mem[(vu1.vi[8] - 2) & 1023].f, vu1.vf[20].f, 16);
+    if (addr == 0x0590 && pass_ran) memcpy(vu1.vu0_mem[(vu1.vi[8] - 2) & 1023].f, vu1.vf[20].f, 16);
     /* 06E0 (after program 0000's pool pass, 05A0): its delay slot stores the pass's last entry (SQ vf25,
        190(vi8)); 3258 (after 30A0's setup, 3190) has none (finding 264) */
-    if (addr == 0x06E0) memcpy(vu1.vu0_mem[(vu1.vi[8] + 190) & 1023].f, vu1.vf[25].f, 16);
+    if (addr == 0x06E0 && pass_ran) memcpy(vu1.vu0_mem[(vu1.vi[8] + 190) & 1023].f, vu1.vf[25].f, 16);
     float parity = vu1.vf[6].f[0];
     /* The item's maths is the loop's, so it rounds as the VU does (toward zero, FTZ/DAZ; as
        ps2_vu1_run sets it): the positions it makes are then the VU's own bits (finding 249). */
@@ -1102,7 +1107,7 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
     mesh.strip = vu1.vu0_mem[at].w[0] & 0x7FFF;
     mesh.check_base = at; mesh.check_parity = vu1.vu0_mem[at].w[3] & 0x8000 ? 1.0f : -1.0f;
 #ifdef __vita__
-    if (mesh_static_send()) return *packet = NULL, 1;
+    if (mesh_static_send(addr)) return *packet = NULL, 1;
 #endif
     MeshInput in = {.vf = vu1.vf, .memory = vu1.vu0_mem, .base = at, .object = mesh.object, .packet = mesh.packet,
                     .stored = mesh.words_stored, .join = mesh.join, .count = &mesh.count[mesh.object]};

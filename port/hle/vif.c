@@ -533,7 +533,7 @@ static void capture_representative(unsigned addr, unsigned top, unsigned itop)
 
 #if defined(__vita__) && !defined(DHD_VIF0_ONLY)
 static int block_quiet;                /* ../vita/mesh_blocks.inc */
-static void blocks_before(uint32_t addr, int mscnt);
+static void blocks_before(uint32_t addr, int mscnt, int posed);
 static void block_ran(const Vif *v);
 static void block_refuse(void);
 static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num);
@@ -558,7 +558,8 @@ static void run_micro(Vif *v, uint32_t addr)
     v->tops = (v->base + (v->dbf ? v->offset : 0)) & 1023;
 #ifdef __vita__
     if (block_quiet) return;
-    blocks_before(addr, (v->code >> 24 & 0x7f) == MSCNT);
+    const int posed = mesh_pose_pass(addr, (v->code >> 24 & 0x7f) == MSCNT);
+    blocks_before(addr, (v->code >> 24 & 0x7f) == MSCNT, posed);
     mesh_static_last = NULL;
 #endif
     *(uint32_t *)GUEST(0x10003C00) = v->dbf << 7;
@@ -605,6 +606,11 @@ static void run_micro(Vif *v, uint32_t addr)
     uint32_t *mesh_packet = NULL;
     double mesh_start = profile_start && mesh.state == MESH_ON ? host_wall_seconds() : 0;
     int mesh_batch = 0;
+#ifdef __vita__
+    if (posed) {
+        /* a rider's or a bike's pass: the shader does it (mesh_static.inc) */
+    } else
+#endif
     if (packet_program(addr, (v->code >> 24 & 0x7f) == MSCNT, v->top, v->itop, traced)) {
         /* 0030/0050: the EE's packet kicked in C, every renderer (vu1_mesh.inc) */
     } else if ((mesh_batch = mesh_before(addr, (v->code >> 24 & 0x7f) == MSCNT, &mesh_packet)) == 1) {   /* Native VU: live */

@@ -1,14 +1,15 @@
 /* The Vita's repeated VIF1 blocks (finding 299), included by port/hle/vif.c: in a race nine words of ten sent to VIF1
    are blocks that came before, word for word. One whose batches are all kept meshes (mesh_static.inc) and use only
    what the block itself unpacks is recorded; from then on its batches are sent and nothing is unpacked but the few
-   constants (matrix, texture registers) that the loops' setups and the batches' headers read. What else it would
+   constants (matrix, texture registers) that the loops' setups and the batches' headers read. A rider's block has its
+   pass too: the pose is kept with it (mesh_static.inc) and its bones come in a transfer of their own. What else it would
    have left in VU1's memory is owed: made from the game's copy of the block when a program that may read it runs.
    DHD_VITA_BLOCKS=0: off; 2: unpacks all the same and compares every batch's key. */
 enum { BLOCK_SETS = 2048, BLOCK_WAYS = 8, BLOCK_KEPT = 8192, BLOCK_RUNS = 49152, BLOCK_LOWS = 49152, BLOCK_LEAST = 64, BLOCK_OWED = 16, BLOCK_AGAIN = 64,
        BLOCK_LOW = 181, BLOCK_HIGH = 996 };   /* the pool and the batches: no setup program reads there */
 typedef struct { uint32_t written[32]; Vif start, end; uint32_t run, runs; } BlockKept;
-typedef struct { uint32_t hash[2], words; uint16_t kept; uint8_t state; } Block;   /* 0 free, 1 seen, 2 kept, 3 not (kept: times seen since) */
-typedef struct { uint32_t at; uint16_t base; uint32_t header[4], low, lows; MeshStatic *batch; } BlockRun;   /* no batch: a setup, or the end */
+typedef struct { uint32_t hash[2], words; uint16_t kept; uint8_t state, why; } Block;   /* 0 free, 1 seen, 2 kept, 3 not (kept: times seen since) */
+typedef struct { uint32_t at; uint16_t base; uint32_t header[4], low, lows; MeshStatic *batch; MeshPose *pose; } BlockRun;   /* no batch: a setup, a pass (pose), or the end */
 typedef struct { uint32_t at, w[4]; } BlockLow;
 static Block *blocks;
 static BlockKept *block_kept;
@@ -18,14 +19,18 @@ static uint32_t block_kept_count, block_run_count, block_low_count;
 static struct { const uint32_t *words; uint32_t n, hash[2], need[32]; Vif start; } owed[BLOCK_OWED];
 static unsigned owed_count;
 static uint32_t owed_any[32];           /* every owed[].need together */
-static struct { int on, ok; const uint32_t *words; uint32_t at, run, low, fresh[32]; uint8_t fields[1024]; } block_record;
+static struct { int on, ok; const uint32_t *words; uint32_t at, run, low, fresh[32]; uint8_t fields[1024]; MeshPose *pose; } block_record;
 static struct { const uint32_t *words; uint32_t at; const Vif *start; Vif after; int broken; } block_play;
 uint32_t vif_block_source;              /* graphics_queue.c: the guest address of the words, 0 when not known */
 unsigned vita_block_counts[6];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys */
 
 static void vif_words(Vif *v, const uint32_t *words, uint32_t n);
 
-static void block_refuse(void) { block_record.ok = 0; }   /* a program or GS data in the block */
+static uint8_t block_why;
+unsigned vita_block_why[32];
+static struct { uint32_t words, count, prog; } why_prog[32][8];
+#define WHY(n) (block_record.ok ? (void)(block_why = (n)) : (void)0, block_record.ok = 0)
+static void block_refuse(void) { WHY(1); }   /* a program or GS data in the block */
 
 static void block_hash(const uint32_t *words, uint32_t n, uint32_t out[2])
 {
@@ -78,6 +83,12 @@ static void blocks_settle(void)
 }
 
 static int block_owes(unsigned q) { return owed_any[(q & 1023) / 32] >> (q & 31) & 1; }
+static int block_owes_any(unsigned first, unsigned count)
+{
+    int owes = 0;
+    if (owed_count) for (unsigned q = first; q < first + count; q++) owes |= block_owes(q);
+    return owes;
+}
 
 /* Whether the program is a batch of a prelit loop that reads nothing of what is owed: its strip and pool entries came
    by themselves. mesh_static.inc and mesh_build read no more; run_micro settles before a VU run. */
@@ -101,7 +112,7 @@ static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num)
 {
     if (block_quiet || (!block_record.on && !owed_count)) return;
     const int masked = cmd >> 4 & 1;
-    if (v->mode || v->wl > v->cl || !v->wl) { block_record.ok = 0; blocks_settle(); return; }
+    if (v->mode || v->wl > v->cl || !v->wl) { WHY(2); blocks_settle(); return; }
     for (uint32_t k = 0; k < num; k++) {
         const uint32_t cycle = k % v->wl, q = (v->addr + k / v->wl * v->cl + cycle) & 1023, bit = 1u << q % 32;
         unsigned fields = 15;
@@ -123,12 +134,12 @@ static BlockRun *block_next(uint32_t at)
 {
     const ps2_q128 *m = (const ps2_q128 *)data_mem(1);
     if (block_run_count + block_record.run >= BLOCK_RUNS || block_low_count + block_record.low + 256 > BLOCK_LOWS) {
-        block_record.ok = 0; return NULL;
+        WHY(3); return NULL;
     }
     BlockRun *r = &block_runs[block_run_count + block_record.run++];
     *r = (BlockRun){.at = at, .low = block_low_count + block_record.low};
     for (unsigned q = 0; q < 1024; q++) if (block_record.fresh[q / 32] >> q % 32 & 1) {
-        if (block_record.fields[q] != 15 || r->lows == 256) { block_record.ok = 0; return NULL; }
+        if (block_record.fields[q] != 15 || r->lows == 256) { WHY(4); return NULL; }
         BlockLow *l = &block_lows[r->low + r->lows++];
         l->at = q; memcpy(l->w, m[q].w, 16);
     }
@@ -137,19 +148,20 @@ static BlockRun *block_next(uint32_t at)
     return r;
 }
 
-/* The five prelit loops' setups: they read below the pool only. */
+/* The setups of the five prelit loops, the two lit ones and the highlight: they read below the pool only. */
 static int block_setup(uint32_t addr, int mscnt)
 {
-    return !mscnt && mesh_overlay_b() && (addr == 0x78 || addr == 0x1638 || addr == 0x7F0 || addr == 0x6F0 || addr == 0x17E0);
+    return !mscnt && mesh_overlay_b() && (addr == 0x78 || addr == 0x1638 || addr == 0x7F0 || addr == 0x6F0 || addr == 0x17E0 ||
+                                          addr == 0x1050 || addr == 0x12F0 || addr == 0x1430);
 }
 
-/* Before a program that is not one of a sent block's batches. */
-static void blocks_before(uint32_t addr, int mscnt)
+/* Before a program that is not one of a sent block's batches; posed: a pass that the shader does. */
+static void blocks_before(uint32_t addr, int mscnt, int posed)
 {
     if (block_batch) return;
-    const int setup = block_setup(addr, mscnt);
+    const int setup = posed || block_setup(addr, mscnt);
     if (block_record.on && block_record.ok) {
-        if (!mscnt && !setup) block_record.ok = 0;
+        if (!mscnt && !setup) WHY(5);
         else block_next(block_record.at);
     }
     if (owed_count && !setup && !block_apart(addr, mscnt)) blocks_settle();
@@ -164,6 +176,17 @@ static void block_break(void)
     block_play.broken = 1;
 }
 
+/* Whether the block being recorded brought the pose's whole pool, and none of its bones: those it cannot keep. */
+static int block_pool(const MeshPose *p)
+{
+    const unsigned need = p->kind ? 15 : 7;
+    int own = block_record.fields[180] == 15;
+    for (unsigned k = 0; k < p->entries; k++)
+        own &= (block_record.fields[181 + k] & need) == need && (block_record.fields[373 + k] & 7) == 7;
+    for (unsigned i = 0; i < 4u * p->bones; i++) own &= !block_record.fields[856 + 4 * p->from[i / 4] + i % 4];
+    return own;
+}
+
 /* After a program, while its block is recorded. */
 static void block_ran(const Vif *v)
 {
@@ -171,13 +194,20 @@ static void block_ran(const Vif *v)
     MeshStatic *e = mesh_static_last;
     const ps2_q128 *m = (const ps2_q128 *)data_mem(1);
     const unsigned base = mesh_static_base, n = e ? m[base].w[0] & 0x7FFF : 0;
-    if ((v->code >> 24 & 0x7F) != MSCNT) return;   /* a setup */
-    if (!e) { block_record.ok = 0; return; }
-    for (unsigned q = base; q < base + 1 + 3 * n; q++) if (block_record.fields[q & 1023] != 15) block_record.ok = 0;
-    for (unsigned k = 0; k < n; k++)
-        if ((block_record.fields[(181 + (m[base + 1 + 3 * k].w[3] & 0xFFFF)) & 1023] & 7) != 7) block_record.ok = 0;
-    if ((m[base].w[3] & 0x7FFF) + 151 >= BLOCK_LOW) block_record.ok = 0;
+    const int batch = (v->code >> 24 & 0x7F) == MSCNT;
+    MeshPose *pose = !batch || (mesh.object >= 0 && mesh_programs[mesh.object].colour >= MESH_COLOUR_LIT_D5) ? mesh_posed : NULL;
     BlockRun *r = &block_runs[block_run_count + block_record.run - 1];
+    if (pose && pose != block_record.pose) {   /* its pass, or a highlight's first batch */
+        if (!block_pool(pose)) { WHY(6); return; }
+        block_record.pose = pose;
+    }
+    r->pose = pose;
+    if (!batch) return;   /* a setup or a pass */
+    if (!e) { WHY(7); return; }
+    for (unsigned q = base; q < base + 1 + 3 * n; q++) if (block_record.fields[q & 1023] != 15) WHY(8);
+    if (!pose) for (unsigned k = 0; k < n; k++)
+        if ((block_record.fields[(181 + (m[base + 1 + 3 * k].w[3] & 0xFFFF)) & 1023] & 7) != 7) WHY(9);
+    if ((m[base].w[3] & 0x7FFF) + 151 >= BLOCK_LOW) WHY(10);
     r->base = (uint16_t)base; r->batch = e;
     memcpy(r->header, m[base].w, 16);
 }
@@ -220,10 +250,12 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
         static unsigned turn;
         for (unsigned i = 0; i < BLOCK_WAYS && !b; i++) if (!set[i].state) b = &set[i];
         if (!b) b = &set[turn++ % BLOCK_WAYS];
-        *b = (Block){{hash[0], hash[1]}, n, 0, 1};
+        *b = (Block){{hash[0], hash[1]}, n, 0, 1, 0};
+        vita_block_why[0] += n;
         return 0;
     }
     if (b->state == 3) {   /* another try now and then: the first ones may all have come before its meshes were kept */
+        vita_block_why[b->why] += n;
         if (++b->kept < BLOCK_AGAIN) return 0;
         b->state = 1; b->kept = 3;
     }
@@ -233,13 +265,17 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
         const Vif start = *v;
         const unsigned generation = vita_static_counts[3];
         block_record.on = block_record.ok = 1; block_record.words = words; block_record.run = block_record.low = 0;
+        block_record.pose = NULL;
         memset(block_record.fresh, 0, sizeof block_record.fresh);
         memset(block_record.fields, 0, sizeof block_record.fields);
         vif_words(v, words, n);
         if (block_record.ok) block_next(n);
         block_record.on = 0;
-        if (v->itop != start.itop || v->base != start.base || v->offset != start.offset) block_record.ok = 0;
+        if (v->itop != start.itop || v->base != start.base || v->offset != start.offset) WHY(11);
         if (generation != vita_static_counts[3]) return 1;
+        if (block_record.ok && block_record.run < 2) block_why = 30;
+        if (block_record.ok && v->need) block_why = 31;
+        b->why = block_why; if (!block_record.ok) vita_block_why[29] += n;
         if (!block_record.ok || block_record.run < 2 || v->need) {
             if (b->state == 2 || ++b->kept >= 4) { b->state = 3; b->kept = 0; }
             return 1;
@@ -263,24 +299,24 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
         if (r->at == n) break;
         block_play.at = r->at;
         v->code = words[r->at];
-        if (!r->batch) {
-            v->tpc = v->code & 0xFFFF;
-            graphics_provenance.program = v->tpc * 8u;
-            run_micro(v, v->tpc * 8u);
-            continue;
-        }
-        if (on == 2) {   /* the comparison: the memory made, the key taken from it */
+        if (on == 2 && (r->batch || r->pose)) {   /* the comparison: the memory made, the keys taken from it */
             block_break();
             uint32_t key[4]; unsigned entries;
-            const int comparable = (vu1.vi[2] & 1023) == r->base;
-            mesh_static_key(m, vu1.vi[2] & 1023, m[vu1.vi[2] & 1023].w[0] & 0x7FFF, key, &entries);
+            const int comparable = r->batch && (vu1.vi[2] & 1023) == r->base;
+            if (r->pose && mesh_pose_find(m, r->pose->kind) != r->pose) vita_block_counts[5]++;
+            if (comparable) mesh_static_key(m, vu1.vi[2] & 1023, m[vu1.vi[2] & 1023].w[0] & 0x7FFF, r->pose, key, &entries);
             if (comparable && memcmp(key, r->batch->key, sizeof key)) vita_block_counts[5]++;
             block_play.broken = 0;
         }
-        if ((vu1.vi[2] & 1023) != r->base) block_break();
-        else { memcpy(m[r->base].w, r->header, 16); block_batch = r->batch; }
+        if (r->pose && r->pose->state != 1) block_break();   /* the VU's since it was kept */
+        else block_pose = r->pose;
+        if (!r->batch) {
+            v->tpc = v->code & 0xFFFF;
+            graphics_provenance.program = v->tpc * 8u;
+        } else if ((vu1.vi[2] & 1023) != r->base) block_break();
+        else { memcpy(m[r->base].w, r->header, 16); block_batch = block_play.broken ? NULL : r->batch; }
         run_micro(v, v->tpc * 8u);
-        block_batch = NULL;
+        block_batch = NULL; block_pose = NULL;
         if (block_play.broken) {   /* the rest as it comes */
             const uint32_t tpc = v->tpc;
             *v = block_play.after; v->tpc = tpc;

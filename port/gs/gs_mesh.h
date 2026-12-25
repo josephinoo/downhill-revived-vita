@@ -52,9 +52,26 @@ typedef struct {
 typedef struct {
     float matrix[16];              /* the loop's (vf1..vf4), column by column */
     float tint[4], shift[2];       /* the colour's scale, the texture's offset */
+    uint32_t skin;                 /* 0, or 1 + its GsMeshSkin's place in vita_skins: a posed or lit object */
     uint32_t vertex, index;        /* its first in vita_static_vertices, vita_static_indices */
 } GsMeshObject;
 enum { VITA_STATIC_VERTICES = 393216 };   /* 12 MiB */
+/* A posed or lit object (a rider, a bike): its vertices as the pool and the strip give them, in the same memory... */
+typedef struct {
+    float x, y, z;
+    uint8_t bone[4];               /* each of the vertex's three, and the normal's: its first row in GsMeshSkin.bones */
+    float weight[2];               /* the first two's; the third has what is left of 1 */
+    int16_t normal[4];
+    float u, v, uz;
+    uint32_t rgba;
+} GsMeshSkinVertex;
+/* ...and what shaders/skin_v.cg does to them, once an object. */
+enum { GS_MESH_BONES = 28, VITA_SKINS = 1024 };   /* (a rider's skeleton has 27; a race's picture up to 170 objects) */
+typedef struct {
+    float light[3][4], lamp[3][4], tint[4], base[4], shine[4];
+    float bones[GS_MESH_BONES * 4][4];
+    uint32_t rows;                 /* of bones in use */
+} GsMeshSkin;
 
 /* The setting (REVIVED SETTINGS' Native VU, dhd.ini native_vu, DHD_NATIVE_VU1; finding 194) as one
    word: the translated loops, a bit each in vu1_mesh.inc's mesh_programs order (GS_MESH_LOOP_NAMES),

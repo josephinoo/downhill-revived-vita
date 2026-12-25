@@ -32,7 +32,7 @@ def pack(tools):
     for command in (["vita-elf-create", "game.elf", "game.velf"], ["vita-make-fself", "-c", "game.velf", "eboot.bin"],
                     ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "Downhill Revived", "param.sfo"],
                     ["vita-pack-vpk", "-s", "param.sfo", "-b", "eboot.bin",
-                     *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
+                     *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "skin_v.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
                      # the LiveArea: made from port/res/icon.png; the console takes only 8-bit indexed PNGs
                      *(a for s in sorted((ROOT / "port/vita/sce_sys").rglob("*.*")) if s.suffix in (".png", ".xml")
                        for a in ("-a", f"{own_picture(s)}={s.relative_to(ROOT / 'port/vita').as_posix()}")), "game.vpk"]):

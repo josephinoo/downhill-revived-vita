@@ -2,8 +2,8 @@
    the strip and the pool it had in the last one, under another matrix. The second time one comes its vertices are
    kept in GPU memory, as the pool and the strip give them; from then on the queue gets a GsMeshObject, the batch's
    box says whether it is seen, and the shader does the loop's maths, the cut at the near bound too (DHD_VITA_NEAR=0:
-   mesh_build's). The lit, highlighted and environment loops and a batch that changes every picture stay with
-   mesh_build. */
+   mesh_build's). The lit loops and the highlight go with their passes, below (MeshPose). The environment loops and a
+   batch that changes every picture stay with mesh_build. */
 enum { STATIC_SETS = 1024, STATIC_WAYS = 16, STATIC_INDICES = 1 << 20 };
 typedef struct {
     uint32_t key[4];
@@ -13,13 +13,16 @@ typedef struct {
     float centre[3], half[3];
 } MeshStatic;
 static MeshStatic *mesh_statics;
+
+unsigned vita_static_counts[7];            /* sent, kept, unseen, times emptied; poses sent, kept, given up: gl_render.c's log */
+
+#include "mesh_pose.inc"
 extern GsMeshVertex *vita_static_vertices;   /* gl_render.c, once it has them */
 uint16_t *vita_static_indices;
-unsigned vita_static_counts[4];            /* sent, kept, unseen, times emptied: gl_render.c's log */
 
 /* The batch's strip and pool entries in four words, whichever of the five prelit loops draws it: the game changes the
-   loop with the object's place and light. The pool entries it names, in *entries. */
-static void mesh_static_key(const ps2_q128 *m, unsigned base, unsigned n, uint32_t key[4], unsigned *entries)
+   loop with the object's place and light. A posed batch: its strip and its pose. The pool entries it names, in *entries. */
+static void mesh_static_key(const ps2_q128 *m, unsigned base, unsigned n, const MeshPose *pose, uint32_t key[4], unsigned *entries)
 {
     const uint32x4_t index = {0, 0, 0, 0xFFFF}, place = {~0u, ~0u, ~0u, 0}, by = vdupq_n_u32(0x01000193u);
     uint32x4_t a = {n, 0, m[base].w[3] & 0x8000, 1}, b = vdupq_n_u32(2), c = vdupq_n_u32(3), most = vdupq_n_u32(0);
@@ -30,7 +33,8 @@ static void mesh_static_key(const ps2_q128 *m, unsigned base, unsigned n, uint32
         a = vmlaq_u32(at, a, by); b = vmlaq_u32(vld1q_u32(r + 4), b, by); c = vmlaq_u32(vld1q_u32(r + 8), c, by);
     }
     *entries = vgetq_lane_u32(most, 3) + 1;
-    for (unsigned k = 0; k < *entries && 181 + k < 1024; k++) {
+    if (pose) a = veorq_u32(vmlaq_u32(vld1q_u32(pose->key), a, by), vdupq_n_u32(pose->kind + 1));
+    else for (unsigned k = 0; k < *entries && 181 + k < 1024; k++) {
         /* a different start for each of three chains, so the adds do not wait for each other */
         const uint32x4_t p = vandq_u32(vld1q_u32(m[181 + k].w), place);
         const uint32x4_t next = vmlaq_u32(p, a, by);
@@ -42,19 +46,32 @@ static void mesh_static_key(const ps2_q128 *m, unsigned base, unsigned n, uint32
     vst1q_u32(key, a);
 }
 
-/* A batch's vertices, triangles and box into e; 0 for a form the shader does not have. */
-static int mesh_static_keep(MeshStatic *e, const ps2_q128 *m, unsigned base, unsigned n)
+static uint32_t static_vertices, static_indices;   /* in use */
+
+/* shortcut: all of them go at once and the pictures still being drawn may show wrong meshes for a moment;
+   halves, if the log counts this in play */
+static void mesh_static_empty(void)
 {
-    static uint32_t vertices, indices;
-    if (vertices + n > VITA_STATIC_VERTICES || indices + 3 * n > STATIC_INDICES) {
-        /* shortcut: all of them go at once and the pictures still being drawn may show wrong meshes for a moment;
-           halves, if the log counts this in play */
+    memset(mesh_statics, 0, STATIC_SETS * STATIC_WAYS * sizeof *mesh_statics);
+    if (mesh_poses) memset(mesh_poses, 0, POSES * sizeof *mesh_poses);
+    static_vertices = static_indices = 0;
+    vita_static_counts[3]++;
+}
+
+static uint32_t keep_refused[4];           /* the vertex that the last refusal is about: its place, r[1], r[2]'s word 3, entry */
+/* A batch's vertices, triangles and box into e; 0 for a form the shader does not have. */
+static int mesh_static_keep(MeshStatic *e, const ps2_q128 *m, unsigned base, unsigned n, MeshPose *pose)
+{
+    if (static_vertices + 2 * n + 3 > VITA_STATIC_VERTICES || static_indices + 3 * n > STATIC_INDICES) {
         const MeshStatic now = *e;
-        memset(mesh_statics, 0, STATIC_SETS * STATIC_WAYS * sizeof *mesh_statics);
-        vertices = indices = 0;
+        MeshPose posed;
+        if (pose) posed = *pose;
+        mesh_static_empty();
         *e = now;
-        vita_static_counts[3]++;
+        if (pose) *pose = posed;
     }
+    /* a posed vertex takes one and a half of the others' places */
+    const uint32_t vertices = pose ? (static_vertices + 2) / 3 * 3 : static_vertices, indices = static_indices;
     GsMeshVertex *out = vita_static_vertices + vertices;
     uint16_t *list = vita_static_indices + indices;
     const int flip = m[base].w[3] & 0x8000 ? 0 : 1;   /* mesh_build's parity */
@@ -62,15 +79,24 @@ static int mesh_static_keep(MeshStatic *e, const ps2_q128 *m, unsigned base, uns
     unsigned count = 0;
     for (unsigned k = 0; k < n; k++) {
         const ps2_q128 *r = &m[base + 1 + 3 * k];
+        const unsigned at = r[0].w[3] & 0xFFFF;
+        keep_refused[0] = k; keep_refused[1] = r[1].w[0] | r[1].w[1] | r[1].w[2] | r[1].w[3]; keep_refused[2] = r[2].w[3]; keep_refused[3] = at;
         if ((r[1].w[0] | r[1].w[1] | r[1].w[2] | r[1].w[3]) > 255 || r[2].w[3] & ~0x800000u) return 0;
-        const float *p = m[(181 + (r[0].w[3] & 0xFFFF)) & 1023].f;
+        const float *p = m[(181 + at) & 1023].f;
+        if (pose && at >= pose->entries) return 0;
         for (unsigned i = 0; i < 3; i++) {
             if (!(p[i] - p[i] == 0)) return 0;
             if (!k || p[i] < low[i]) low[i] = p[i];
             if (!k || p[i] > high[i]) high[i] = p[i];
         }
-        out[k] = (GsMeshVertex){p[0], p[1], p[2], 1, r[2].sw[0] / 4096.0f, r[2].sw[1] / 4096.0f, r[2].sw[2] / 4096.0f,
-                              r[1].w[0] | r[1].w[1] << 8 | r[1].w[2] << 16 | r[1].w[3] << 24};
+        const GsMeshVertex v = {p[0], p[1], p[2], 1, r[2].sw[0] / 4096.0f, r[2].sw[1] / 4096.0f, r[2].sw[2] / 4096.0f,
+                                r[1].w[0] | r[1].w[1] << 8 | r[1].w[2] << 16 | r[1].w[3] << 24};
+        if (!pose) out[k] = v;
+        else {
+            GsMeshSkinVertex s = {.u = v.u, .v = v.v, .uz = v.uz, .rgba = v.rgba};
+            mesh_pose_vertex(&s, pose, m, at);
+            ((GsMeshSkinVertex *)out)[k] = s;
+        }
         if (k < 2 || r[2].w[3]) continue;
         const int keep_order = !flip == !(k & 1);   /* for the culling loop; the others draw both sides */
         list[count++] = (uint16_t)(keep_order ? k - 2 : k - 1);
@@ -78,8 +104,58 @@ static int mesh_static_keep(MeshStatic *e, const ps2_q128 *m, unsigned base, uns
         list[count++] = (uint16_t)k;
     }
     for (unsigned i = 0; i < 3; i++) { e->centre[i] = (low[i] + high[i]) / 2; e->half[i] = (high[i] - low[i]) / 2; }
-    e->vertex = vertices; e->index = indices; e->indices = (uint16_t)count;
-    vertices += n; indices += count;
+    e->vertex = pose ? vertices / 3 * 2 : vertices; e->index = indices; e->indices = (uint16_t)count;
+    static_vertices = vertices + (pose ? (3 * n + 1) / 2 : n); static_indices += count;
+    return 1;
+}
+
+/* ---- the passes ---- */
+
+static int mesh_skins_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *s = getenv("DHD_VITA_SKINS"); on = !s || atoi(s); }
+    return on && mesh.state == MESH_ON && mesh.mode == MESH_SKIP && __atomic_load_n(&vita_static_vertices, __ATOMIC_ACQUIRE);
+}
+
+/* The pool in VU1's memory, once it is really there (mesh_blocks.inc). */
+static int block_owes_any(unsigned first, unsigned count);
+static void blocks_settle(void);
+static MeshPose *mesh_pose_here(unsigned kind)
+{
+    const unsigned n = vu1.vu0_mem[180].w[3] & 0xFFFF;
+    if (block_owes_any(181, n) || block_owes_any(373, n)) blocks_settle();
+    return mesh_pose_find(vu1.vu0_mem, kind);
+}
+
+/* A pass over a pool, before the VU would run it: 1 when the shader does it. */
+static uint32_t dbg_sum(unsigned from, unsigned n) { uint32_t h = 7; for (unsigned i = 0; i < n * 4; i++) h = h * 31 + vu1.vu0_mem[from + i / 4].w[i % 4]; return h; }
+static int dbg_on(void)
+{
+    static int from = -1, to; static unsigned lines;
+    if (from < 0) { const char *s = getenv("DHD_DBG_FIELDS"); from = 0; if (s) sscanf(s, "%d-%d", &from, &to); }
+    return (int)kernel_vsync_count >= from && (int)kernel_vsync_count <= to && lines++ < 4000;
+}
+static int mesh_pose_pass(unsigned addr, int mscnt)
+{
+    if (!mscnt && mesh_overlay_b() && (addr == 0 || addr == 0x10 || addr == 0x20 || addr == 0x40) && dbg_on()) {
+        blocks_settle();
+        const uint32_t *c = vu1.vu0_mem[180].w;
+        hle_log("dbg pass %02X vi13 %X count %X %X %X %u pool %08X.. bones %08X vi1 %X vi2 %X\n", addr, vu1.vi[13], c[0], c[1], c[2], c[3], dbg_sum(181, 1), dbg_sum(856, 108), vu1.vi[1], vu1.vi[2]);
+    }
+    if (mscnt) return 0;
+    mesh_posed = NULL;
+    if ((addr != 0 && addr != 0x10 && addr != 0x20 && addr != 0x40) || !mesh_skins_on() || !mesh_overlay_b() ||
+        !((vu1.vi[13] == 0x20C && mesh.enabled & 1 << 5) || (vu1.vi[13] == 0x260 && mesh.enabled & 1 << 6))) return 0;
+    const unsigned kind = addr == 0x40 ? POSE_NONE : addr ? POSE_THREE : POSE_ONE;
+    MeshPose *e = block_pose ? block_pose : mesh_pose_here(kind);
+    if (!e || e->state != 1) return 0;
+    int owes = 0;
+    for (unsigned i = 0; i < e->bones; i++) owes |= block_owes_any(856 + 4 * e->from[i], 4);
+    if (owes) blocks_settle();
+    mesh_pose_take(e, vu1.vu0_mem);
+    vu1.vi[2] = vu1.vi[14] = 0x238;   /* the pass's end (0580, 06D0, 12D0) */
+    vu1.vu0_ctrl[10] = kind == POSE_NONE ? 0x12E0 : kind == POSE_ONE ? 0x6E0 : 0x590;
     return 1;
 }
 
@@ -112,17 +188,45 @@ static unsigned mesh_static_base;
 static void block_break(void);
 static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q128 *m, unsigned base, unsigned n);
 
+/* A batch of a posed pool that the shader does not have: this picture goes without it, the next ones have the pass from
+   the VU again (which could not run it now: the pool's batches lie over its bones). */
+static int mesh_pose_drop(void)
+{
+    const uint32_t *h = vu1.vu0_mem[vu1.vi[2] & 1023].w;
+    if (vita_static_counts[6]++ < 8)
+        hle_log("vita: a pool of %u entries is the VU's again: loop %s, batch at %X: %08X %08X %08X %08X, vertex %u: %X %X %u\n", mesh_posed->entries,
+                mesh_programs[mesh.object].name, vu1.vi[2] & 1023, h[0], h[1], h[2], h[3], keep_refused[0], keep_refused[1], keep_refused[2], keep_refused[3]);
+    mesh_posed->state = 2;
+    return 1;
+}
+
 /* The VU thread: the batch as an object in the queue; 0 when it has to be built. */
-static int mesh_static_send(void)
+static int mesh_static_send(unsigned addr)
 {
     static int on = -1;
     if (on < 0) on = !getenv("DHD_VITA_NO_STATIC");
     const MeshProgram *prog = &mesh_programs[mesh.object];
     const ps2_q128 *m = vu1.vu0_mem;
     const unsigned base = vu1.vi[2] & 1023, n = m[base].w[0] & 0x7FFF;
-    if (!on || mesh.mode != MESH_SKIP || (prog->colour != MESH_COLOUR_SCALED && prog->colour != MESH_COLOUR_RAW) ||
+    const int lit = prog->colour == MESH_COLOUR_LIT_D5 || prog->colour == MESH_COLOUR_LIT || prog->colour == MESH_COLOUR_HIGHLIGHT;
+    if (lit && dbg_on()) {
+        unsigned most = 0, least = 9999;
+        if (block_batch) hle_log("dbg   batch sent\n");
+        else {
+            for (unsigned k = 0; k < n; k++) { const unsigned at = m[base + 1 + 3 * k].w[3] & 0xFFFF; if (at > most) most = at; if (at < least) least = at; }
+            hle_log("dbg   batch %s at %X: %u vertices, entries %u-%u\n", prog->name, base, n, least, most);
+        }
+    }
+    if (prog->colour == MESH_COLOUR_HIGHLIGHT && addr == 0x1CB0 && on && mesh_skins_on()) {   /* no pass: its first batch */
+        MeshPose *e = block_pose ? block_pose : mesh_pose_here(POSE_NONE);
+        mesh_posed = NULL;   /* (the last pass's, of another pool) */
+        if (e && e->state == 1) mesh_pose_take(e, m);
+    }
+    MeshPose *pose = lit ? mesh_posed : NULL;
+    if (!on || mesh.mode != MESH_SKIP || (!pose && prog->colour != MESH_COLOUR_SCALED && prog->colour != MESH_COLOUR_RAW) ||
         prog->st > MESH_ST_OFFSET || prog->ortho || prog->tag_loi || n < 3 || n > GS_MESH_MAX_VERTICES || base + 1 + 3 * n > 1024 ||
         !__atomic_load_n(&vita_static_vertices, __ATOMIC_ACQUIRE)) {
+        if (pose) return mesh_pose_drop();
         if (block_batch) block_break();
         return 0;
     }
@@ -133,12 +237,13 @@ static int mesh_static_send(void)
     }
     if (block_batch) {
         if (mesh_static_draw(block_batch, prog, m, base, n)) return 1;
+        if (pose) return mesh_pose_drop();
         block_break();
         return 0;
     }
     uint32_t key[4];
     unsigned entries;
-    mesh_static_key(m, base, n, key, &entries);
+    mesh_static_key(m, base, n, pose, key, &entries);
     MeshStatic *set = &mesh_statics[(key[0] ^ key[0] >> 16) % STATIC_SETS * STATIC_WAYS], *e = NULL, *room = NULL;
     for (unsigned i = 0; i < STATIC_WAYS && !e; i++) {
         if (set[i].state && !memcmp(set[i].key, key, sizeof key)) e = &set[i];
@@ -149,15 +254,17 @@ static int mesh_static_send(void)
         for (unsigned i = 0; i < STATIC_WAYS && !room; i++, turn++)
             if (set[turn % STATIC_WAYS].state != 2) room = &set[turn % STATIC_WAYS];
         if (room) { memcpy(room->key, key, sizeof key); room->state = 1; }
-        return 0;
+        if (!pose || !room) return pose ? mesh_pose_drop() : 0;
+        e = room;   /* a posed one at once: the VU has not made its vertices */
     }
     if (e->state == 1) {
-        e->state = 181 + entries <= 1024 && mesh_static_keep(e, m, base, n) ? 2 : 3;
+        e->state = 181 + entries <= 1024 && mesh_static_keep(e, m, base, n, pose) ? 2 : 3;
         vita_static_counts[1] += e->state == 2;
     }
-    if (e->state != 2) return 0;
+    if (e->state != 2) return pose ? mesh_pose_drop() : 0;
     mesh_static_last = e; mesh_static_base = base;
-    return mesh_static_draw(e, prog, m, base, n);
+    if (mesh_static_draw(e, prog, m, base, n)) return 1;
+    return pose ? mesh_pose_drop() : 0;
 }
 
 static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q128 *m, unsigned base, unsigned n)
@@ -168,16 +275,18 @@ static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q1
     if (prog->colour == MESH_COLOUR_SCALED)
         for (unsigned i = 0; i < 4; i++) if (!((item.o.tint[i] = vu1.vf[31].f[i]) >= 0)) return 0;
     if (!mesh_header(&in, prog, &item.h)) return 0;
-    const int seen = mesh_static_seen(e, &vu1.vf[1], item.h.clip);
+    const MeshPose *pose = prog->colour >= MESH_COLOUR_LIT_D5 ? mesh_posed : NULL;
+    const int seen = pose && pose->kind ? 2 : mesh_static_seen(e, &vu1.vf[1], item.h.clip);   /* a posed one's box is not known */
     static int near_cut = -1;
     if (near_cut < 0) { const char *s = getenv("DHD_VITA_NEAR"); near_cut = !s || atoi(s); }
-    if (seen == 2 && (!near_cut || !prog->clip)) return 0;   /* (without CLIP the VU kicks it as it comes) */
+    if (seen == 2 && !pose && (!near_cut || !prog->clip)) return 0;   /* (without CLIP the VU kicks it as it comes) */
     unsigned words = sizeof item.h / 4;
     if (seen && e->indices) {
         item.h.flags |= GS_MESH_STATIC;
         item.h.indices = e->indices;
         memcpy(item.o.matrix, &vu1.vf[1], sizeof item.o.matrix);
-        if (prog->colour == MESH_COLOUR_RAW) for (unsigned i = 0; i < 4; i++) item.o.tint[i] = 1;
+        if (prog->colour != MESH_COLOUR_SCALED) for (unsigned i = 0; i < 4; i++) item.o.tint[i] = 1;
+        item.o.skin = pose ? mesh_posed_skin + 1 : 0;
         /* (the loop leaves a strip's first vertex without the offset: not kept here) */
         for (unsigned i = 0; i < 2; i++) item.o.shift[i] = prog->st == MESH_ST_UV ? 0 : vu1.vf[19].f[i];
         item.o.vertex = e->vertex; item.o.index = e->index;

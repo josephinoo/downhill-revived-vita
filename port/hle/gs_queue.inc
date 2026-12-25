@@ -33,7 +33,7 @@ static void gs_publish(void)
 {
     if (gs_pending == gs_position(&gs_written)) return;
     atomic_exchange(&gs_written, gs_pending);
-    if (gs_position(&gs_sleeping)) wake(gs_available);
+    wake(&gs_sleeping, gs_available);
 }
 static void gs_batch_begin(void)
 {
@@ -128,8 +128,7 @@ static int SDLCALL gs_consume(void *unused)
                 gs_profile_busy += host_wall_seconds() - start;
         }
         atomic_exchange(&gs_consumed, at + p->bytes);
-        if (gs_position(&gs_waiting))
-            wake(gs_retired);
+        wake(&gs_waiting, gs_retired);
     }
 }
 void graphics_gs_wait(void)

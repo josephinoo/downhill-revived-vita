@@ -100,6 +100,14 @@ int main(int argc, char **argv)
             failures += away_calls != before + 1 || stuck;
         }
         graphics_away_wait = NULL;
+        /* the consumer asleep, or on its way there, at each packet: a lost wake-up never ends */
+        for (unsigned packet = 0; packet < 20000; packet++) {
+            words[0] = packet;
+            expected = append(expected, 1, packet);
+            graphics_feed(1, GADDR(words), 1);
+            graphics_wait();
+            for (volatile unsigned pause = packet * 7919 % 32768; pause; pause--) {}
+        }
     }
     graphics_shutdown(); /* drains the last packets before joining */
     failures += actual != expected || !consumer_thread || !zero_calls || calls < 3000;
