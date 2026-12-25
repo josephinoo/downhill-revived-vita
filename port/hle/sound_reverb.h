@@ -144,7 +144,14 @@ static uint32_t reverb_address(SndReverb *r, int32_t offset)
     return (uint32_t)at;
 }
 
-static int32_t reverb_fir(const int16_t *samples, uint32_t pos, int up)
+#ifndef SND_INLINE
+#define SND_INLINE static inline
+#endif
+#ifndef SND_NO_INIT
+#define SND_NO_INIT
+#endif
+
+SND_INLINE int32_t reverb_fir(const int16_t *samples, uint32_t pos, int up)
 {
     int i;
     int32_t sum;
@@ -210,12 +217,12 @@ static void reverb_sample(SndReverb *r, const int32_t input[2], int32_t output[2
 
 /* Block variant of reverb_sample: keeps the FIR rings and register tables on the stack for up to 200
    samples so ARM native code avoids per-sample guest page lookups inside the 39-tap half-band filters. */
-static void reverb_block(SndReverb *r, const int32_t (*input)[2], int32_t (*dry)[2], int n,
-                         int32_t dl, int32_t dr, uint64_t *wet_samples)
+SND_INLINE void reverb_block(SndReverb *r, const int32_t (*input)[2], int32_t (*dry)[2], int n,
+                             int32_t dl, int32_t dr, uint64_t *wet_samples)
 {
-    int16_t down[2][128], up[2][128];
-    uint16_t reg[32];
-    uint32_t addr[32], apf[4];
+    int16_t down[2][128] SND_NO_INIT, up[2][128] SND_NO_INIT;
+    uint16_t reg[32] SND_NO_INIT;
+    uint32_t addr[32] SND_NO_INIT, apf[4] SND_NO_INIT;
     uint32_t size = r->size, pos = r->pos, cur = r->delay_cursor;
     uint64_t cyc = r->cycles;
     int k;

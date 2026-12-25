@@ -19,6 +19,10 @@ static const uint32_t channel_base[DMA_CHANNELS] = {
     0x10008000, 0x10009000, 0x1000A000, 0x1000B000, 0x1000B400,
     0x1000C000, 0x1000C400, 0x1000C800, 0x1000D000, 0x1000D400,
 };
+static const uint16_t channel_offset[DMA_CHANNELS] = {
+    0x0000, 0x1000, 0x2000, 0x3000, 0x3400,
+    0x4000, 0x4400, 0x4800, 0x5000, 0x5400,
+};
 static const char *const channel_name[DMA_CHANNELS] = {
     "VIF0", "VIF1", "GIF", "fromIPU", "toIPU", "SIF0", "SIF1", "SIF2", "fromSPR", "toSPR",
 };
@@ -126,8 +130,9 @@ void dma_poll(void)
     static int active;
     if (active) return;
     active = 1;
+    uint8_t *const dma_base = (uint8_t *)(uintptr_t)0x10008000u;
     for (int ch = 0; ch < DMA_CHANNELS; ch++) {
-        Channel *c = (Channel *)(uintptr_t)channel_base[ch];
+        Channel *c = (Channel *)(dma_base + channel_offset[ch]);
         if (!(c->chcr & CHCR_STR))
             continue;
         if (ch == DMA_FROM_SPR || ch == DMA_TO_SPR)

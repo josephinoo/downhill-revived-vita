@@ -673,11 +673,14 @@ typedef struct {
 #define MAX_ALARMS 64
 static Alarm alarms[MAX_ALARMS];
 
+static int alarm_count;
+
 static int set_alarm(uint16_t ticks, AlarmHandler fn, uint32_t arg)
 {
     for (int i = 0; i < MAX_ALARMS; i++)
         if (!alarms[i].used) {
             alarms[i] = (Alarm){1, now_cycles() + (uint64_t)ticks * HSYNC_CYCLES, ticks, fn, arg};
+            alarm_count++;
             return i + 1;
         }
     return KE_ERROR;
@@ -693,6 +696,7 @@ static int release_alarm(int id)
     if (id <= 0 || id > MAX_ALARMS || !alarms[id - 1].used)
         return KE_ERROR;
     alarms[id - 1].used = 0;
+    alarm_count--;
     return 0;
 }
 
@@ -738,7 +742,11 @@ static int paced;
    gives host_wall_seconds real time). Deterministic runs (DHD_FRAME_CLOCK=1 alone) keep the
    nominal step. */
 static int wall_steps;
-static PaceGrid pace_grid;
+/* Non-static so wasm link keeps one symbol instead of SROA parts, letting arm_pass.cpp compile deliver/vsync/kernel_poll natively. */
+PaceGrid pace_grid;
+#if defined(__wasm__)
+HleEnv kernel_screenshot_env;
+#endif
 
 /* An online race waited `seconds` for the other players: the following frames keep their spacing
    from the end of the wait instead of catching up (finding 042: a PC that started a little early
@@ -904,8 +912,7 @@ static void vsync(void)
 #if defined(__wasm__)
     extern int host_widescreen_flat_limit(void);
     widescreen_card_mode(host_frame_video(host_widescreen_frame_aspect(),host_widescreen_flat_limit()));
-    static HleEnv screenshot_env;
-    const char *capture_prefix=hle_env(&screenshot_env,"DHD_SCREENSHOT");
+    const char *capture_prefix=hle_env(&kernel_screenshot_env,"DHD_SCREENSHOT");
     if (capture_prefix && host_getenv("DHD_RACE_SYNC")) {
         char capture_name[1024];
         race_sync_vsync(kernel_vsync_count);
@@ -952,17 +959,19 @@ static int deliver(void)
         vsync();
         any = 1;
     }
-    for (int i = 0; i < MAX_ALARMS; i++)
-        if (alarms[i].used && now >= alarms[i].due) {
-            alarms[i].used = 0;
-            Registers saved;
-            save_registers(&saved);
-            in_interrupt++;
-            alarms[i].fn(i + 1, alarms[i].ticks, alarms[i].arg);
-            in_interrupt--;
-            load_registers(&saved);
-            any = 1;
-        }
+    if (alarm_count)
+        for (int i = 0; i < MAX_ALARMS; i++)
+            if (alarms[i].used && now >= alarms[i].due) {
+                alarms[i].used = 0;
+                alarm_count--;
+                Registers saved;
+                save_registers(&saved);
+                in_interrupt++;
+                alarms[i].fn(i + 1, alarms[i].ticks, alarms[i].arg);
+                in_interrupt--;
+                load_registers(&saved);
+                any = 1;
+            }
     return any;
 }
 

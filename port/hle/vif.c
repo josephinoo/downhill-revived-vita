@@ -946,15 +946,15 @@ static void unpack_run(Vif *v, const uint32_t *words, uint32_t n)
     }
 #endif
     while (v->written < num) {
+        if (!vif_unpack_reference && v->wl <= v->cl && !v->buf_words && !v->bit) {
+            pos += unpack_stream(v, cmd, words + pos, n - pos, num);
+            break;  /* the transfer is used up, or the UNPACK is complete */
+        }
         uint32_t cycle = v->written % (v->wl ? v->wl : 1);
         int from_stream = v->wl <= v->cl || cycle < v->cl;
         int bits, count;
         unpack_format(cmd, &bits, &count);
         uint32_t span = (uint32_t)(bits * count);
-        if (!vif_unpack_reference && v->wl <= v->cl && !v->buf_words && !v->bit) {
-            pos += unpack_stream(v, cmd, words + pos, n - pos, num);
-            break;  /* the transfer is used up, or the UNPACK is complete */
-        }
         if (from_stream && !v->buf_words && !v->bit && span % 32 == 0 && n - pos >= span / 32) {
             /* Whole words, nothing buffered (V4-32, V4-16, V4-8, ...): read them in place. */
             uint32_t in[4] = {0, 0, 0, 0};

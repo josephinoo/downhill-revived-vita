@@ -52,6 +52,7 @@ static void block_hash(const uint32_t *words, uint32_t n, uint32_t out[2])
 
 /* The unpacks of words[0..n) again, without running the programs between them. */
 static int block_quiet;
+static int block_mode = -1;
 static void block_unpacks(Vif *v, const uint32_t *words, uint32_t n)
 {
     block_quiet = 1;
@@ -66,14 +67,24 @@ static void blocks_settle(void)
     ps2_q128 *m = (ps2_q128 *)data_mem(1);
     memcpy(now, m, sizeof now);
     for (unsigned i = 0; i < owed_count; i++) {
-        uint32_t hash[2], any = 0;
-        for (unsigned j = 0; j < 32; j++) any |= owed[i].need[j];
+        uint32_t any = 0;
+        for (unsigned j = 5; j < 32; j++) any |= owed[i].need[j];
         if (!any) continue;
-        block_hash(owed[i].words, owed[i].n, hash);
-        if (hash[0] != owed[i].hash[0]) vita_block_counts[4]++;
+        if (block_mode == 2) {
+            uint32_t hash[2];
+            block_hash(owed[i].words, owed[i].n, hash);
+            if (hash[0] != owed[i].hash[0]) vita_block_counts[4]++;
+        }
         Vif v = owed[i].start;
         block_unpacks(&v, owed[i].words, owed[i].n);
-        for (unsigned q = 0; q < 1024; q++) if (owed[i].need[q / 32] >> q % 32 & 1) now[q] = m[q];
+        for (unsigned j = 5; j < 32; j++) {
+            uint32_t w = owed[i].need[j];
+            while (w) {
+                const unsigned q = j * 32u + (unsigned)__builtin_ctz(w);
+                w &= w - 1;
+                now[q] = m[q];
+            }
+        }
         vita_block_counts[2]++;
     }
     memcpy(m, now, sizeof now);
@@ -120,20 +131,46 @@ static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num)
     const int masked = cmd >> 4 & 1;
     const uint32_t wl = v->wl, cl = v->cl;
     if (v->mode || wl > cl || !wl) { block_record.ok = 0; blocks_settle(); return; }
-    if (!block_record.on && !masked && wl == cl) {
-        uint32_t q = v->addr & 1023, left = num;
-        while (left) {
-            const uint32_t word = q >> 5, off = q & 31;
-            const uint32_t take = left < 32 - off ? left : 32 - off;
-            const uint32_t mask = (take == 32 ? ~0u : (1u << take) - 1u) << off;
-            if (owed_any[word] & mask) {
-                for (unsigned i = 0; i < owed_count; i++) owed[i].need[word] &= ~mask;
-                owed_any[word] &= ~mask;
+    if (!block_record.on) {
+        const uint32_t first = v->addr & 1023;
+        if (wl == 1) {
+            /* owed_any only holds bits in [BLOCK_LOW, BLOCK_HIGH): skip headers/matrices below BLOCK_LOW in O(1). */
+            if (first + (num - 1) * cl < BLOCK_LOW) return;
+            unsigned fields = 15;
+            if (masked) {
+                for (unsigned f = 0; f < 4; f++)
+                    if ((v->mask >> (f * 2) & 3) == 3) fields &= ~(1u << f);
             }
-            q = (q + take) & 1023;
-            left -= take;
+            uint32_t q = first;
+            for (uint32_t k = 0; k < num; k++) {
+                const uint32_t word = q >> 5, bit = 1u << (q & 31);
+                if (owed_any[word] & bit) {
+                    if (fields != 15) { blocks_settle(); return; }
+                    for (unsigned i = 0; i < owed_count; i++) owed[i].need[word] &= ~bit;
+                    owed_any[word] &= ~bit;
+                }
+                q = (q + cl) & 1023;
+            }
+            return;
         }
-        return;
+        if (wl == cl) {
+            if (first + num <= BLOCK_LOW) return;
+            if (!masked) {
+                uint32_t q = first, left = num;
+                while (left) {
+                    const uint32_t word = q >> 5, off = q & 31;
+                    const uint32_t take = left < 32 - off ? left : 32 - off;
+                    const uint32_t mask = (take == 32 ? ~0u : (1u << take) - 1u) << off;
+                    if (owed_any[word] & mask) {
+                        for (unsigned i = 0; i < owed_count; i++) owed[i].need[word] &= ~mask;
+                        owed_any[word] &= ~mask;
+                    }
+                    q = (q + take) & 1023;
+                    left -= take;
+                }
+                return;
+            }
+        }
     }
     uint8_t mask_fields[4] = {15, 15, 15, 15};
     if (masked) {
@@ -277,9 +314,9 @@ static int block_same(const Vif *a, const Vif *b)
 /* The words of one transfer to VIF1: 1 when they are dealt with. */
 static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
 {
-    static int on = -1;
     static unsigned emptied;
-    if (on < 0) { const char *s = getenv("DHD_VITA_BLOCKS"); on = s ? atoi(s) : 1; }
+    if (block_mode < 0) { const char *s = getenv("DHD_VITA_BLOCKS"); block_mode = s ? atoi(s) : 1; }
+    const int on = block_mode;
     if (!v->need || (v->code >> 24 & 0x60) == 0x60) vita_block_counts[3] += n;   /* not textures and programs */
     if (!on || n < BLOCK_LEAST || v->need || !vif_block_source || mesh.state != MESH_ON || mesh.mode != MESH_SKIP) return 0;
     if (!blocks) {
@@ -287,7 +324,7 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
         block_kept = malloc(BLOCK_KEPT * sizeof *block_kept);
         block_runs = malloc(BLOCK_RUNS * sizeof *block_runs);
         block_lows = malloc(BLOCK_LOWS * sizeof *block_lows);
-        if (!blocks || !block_kept || !block_runs || !block_lows) { on = 0; return 0; }
+        if (!blocks || !block_kept || !block_runs || !block_lows) { block_mode = 0; return 0; }
     }
     /* shortcut: when either store is full all of it goes at once; the oldest, if a race shows it as a hitch */
     if (emptied != vita_static_counts[3] || block_kept_count == BLOCK_KEPT || block_run_count + 256 > BLOCK_RUNS || block_low_count + 1024 > BLOCK_LOWS) {
@@ -345,7 +382,8 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
     block_play.words = words; block_play.start = &start; block_play.broken = 0;
     for (uint32_t i = 0; i < k->runs; i++) {
         const BlockRun *r = &block_runs[k->run + i];
-        for (uint32_t j = 0; j < r->lows; j++) memcpy(m[block_lows[r->low + j].at].w, block_lows[r->low + j].w, 16);
+        const BlockLow *l = &block_lows[r->low], *const lend = l + r->lows;
+        for (; l < lend; l++) vst1q_u32(m[l->at].w, vld1q_u32(l->w));
         if (r->at == n) break;
         block_play.at = r->at;
         v->code = words[r->at];
@@ -376,28 +414,37 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
     }
     const uint32_t tpc = v->tpc;
     *v = k->end; v->tpc = tpc;
-    unsigned left = 0;
-    for (unsigned i = 0; i < owed_count; i++) {   /* what this block writes is not owed by the ones before */
-        uint32x4_t any = vdupq_n_u32(0);
-        uint32_t *need = owed[i].need;
-        for (unsigned j = 0; j < 32; j += 4) {
-            const uint32x4_t r = vbicq_u32(vld1q_u32(need + j), vld1q_u32(k->written + j));
-            vst1q_u32(need + j, r);
-            any = vorrq_u32(any, r);
-        }
-        const uint32x2_t folded = vorr_u32(vget_low_u32(any), vget_high_u32(any));
-        if (vget_lane_u32(folded, 0) | vget_lane_u32(folded, 1)) {
-            if (left != i) owed[left] = owed[i];
-            left++;
+    if (owed_count) {
+        /* words 0..3 cover [0, 128), below BLOCK_LOW (181), so only words 4..31 can overlap */
+        uint32x4_t hit = vdupq_n_u32(0);
+        for (unsigned j = 4; j < 32; j += 4)
+            hit = vorrq_u32(hit, vandq_u32(vld1q_u32(owed_any + j), vld1q_u32(k->written + j)));
+        const uint32x2_t hf = vorr_u32(vget_low_u32(hit), vget_high_u32(hit));
+        if (vget_lane_u32(hf, 0) | vget_lane_u32(hf, 1)) {
+            unsigned left = 0;
+            for (unsigned i = 0; i < owed_count; i++) {   /* what this block writes is not owed by the ones before */
+                uint32x4_t any = vdupq_n_u32(0);
+                uint32_t *need = owed[i].need;
+                for (unsigned j = 4; j < 32; j += 4) {
+                    const uint32x4_t r = vbicq_u32(vld1q_u32(need + j), vld1q_u32(k->written + j));
+                    vst1q_u32(need + j, r);
+                    any = vorrq_u32(any, r);
+                }
+                const uint32x2_t folded = vorr_u32(vget_low_u32(any), vget_high_u32(any));
+                if (vget_lane_u32(folded, 0) | vget_lane_u32(folded, 1)) {
+                    if (left != i) owed[left] = owed[i];
+                    left++;
+                }
+            }
+            owed_count = left;
         }
     }
-    owed_count = left;
     if (owed_count == BLOCK_OWED) blocks_settle();
     owed[owed_count].words = (const uint32_t *)GUEST(vif_block_source); owed[owed_count].n = n;
     memcpy(owed[owed_count].hash, hash, sizeof hash);
     memcpy(owed[owed_count].need, k->written, sizeof k->written);
     owed[owed_count++].start = start;
-    for (unsigned j = 0; j < 32; j += 4)
+    for (unsigned j = 4; j < 32; j += 4)
         vst1q_u32(owed_any + j, vorrq_u32(vld1q_u32(owed_any + j), vld1q_u32(k->written + j)));
     return 1;
 }

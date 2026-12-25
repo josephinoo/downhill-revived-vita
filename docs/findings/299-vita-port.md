@@ -249,6 +249,53 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
      `ps2_vu0_run` hop.
   7. Unaligned MIPS loads (`recomp.h`, ~10 % of `rc_func_00213C08`): inlined `ps2_ldl`/`ps2_ldr`/`ps2_lwl`/`ps2_lwr` under
      `PS2_VITA_ARM` so recompiled units avoid out-of-line calls and preserve `!noalias` DSE across them.
+- A fourth retail PS Vita run at 444 MHz (4,080 pictures / 1.66M draws, `error 0`, `0 without room`, `0 changed,
+  0 wrong`) held 14.7 fps in race window 1 (`vu` busy dropped 52.0 -> 47.9 ms), 13.1 fps in heavy riding (`low1%`
+  improved to 4.8 fps, `max` frame to 211.3 ms), and 15.4 fps in the finish section (`game` 60.2 ms, `vu` 51.4 ms at
+  88-94 % Core 1, `gs` 26.0 ms, `gl draw` 16.9 ms, GL 125/155 MiB, heap 107 MiB). Confirmed `prof.bin` drops:
+  `unpack_stream` 2.9 -> 1.6 %, `graphics_gif_feed` 2.9 -> 1.5 %, `consume` 1.7 -> 1.2 %, `gs_consume` 2.4 -> 1.9 %,
+  `run_micro` 7.1 -> 5.7 %, `mesh_static_draw` 3.8 -> 3.1 %, `vif_words` 12.9 -> 11.8 %, `ps2_vu0_run` 0.9 -> 0.0 %,
+  `feed_words` 3.1 -> 2.6 %. With Core 1 relieved, `game` (Core 0, 92-98 %) became the top limiter again while `sound`
+  (31-58 ms), `gs` (26-43 ms) and `native` GL (17-24 ms) contended on Core 2. Round 5 attacks all three cores:
+  1. Core 2 `sound` (`port/hle/sound.c`, `port/hle/sound_reverb.h`): replaced SSE2-via-wasm `gaussian_sample` (7
+     NEON-to-ARM `vmov.u16` stalls per sample) with bit-exact scalar 4-tap Q15 under `PS2_VITA_ARM`; marked
+     `adpcm_block_inline`, `stream_decode_block`, `mix_block`, `reverb_fir` and `reverb_block` `always_inline`
+     (`SND_INLINE`) so `block`/`wet`/`down`/`up`/`lv`/`ls` live on the realigned native ARM stack with zero `vita_pages`
+     lookups; marked scratch buffers `uninitialized` (`SND_NO_INIT`) to drop per-call 8 KiB `memclr` on `movie[]`.
+     Verified `test_sound: ok`, 0 `vmov.u16`/0 `vtbl` in `port_hle_sound_c.o`, and `sound` 0.3-1.0 ms in Vita3K.
+  2. Core 0 `game` (`kernel.c`, `sif.c`, `dma.c`, `graphics_queue.c`, `ps2asm.h`, `recomp.h`, `ps2float.h`,
+     `arm_pass.cpp`): exported `pace_grid`/`kernel_screenshot_env` so `arm_pass` compiles `deliver`, `kernel_poll`,
+     `intc_read` and `vsync` to native ARM (`report.txt` confirms all four `arm`); added `alarm_count` and
+     `pending_count` O(1) fast paths in `kernel.c`/`sif.c`; coalesced `dma_poll()` onto a single `0x10008000` base;
+     passed `guest_addr` directly into `feed_words()` (removing `GADDR()` linear scans); marked `ps2_ram_canonical`,
+     `ps2_memory_address`, `rc_load_address` and `rc_store32/64/128` `always_inline`; added fast single-precision VFP
+     helpers in `ps2float.h` under `PS2_VITA_ARM && !PS2_VITA_EXACT`; extended `dhd.recomp` `ps2`/RAM `!noalias` tagging
+     to `port/runtime/ps2asm.c`.
+  3. Core 1 `vu` + VU0 (`port/vita/vu1_native.c`, `port/runtime/vu0_interp.c`, `port/runtime/vu1_native_geometry.h`,
+     `port/tools/vu1_aot.py`, `port/vita/mesh_blocks.inc`, `port/vita/mesh_static.inc`, `port/hle/vif.c`): split VU1
+     native kernels and passes (`native_particles_2e48`, `native_setup_1ae0`, `native_particles_0e10`, `native_geometry_*`,
+     `native_skin_468`, `native_light_1280`, `native_pose_640`, `native_burst_*`) into `port/vita/vu1_native.c` compiled
+     at Clang `-O2` while keeping `vu1_aot.inc` and `vu1_native_clip.inc` (`vu1_native_clip_run`) at `-O1`; enabled
+     ARMv7 NEON paths for `fmac_mac4` (one `vpadd_u32` instead of 34 `vmov.u8`), `vu1_ftoi4`, `native_clip`,
+     `native_xyz_word`, `vu0c_itof`/`vu0c_ftoi`, and `operand4` in `vu0c_*` (dropping `vu0_native.c.o` `vbsl` count from
+     1,898 to 9); skipped per-call `vmrs`/`vmsr fpscr` in `vu0n_run` under `PS2_VU0_NO_STICKY`; cached `0x11008000` in
+     `vu1_is_game_code()`; moved `vf_ready`/`component_ready`/`flags` past the `memset` prefix of `Vu` (~160 B instead
+     of 1,192 B per `ps2_vu1_run`, clearing scoreboard lazily on interpreted steps); added `[0, BLOCK_LOW)` / `wl == 1`
+     fast paths in `block_unpack()`, word-level `__builtin_ctz` + gated `block_hash()` re-hash in `blocks_settle()`,
+     NEON `block_lows` copies and `owed_any & written` early-out in `block_feed()`, 4-word compare + NEON tint check in
+     `mesh_static.inc`, and moved `unpack_stream` ahead of `v->written % v->wl` in `vif.c`. Verified `0 differ` in
+     `test_vu0_flags.py` and `test_ps2asm_native.py`.
+  4. Linker layout (`port/vita/build_vita.py`, `port/vita/hot_functions.txt`): qualified `order.ld` to
+     `*port_vita_gl_render.c.o(.text.draw)` so `gpu_exact.inc`'s cold `draw` no longer occupies the hot prefix, and
+     regenerated `hot_functions.txt` (top 750) from the Round 4 retail `prof.bin`. Verified in Vita3K (`56.5-57.8 fps`,
+     479k draws, `error 0`, `0 without room`, and `0 changed, 0 wrong` under `DHD_VITA_BLOCKS=2`).
+- A fifth retail PS Vita run at 444 MHz (3,060 pictures / 929k draws, `error 0`, `0 without room`, `0 changed, 0 wrong`,
+  GL 117-121 of 155 MiB, heap 106-107 MiB) jumped to 15.5-16.6 fps across 30 s race windows (race average 15.68 fps,
+  peak 18.6 fps; menus 22.6 fps; track load 15.8 s): `vu` dropped 61.7 -> 48.7 ms (31.4-34.9 ms CPU, Core 1 down to
+  87 %; all VU1 native kernels combined in `vu1_native_run_kernel` fell from ~10.8 % to 4.1 %), `sound` dropped
+  40.4 -> 26.0 ms (-36 %), `game` dropped 71.7 -> 63.1 ms (46.2-47.8 ms CPU, Core 0 at 96-99 % is the #1 limiter on
+  every frame), `gs` dropped 37.1 -> 33.3 ms, and `gl draw` dropped 19.4 -> 17.6 ms. `deliver`, `kernel_poll`,
+  `intc_read`, `vsync` and `vu0c_08D0` dropped out of the top 25.
 
 ## Surprises
 
@@ -314,11 +361,12 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   them. After changing `arm_pass.cpp` or `port/` units compiled to ARM, disassemble the changed `build/vita/arm/*.o`
   and verify every `:128` instruction accesses only 16-byte-realigned stack (`bfc r4, #0, #4`), PC-relative `.rodata`
   constants, or 16-byte-aligned `.data.own` globals — never guest RAM.
-- Remaining targets for future rounds (from Round 3 retail `prof.bin`, before Round 4 measurements): on `vu`
-  (Core 1, 95-99 %), `vif_words`, `block_hash`, `native_particles_2e48` (3.8 %), `native_setup_1ae0` (2.8 %),
-  `native_particles_0e10` (1.9 %), and `ps2_vu1_run` / remaining AOT blocks; on `game` (Core 0, 98-99 % in active
-  riding), `rc_func_0021B8A8` (8.7 %), `vu0n_run` (6.3 %), `rc_func_00213C08` (4.5 %), `vu0c_run` (2.8 %), and
-  `rc_func_0021CC44` (2.5 %); plus regenerating `port/vita/hot_functions.txt` from a post-Round-4 retail `prof.bin`.
+- Remaining targets for future rounds (for after measuring Round 5 on retail hardware): on `game` (Core 0), lazy
+  `ps2.gpr[]` write-back, `$sp` no-IO fast path and `ldl`/`ldr` pair fusion in `recomp.py`; on `native` GL (Core 2),
+  whole-screen non-mesh fast path and 4-wide NEON `q` reciprocal in `gl_render.c:draw()`; on `gs` (Core 2), page-run
+  `gs_write_pixels` for `PSMT8`/`PSMT4`, `tex_memo` CSM1 validation, `--wrap=memcmp` NEON and a static
+  `GL_ELEMENT_ARRAY_BUFFER` for `vita_static_indices`; on `vu` (Core 1), pure-NEON `native_setup_1ae0`, clean `c[]`
+  operands in `native_particles_2e48`/`0e10`, and masked `V4-32`/`V4-8`/`V4-5` in `unpack_neon()`.
 
 ## Result
 

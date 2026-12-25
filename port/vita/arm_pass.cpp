@@ -599,9 +599,9 @@ struct ArmPass : PassInfoMixin<ArmPass> {
             n->splice(n->begin(), f);
             for (unsigned i = 0; i < f->arg_size(); i++) { f->getArg(i)->replaceAllUsesWith(n->getArg(i + 1)); n->getArg(i + 1)->takeName(f->getArg(i)); }
         }
-        /* in recompiled MIPS units, guest loads/stores never alias the emulator's ps2 register file */
+        /* in recompiled MIPS units and ps2asm AOT routines, guest loads/stores never alias the emulator's ps2 register file */
         ps2_base = 0; list_ps2 = list_mem = nullptr;
-        if (unit && StringRef(unit).starts_with("recomp/")) {
+        if (unit && (StringRef(unit).starts_with("recomp/") || StringRef(unit) == "port/runtime/ps2asm.c")) {
             auto pit = table.data.find("|ps2");
             if (pit != table.data.end() && pit->second) {
                 ps2_base = pit->second;

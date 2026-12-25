@@ -52,7 +52,7 @@ static __m128 native_madd(NativeFlags *f, __m128 acc, __m128 a, __m128 b, int d)
    fold the operation or evaluate it under its own rounding). */
 static inline __attribute__((always_inline)) __m128 native_clean(__m128 value)
 {
-#ifndef PS2_VU_IEEE  /* plain IEEE ops: no host rounding mode to hide the operand from */
+#if !defined(PS2_VU_IEEE) && !(defined(__ARM_NEON) && !defined(__aarch64__))  /* 32-bit NEON has no rounding mode */
     PS2_OPAQUE_M128(value);
 #endif
     return value;
@@ -133,6 +133,8 @@ static inline __attribute__((always_inline)) __m128i native_xyz_word(__m128 xyz,
 {
 #if defined(__aarch64__)
     return vreinterpretq_s64_u32(vsetq_lane_u32(word, vreinterpretq_u32_f32(xyz), 3));
+#elif defined(__ARM_NEON)
+    return simde__m128i_from_neon_u32(vsetq_lane_u32(word, vreinterpretq_u32_f32(xyz), 3));
 #else
     __m128i w = _mm_shuffle_epi32(_mm_cvtsi32_si128((int)word), _MM_SHUFFLE(0, 1, 1, 1));
     return _mm_or_si128(_mm_and_si128(_mm_castps_si128(xyz), _mm_setr_epi32(-1, -1, -1, 0)), w);
@@ -144,7 +146,7 @@ static __m128 native_ftoi(__m128 value, float scale)
 {
     return vu1_ftoi4(value, scale);
 }
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__ARM_NEON)
 /* NEON: the three lanes' signed compares against the bound at once; bits as below. */
 static unsigned native_clip(__m128 value, __m128 limit)
 {
@@ -154,7 +156,13 @@ static unsigned native_clip(__m128 value, __m128 limit)
     uint32x4_t above = vcgtq_s32(v, bound);
     uint32x4_t below = vcgtq_s32(veorq_s32(v, vdupq_n_s32(INT32_MIN)), bound);
     const uint32x4_t up = {1, 4, 16, 0}, down = {2, 8, 32, 0};
-    return vaddvq_u32(vorrq_u32(vandq_u32(above, up), vandq_u32(below, down)));
+    const uint32x4_t bits = vorrq_u32(vandq_u32(above, up), vandq_u32(below, down));
+#if defined(__aarch64__)
+    return vaddvq_u32(bits);
+#else
+    const uint32x2_t folded = vorr_u32(vget_low_u32(bits), vget_high_u32(bits));
+    return vget_lane_u32(vpadd_u32(folded, folded), 0);
+#endif
 }
 #else
 static unsigned native_clip(__m128 value, __m128 limit)

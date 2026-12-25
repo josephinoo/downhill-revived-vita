@@ -392,16 +392,16 @@ static void initialize(void)
     }
 }
 
-static void feed_words(int unit, const uint32_t *words, uint32_t count);
+static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uint32_t count);
 
 void graphics_feed(int unit, uint32_t guest_words, uint32_t count)
 {
     const uint32_t *words = GUEST(guest_words);
     if (unit == 0) { vif_feed(unit, words, count); return; }
-    feed_words(unit, words, count);
+    feed_words(unit, words, unit == 1 ? guest_words : 0, count);
 }
 
-static void feed_words(int unit, const uint32_t *words, uint32_t count)
+static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uint32_t count)
 {
     if (!initialized) initialize();
     if (!worker) { execute((unsigned)unit, words, count); return; }
@@ -429,11 +429,13 @@ static void feed_words(int unit, const uint32_t *words, uint32_t count)
             at += wrap;
         }
         Packet *packet = (Packet *)(ring + (at & (RING_BYTES - 1)));
-        *packet = (Packet){bytes, (unsigned)unit, take, unit == 1 ? GADDR(words) : 0};
+        *packet = (Packet){bytes, (unsigned)unit, take, guest_addr};
         memcpy(packet + 1, words, take * 4);
         publish(&written, at + bytes);
         wake(&sleeping, available);
-        words += take; count -= take;
+        words += take;
+        if (guest_addr) guest_addr += take * 4;
+        count -= take;
     }
 }
 
@@ -464,7 +466,7 @@ static uint32_t graphics_mark(unsigned kind, const void *payload, unsigned bytes
     words[0] = ++marks_sent;
     words[1] = kind;
     if (bytes) memcpy(words + 2, payload, bytes);
-    feed_words(UNIT_MARK, words, 2 + (bytes + 3) / 4);
+    feed_words(UNIT_MARK, words, 0, 2 + (bytes + 3) / 4);
     return marks_sent;
 }
 
@@ -540,11 +542,11 @@ uint32_t host_service_gs_store_image(uint32_t packet, uint32_t destination, uint
     stores[slot].bytes = bytes;
     stores[slot].ok = 0;
     uint32_t payload[1] = {slot};
-    feed_words(1, GUEST(packet), 28);
+    feed_words(1, GUEST(packet), packet, 28);
     csr_mark = stores[slot].mark = graphics_mark(MARK_STORE, payload, sizeof payload);
     stores_sent++;
     static const uint32_t unmask = 0x06000000;  /* MSKPATH3 0 */
-    feed_words(1, &unmask, 1);
+    feed_words(1, &unmask, 0, 1);
     /* The marker consumes the packet's FINISH (a CSR FINISH write); the rest as the page has it. */
     *(volatile uint64_t *)GUEST(0x12001000) &= ~(uint64_t)2;
     csr_provisional = 1;

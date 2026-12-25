@@ -51,7 +51,12 @@ extern void (*ps2_graphics_sync)(void);
    bytes, but the access stays on the hosts' inline path (finding 090 SP14: about 70% of the x64
    slow-path calls, 48k per race field). Only the module's guest addresses fold; native test
    builds pass host pointers. */
-static inline uintptr_t ps2_ram_canonical(uintptr_t address)
+#if defined(__GNUC__) || defined(__clang__)
+#define PS2_INLINE static inline __attribute__((always_inline))
+#else
+#define PS2_INLINE static inline
+#endif
+PS2_INLINE uintptr_t ps2_ram_canonical(uintptr_t address)
 {
 #if defined(__wasm__) && !defined(PS2_VITA_ARM)  /* the Vita's page table has these views (guest_memory_vita.c) */
     /* one bit test for the two 32-MiB windows (0 and 28) that hold these views */
@@ -71,7 +76,7 @@ uintptr_t ps2_vita_io_address(uintptr_t address);
 uintptr_t ps2_vita_io_load(uintptr_t address);
 #endif
 /* Fence mapped VU1/VIF1/GS state before the EE reads or changes it. */
-static inline uintptr_t ps2_memory_address(uintptr_t address)
+PS2_INLINE uintptr_t ps2_memory_address(uintptr_t address)
 {
 #ifdef PS2_VITA_ARM
     return PS2_VITA_IO(address) ? ps2_vita_io_address(address) : address;

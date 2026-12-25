@@ -510,7 +510,7 @@ def generate(destination):
               'static uint64_t aot_package_version;  /* version + 1 */',
               'static int aot_package_held;',
               'static const AotBlock *aot_find(unsigned pc, const uint32_t *words, unsigned remaining, int slot) {',
-              '    const int game = GADDR(words - pc * 2) == 0x11008000;',
+              '    const int game = vu1_is_game_code((const uint8_t *)(words - pc * 2));',
               '    const AotBlock *found = NULL;',
               '    if (game && aot_resolved[slot][pc].version == ps2_vu1_code_version + 1)',
               '        found = aot_resolved[slot][pc].block;',

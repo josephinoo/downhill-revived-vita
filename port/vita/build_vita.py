@@ -74,9 +74,9 @@ def main():
         o = OUT / "obj" / ((str(source.relative_to(ROOT)) if source.is_relative_to(ROOT) else source.name).replace("/", "_") + ".o")
         objects.append(str(o))
         lines += [f"build {o}: {'chunk' if source.parent.name == 'chunks' else 'cc'} {source}", f"  opt = {opt}"]
-        if source.name in ("vu0_interp.c", "vu0_native.c"):
-            # the translated VU1 programs: gcc does not get through them in 7 minutes, clang does in 3; vu0_native has none
-            opt_level = "-O2" if source.name == "vu0_native.c" else "-O1"
+        if source.name in ("vu0_interp.c", "vu0_native.c", "vu1_native.c"):
+            # vu1_aot.inc stays at -O1 in vu0_interp.c (compile time); vu0_native and vu1_native compile at -O2
+            opt_level = "-O1 -DPS2_VU1_NATIVE_EXTERNAL" if source.name == "vu0_interp.c" else "-O2"
             lines += [f"  cc = {env['CLANG']}", f"  opt = {opt_level} --target=armv7a-none-eabihf -fno-short-enums -D__vita__ "
                       f"-isystem {env['VITASDK']}/arm-vita-eabi/include -idirafter {ROOT}/build/wasm"]   # vu0_aot.inc
     objects += (arm / "objects.txt").read_text().split()
@@ -86,7 +86,9 @@ def main():
     # list is from the console's own profile (DHD_VITA_PROF=1), the busiest first
     order = OUT / "order.ld"
     names = (ROOT / "port/vita/hot_functions.txt").read_text().split()
-    order.write_text(".text : {\n" + "".join(f"  *(.text.{n})\n" for n in names) + "}\n")
+    order.write_text(".text : {\n" + "".join(
+        f"  *port_vita_gl_render.c.o(.text.draw)\n" if n == "draw" else f"  *(.text.{n})\n" for n in names
+    ) + "}\n")
     lines += [f"build {OUT}/game.elf: link {' '.join(objects)} | {order}", f"  libs = {libs}", f"  order = {order}"]
     (OUT / "build.ninja").write_text("\n".join(lines) + "\n")
     subprocess.run(["ninja", "-C", str(OUT), *sys.argv[1:]], check=True)

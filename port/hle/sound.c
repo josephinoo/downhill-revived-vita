@@ -28,10 +28,25 @@
 #else
 #define SND_INLINE static inline
 #endif
+#if defined(__clang__) && defined(__has_attribute)
+#if __has_attribute(uninitialized)
+#define SND_NO_INIT __attribute__((uninitialized))
+#endif
+#endif
+#ifndef SND_NO_INIT
+#define SND_NO_INIT
+#endif
 
 SND_INLINE int32_t gaussian_sample(const int16_t samples[4], unsigned phase)
 {
     const int16_t *coefficients = snd_gaussian_table[phase & 255];
+#ifdef PS2_VITA_ARM
+    /* Scalar 4-tap Q15 avoids Cortex-A9 NEON<->ARM vmov stalls while matching the SSE path bit-for-bit. */
+    return (((int32_t)samples[0] * coefficients[0]) >> 15) +
+           (((int32_t)samples[1] * coefficients[1]) >> 15) +
+           (((int32_t)samples[2] * coefficients[2]) >> 15) +
+           (((int32_t)samples[3] * coefficients[3]) >> 15);
+#else
     /* Reconstruct four signed-32 products, then shift each independently.
        A packed dot product followed by one shift would round differently. */
     __m128i input = _mm_loadl_epi64((const __m128i *)samples);
@@ -41,6 +56,7 @@ SND_INLINE int32_t gaussian_sample(const int16_t samples[4], unsigned phase)
     product = _mm_add_epi32(product, _mm_shuffle_epi32(product, _MM_SHUFFLE(1,0,3,2)));
     product = _mm_add_epi32(product, _mm_shuffle_epi32(product, _MM_SHUFFLE(2,3,0,1)));
     return _mm_cvtsi128_si32(product);
+#endif
 }
 
 int32_t snd_gaussian_sample(const int16_t samples[4], unsigned phase) { return gaussian_sample(samples, phase); }
@@ -72,7 +88,7 @@ static const int32_t k_filter[5][2] = {
     {0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60},
 };
 
-uint8_t snd_adpcm_block(SndAdpcm *st, const uint8_t *block, int16_t out[28])
+SND_INLINE uint8_t adpcm_block_inline(SndAdpcm *st, const uint8_t *block, int16_t out[28])
 {
     int shift = block[0] & 0xF;
     int filter = (block[0] >> 4) & 0xF;
@@ -93,6 +109,11 @@ uint8_t snd_adpcm_block(SndAdpcm *st, const uint8_t *block, int16_t out[28])
         st->prev1 = s;
     }
     return block[1];
+}
+
+uint8_t snd_adpcm_block(SndAdpcm *st, const uint8_t *block, int16_t out[28])
+{
+    return adpcm_block_inline(st, block, out);
 }
 
 /* ---------------- SPU2 levels and ADSR ----------------
@@ -619,14 +640,14 @@ SND_INLINE int32_t voice_interpolated(Voice *v)
     return gaussian_sample(window, v->frac >> 8);
 }
 
-static uint8_t stream_decode_block(const Stream *s, uint32_t block, int ch,
-                                    SndAdpcm *decoder, int16_t pcm[BLOCK_SAMPLES])
+SND_INLINE uint8_t stream_decode_block(const Stream *s, uint32_t block, int ch,
+                                       SndAdpcm *decoder, int16_t pcm[BLOCK_SAMPLES])
 {
     uint32_t at = block * 16, off = s->info.offset;
     if (s->image[1]) off += at;
     else off += (at / s->info.interleave) * s->info.interleave * s->info.channels +
                 ch * s->info.interleave + at % s->info.interleave;
-    return snd_adpcm_block(decoder, s->image[s->image[1] ? ch : 0] + off, pcm);
+    return adpcm_block_inline(decoder, s->image[s->image[1] ? ch : 0] + off, pcm);
 }
 
 SND_INLINE int32_t stream_interpolated_at(Stream *s, int ch, uint64_t now)
@@ -878,15 +899,15 @@ void movie_audio(int32_t *mix, int frames);  /* adds the movie's sound, moves it
 
 /* Mixes up to 200 samples (between 240-Hz grain ticks) voice-outer, keeping each active voice's state
    on the local stack so ARM native code avoids per-sample guest page lookups and 64-bit divisions. */
-static void mix_block(int32_t dry[][2], int n, uint64_t g0)
+SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
 {
-    int32_t wet[2][200][2];
+    int32_t wet[2][200][2] SND_NO_INIT;
     int wet_any[2] = {0, 0};
     int i;
     memset(dry, 0, (size_t)n * sizeof dry[0]);
     for (i = 0; i < SND_VOICES; i++) {
         Voice *vp = &voices[i];
-        Voice lv;
+        Voice lv SND_NO_INIT;
         int k, is_dry, is_wet, core, sweep;
         if (!vp->used || vp->paused || vp->env.phase == 4) continue;
         lv = *vp;
@@ -939,7 +960,7 @@ static void mix_block(int32_t dry[][2], int n, uint64_t g0)
                             break;
                         }
                     }
-                    lv.flags = snd_adpcm_block(&lv.dec, lv.adpcm + lv.block * 16, lv.decoded);
+                    lv.flags = adpcm_block_inline(&lv.dec, lv.adpcm + lv.block * 16, lv.decoded);
                     if (lv.flags & 4) lv.loop_block = lv.block;
                 }
             }
@@ -952,7 +973,7 @@ static void mix_block(int32_t dry[][2], int n, uint64_t g0)
     }
     for (i = 0; i < SND_STREAMS; i++) {
         Stream *sp = &streams[i];
-        Stream ls;
+        Stream ls SND_NO_INIT;
         int k;
         if (!sp->used || sp->paused || g0 + (uint64_t)n <= sp->play_at) continue;
         ls = *sp;
@@ -1016,7 +1037,7 @@ static void render(int16_t *stereo, int samples)
     int i;
 #ifndef SND_NO_HOST
     /* A movie's PCM (finding 055), added like a voice; its clock is these rendered samples. */
-    int32_t movie[1024 * 2];
+    int32_t movie[1024 * 2] SND_NO_INIT;
     int with_movie = samples <= 1024 && host_service_movie_playing();
     if (with_movie) {
         memset(movie, 0, (size_t)samples * sizeof movie[0] * 2);
@@ -1024,7 +1045,7 @@ static void render(int16_t *stereo, int samples)
     }
 #endif
     if (!snd_voice_trace && !snd_gain) {
-        int32_t block[200][2];
+        int32_t block[200][2] SND_NO_INIT;
         int done = 0;
         while (done < samples) {
             uint32_t mod200 = (uint32_t)(grain_samples % 200);

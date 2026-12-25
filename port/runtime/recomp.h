@@ -18,7 +18,7 @@
 #define ADDR(base, off) ((uintptr_t)(uint32_t)(UW(base) + (int32_t)(off)))
 /* ps2_load_address with one test on the way to RAM: INTC_STAT and every fenced range lie in
    [0x10000000, 0x12001100), the only addresses where it does more than ps2_ram_canonical. */
-static inline uintptr_t rc_load_address(uintptr_t address)
+PS2_INLINE uintptr_t rc_load_address(uintptr_t address)
 {
 #ifdef PS2_VITA_ARM
     return PS2_VITA_IO(address) ? ps2_vita_io_load(address) : address;
@@ -63,7 +63,7 @@ static inline int32_t rc_opaque32(int32_t x) { __asm__("" : "+r"(x)); return x; 
 #else
 #define RC_IO(address) __builtin_expect((uint32_t)(address) - 0x10000000u < 0x03000000u, 0)
 #endif
-static inline void rc_store32(uintptr_t address, uint32_t value)
+PS2_INLINE void rc_store32(uintptr_t address, uint32_t value)
 {
     if (RC_IO(address))
         ps2_store32(address, value);
@@ -74,7 +74,7 @@ static inline void rc_store32(uintptr_t address, uint32_t value)
         *(volatile uint32_t *)ps2_ram_canonical(address) = value;
 #endif
 }
-static inline void rc_store64(uintptr_t address, uint64_t value)
+PS2_INLINE void rc_store64(uintptr_t address, uint64_t value)
 {
     if (RC_IO(address))
         ps2_store64(address, value);
@@ -85,7 +85,7 @@ static inline void rc_store64(uintptr_t address, uint64_t value)
         *(volatile uint64_t *)ps2_ram_canonical(address) = value;
 #endif
 }
-static inline void rc_store128(uintptr_t address, const ps2_q128 *value)
+PS2_INLINE void rc_store128(uintptr_t address, const ps2_q128 *value)
 {
     if (RC_IO(address))
         ps2_store128(address, value);

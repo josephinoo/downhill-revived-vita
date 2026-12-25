@@ -62,6 +62,7 @@ typedef struct {
     uint32_t param;
 } RpcPending;
 static RpcPending pending[32];
+static int pending_count;
 static uint32_t rpc_id;
 _Static_assert(sizeof pending / sizeof *pending * 16 * 4 <= 0x800, "SIF packets: their part of the HLE window");
 
@@ -72,6 +73,7 @@ static uint32_t *rpc_packet(unsigned slot)
 
 double sif_next_event(void)
 {
+    if (!pending_count) return 1e100;
     double due = 1e100;
     for (unsigned i = 0; i < sizeof pending / sizeof *pending; i++)
         if (pending[i].client && pending[i].due < due) due = pending[i].due;
@@ -81,6 +83,7 @@ double sif_next_event(void)
 /* Called with the EE register bank saved and interrupt scheduling deferred. */
 int sif_poll(void)
 {
+    if (!pending_count) return 0;
     int any = 0;
     double now = host_seconds();
     for (unsigned i = 0; i < sizeof pending / sizeof *pending; i++) {
@@ -90,8 +93,9 @@ int sif_poll(void)
         if (p->end) p->end(p->param);
         p->packet[4] = 0;
         p->client->packet = 0;
-        if (p->sema >= 0) func_0025A710(p->sema);
         p->client = NULL;
+        pending_count--;
+        if (p->sema >= 0) func_0025A710(p->sema);
         any = 1;
     }
     return any;
@@ -145,6 +149,7 @@ int sceSifCallRpc(SifClient *cd, int fno, int mode, void *send, int ssize, void 
     p->packet = rpc_packet(slot);
     memset(p->packet, 0, 16 * 4);
     p->client = cd;
+    pending_count++;
     p->due = host_seconds() + 0.001;  /* synthetic IOP service latency */
     p->server = s; p->fno = fno; p->ssize = ssize; p->rsize = rsize;
     p->send = send; p->recv = recv; p->end = end; p->param = end_param;

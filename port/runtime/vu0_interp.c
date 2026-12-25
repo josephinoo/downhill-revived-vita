@@ -94,7 +94,7 @@ static inline __attribute__((always_inline)) __m128i vu_neon_cvttps_epi32(__m128
 enum { FMAC_LATENCY = 4, FLAG_LATENCY = 4, DIV_LATENCY = 7, RSQRT_LATENCY = 13 };
 enum { MAX_STEPS = 1 << 20 };  /* a program that never ends (bad upload) gives up */
 
-#ifndef PS2_VU_REFERENCE
+#if !defined(PS2_VU_REFERENCE) && !defined(PS2_VU1_NATIVE_ONLY)
 static ps2_vu_kick_trace_fn kick_trace;
 void ps2_vu1_set_kick_trace(ps2_vu_kick_trace_fn trace) { kick_trace = trace; }
 #endif
@@ -104,9 +104,6 @@ typedef struct {
     /* A run is bounded to MAX_STEPS and the longest stall is 54 cycles.
        32-bit timestamps cover the entire run, including the final drain. */
     uint32_t cycle;
-    uint32_t vf_ready[32];
-    uint32_t component_ready[32][4];
-    struct { uint32_t at, mac, status, clip, mask, kind; } flags[16];
     int n_flags, flag_head;
     uint32_t flag_cycle;  /* the cycle the flags are read at: the current pair's issue */
     uint32_t clip_next;
@@ -131,6 +128,11 @@ typedef struct {
     __m128 lazy_last;
     int lazy_dest, lazy_valid, lazy_used;
 #endif
+    /* Scoreboard & flag queue sit past the cleared prefix: native kernels and AOT blocks never read
+       vf_ready/component_ready, and flags[] entries are written before n_flags++. */
+    uint32_t vf_ready[32];
+    uint32_t component_ready[32][4];
+    struct { uint32_t at, mac, status, clip, mask, kind; } flags[16];
     ps2_q128 vu1_file[64]; /* VU0 only: VU1 VF/VI as VU0 addresses them at 0x4000, filled on first use */
 } Vu;
 
@@ -536,6 +538,14 @@ static inline __attribute__((always_inline)) unsigned fmac_mac4(__m128 v, int d)
 #if defined(__aarch64__)
     return (vu_neon_lanes(vu_neon_cmpeq(v, vdupq_n_f32(0.0f))) & d) |
            (vu_neon_lanes(vcltzq_s32(vreinterpretq_s32_f32(v))) & d) << 4;
+#elif defined(__ARM_NEON)
+    const uint32x4_t w = {8, 4, 2, 1};
+    const uint32x4_t z = vandq_u32(vceqq_f32(v, vdupq_n_f32(0.0f)), w);
+    const uint32x4_t s = vandq_u32(vcltq_s32(vreinterpretq_s32_f32(v), vdupq_n_s32(0)), w);
+    const uint32x2_t zp = vorr_u32(vget_low_u32(z), vget_high_u32(z));
+    const uint32x2_t sp = vorr_u32(vget_low_u32(s), vget_high_u32(s));
+    const uint32x2_t both = vpadd_u32(zp, sp);
+    return (vget_lane_u32(both, 0) & d) | (vget_lane_u32(both, 1) & d) << 4;
 #else
     static const unsigned reverse[16] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
     __m128 zero = _mm_cmpeq_ps(v, _mm_setzero_ps());
@@ -628,7 +638,7 @@ static void set_ialu(Vu *u, int r, uint32_t v)
 /* The VU1 register file as VU0 micro code addresses it (PCSX2 GET_VU_MEM): VF0..31, then
    VI0..31 one per quadword. VU1 must be idle; the graphics fence waits for it. The reference
    build (test_vu1_pcsx2.py --aot) links next to the native one and shares these. */
-#ifndef PS2_VU_REFERENCE
+#if !defined(PS2_VU_REFERENCE) && !defined(PS2_VU1_NATIVE_ONLY)
 ps2_cpu *ps2_vu1_regs;
 uint64_t ps2_vu1_code_version;
 uint64_t ps2_vu0_code_version;
@@ -681,8 +691,13 @@ static inline __attribute__((always_inline)) ps2_q128 *mem(Vu *u, uint32_t qword
    the rounding barrier even when the exponent-255 clamp is redundant. */
 static inline __attribute__((always_inline)) __m128 proven_operand4(__m128 v, int proven)
 {
-#ifndef PS2_VU_IEEE
-    if (proven) { PS2_OPAQUE_M128(v); return v; }
+#if !defined(PS2_VU_IEEE)
+    if (proven) {
+#if !(defined(__ARM_NEON) && !defined(__aarch64__))
+        PS2_OPAQUE_M128(v);
+#endif
+        return v;
+    }
 #endif
     return operand4(v);
 }
@@ -699,6 +714,8 @@ static inline __attribute__((always_inline)) __m128 vu1_ftoi4(__m128 value, floa
     __m128i saturated = _mm_xor_si128(_mm_srai_epi32(bits, 31), _mm_set1_epi32(0x7fffffff));
 #if defined(__aarch64__)
     __m128i converted = vreinterpretq_s64_s32(vcvtq_s32_f32(scaled));
+#elif defined(__ARM_NEON)
+    __m128i converted = simde__m128i_from_neon_i32(vcvtq_s32_f32(scaled));
 #else
     __m128i converted = _mm_cvttps_epi32(scaled);
 #endif
@@ -1136,7 +1153,7 @@ static inline __attribute__((always_inline)) int lower_cached(Vu *u, uint32_t w,
             return -1;
         case 0x6C:  /* XGKICK */
             if (!u->unit) break;
-#ifndef PS2_VU_REFERENCE
+#if !defined(PS2_VU_REFERENCE) && !defined(PS2_VU1_NATIVE_ONLY)
             if (kick_trace) { flags_now(u); kick_trace(pc * 8, u->clip, vis & 1023); }
 #endif
             if (u->kick && u->kick(u->opaque, vis & 1023)) *bad = 1;
@@ -1343,13 +1360,69 @@ static inline void trace_pair(Vu *u, unsigned pc)
 #define VU1(u) do { if ((u)->unit != 1) __builtin_unreachable(); } while (0)
 /* The VU0 blocks (aot0_*) likewise state unit 0 for the helpers. */
 #define VU0(u) do { if ((u)->unit != 0) __builtin_unreachable(); } while (0)
+static inline int vu1_is_game_code(const uint8_t *code)
+{
+    static const uint8_t *game_code;
+    if (code && code == game_code) return 1;
+    if (GADDR(code) == 0x11008000u) { game_code = code; return 1; }
+    return 0;
+}
+#ifndef PS2_VU1_NATIVE_ONLY
 #include "vu1_aot.inc"
-#if !defined(PS2_VU_GEOMETRY_BENCH) && !defined(PS2_VU_REFERENCE)
+#endif
+#if !defined(PS2_VU_GEOMETRY_BENCH) && !defined(PS2_VU_REFERENCE) && !defined(PS2_VU1_NATIVE_ONLY)
 #include "vu1_native_clip.inc"
+#ifdef PS2_VU1_NATIVE_EXTERNAL
+unsigned vu1_native_clip_run(Vu *u, unsigned resume) { return native_clip_run(u, resume); }
+#endif
+#elif defined(PS2_VU1_NATIVE_ONLY)
+unsigned vu1_native_clip_run(Vu *u, unsigned resume);
+#define native_clip_run vu1_native_clip_run
+#endif
+#if !defined(PS2_VU_GEOMETRY_BENCH) && !defined(PS2_VU_REFERENCE) && !defined(PS2_VU1_NATIVE_EXTERNAL)
 #include "vu1_native_geometry.h"
 #include "vu1_native_extra.h"
 #include "vu1_native_pass.h"
 #endif
+#endif
+
+#ifdef PS2_VU1_NATIVE_ONLY
+unsigned vu1_native_run_kernel(Vu *u, unsigned kind)
+{
+    switch (kind) {
+    case 8192: return native_geometry_3140(u);
+    case 4096: return native_geometry_0798(u);
+    case 2048: return native_particles_2e48(u);
+    case 1024: return native_particles_0e10(u);
+    case 512:  return native_geometry_2dc8(u);
+    case 256:  return native_geometry_1430(u);
+    case 128:  return native_skin_468(u);
+    case 64:   return native_geometry_800(u);
+    case 32:   return native_geometry_260(u);
+    case 16:   return native_geometry_20c(u);
+    case 8:    return native_geometry_17e0(u);
+    case 4:    return native_geometry_1638(u);
+    default:   return native_geometry_loop(u);
+    }
+}
+unsigned vu1_native_run_pass(Vu *u, unsigned i)
+{
+    switch (i) {
+    case 0: return native_light_1280(u);
+    case 1: return native_pose_640(u);
+    case 2: return native_setup_1ae0(u);
+#if defined(__ARM_NEON) && defined(__clang__)
+    case 3: return native_burst_2ae0(u);
+    case 4: return native_burst_light_2dc0(u);
+#endif
+    default: return 0;
+    }
+}
+#else
+#ifdef PS2_VU1_NATIVE_EXTERNAL
+unsigned vu1_native_run_kernel(Vu *u, unsigned kind);
+unsigned vu1_native_run_pass(Vu *u, unsigned i);
+static unsigned long long native_vertices, native_clipped_vertices;
 #endif
 
 #if defined(PS2_VU_AOT) && !defined(PS2_VU_GEOMETRY_BENCH) && !defined(PS2_VU_REFERENCE)
@@ -1385,7 +1458,7 @@ static int native_code_matches(const uint8_t *code, unsigned kind, unsigned star
 {
     static uint64_t checked[PS2_VU1_NATIVE_KINDS];  /* ps2_vu1_code_version + 1 */
     static uint8_t matched[PS2_VU1_NATIVE_KINDS];
-    if (GADDR(code) != 0x11008000) return native_code_compare(code, kind, start, end);
+    if (!vu1_is_game_code(code)) return native_code_compare(code, kind, start, end);
     const unsigned at = (unsigned)__builtin_ctz(kind);
     if (checked[at] != ps2_vu1_code_version + 1) {
         matched[at] = (uint8_t)native_code_compare(code, kind, start, end);
@@ -1397,12 +1470,22 @@ static int native_code_matches(const uint8_t *code, unsigned kind, unsigned star
 /* The passes of vu1_native_pass.h: where each starts, where it goes on (a loop's own start: the blocks run its last
    turn), and the words from `words` on that must be there. */
 static const struct { unsigned at, end, words_at, size; const uint32_t *words; unsigned (*run)(Vu *); } native_passes[] = {
+#ifdef PS2_VU1_NATIVE_EXTERNAL
+    {0x1280, 0x12d0, 0x1280, 0x50, native_light1280_words, NULL},
+    {0x640, 0x6c8, 0x640, 0x88, native_pose640_words, NULL},
+    {0x1ae0, 0x1cb0, 0x1ae0, 0x1d0, native_setup1ae0_words, NULL},
+#if defined(__ARM_NEON) && defined(__clang__)
+    {0x2ae0, 0x2ae0, 0x2ae0, 0x1e0, native_burst2ae0_words, NULL},
+    {0x2dc0, 0x2dc0, 0x2ce8, 0x138, native_burst2dc0_words, NULL},
+#endif
+#else
     {0x1280, 0x12d0, 0x1280, 0x50, native_light1280_words, native_light_1280},
     {0x640, 0x6c8, 0x640, 0x88, native_pose640_words, native_pose_640},
     {0x1ae0, 0x1cb0, 0x1ae0, 0x1d0, native_setup1ae0_words, native_setup_1ae0},
 #if defined(__ARM_NEON) && defined(__clang__)
     {0x2ae0, 0x2ae0, 0x2ae0, 0x1e0, native_burst2ae0_words, native_burst_2ae0},
     {0x2dc0, 0x2dc0, 0x2ce8, 0x138, native_burst2dc0_words, native_burst_light_2dc0},
+#endif
 #endif
 };
 enum { NATIVE_PASSES = sizeof native_passes / sizeof *native_passes };
@@ -1419,11 +1502,15 @@ static unsigned native_pass(Vu *u, unsigned i)
     static uint64_t checked[NATIVE_PASSES];
     static uint8_t matched[NATIVE_PASSES];
     const uint8_t *code = u->c->vu0_code;
-    if (GADDR(code) != 0x11008000 || checked[i] != ps2_vu1_code_version + 1) {
+    if (!vu1_is_game_code(code) || checked[i] != ps2_vu1_code_version + 1) {
         matched[i] = !memcmp(code + native_passes[i].words_at, native_passes[i].words, native_passes[i].size);
         checked[i] = ps2_vu1_code_version + 1;
     }
+#ifdef PS2_VU1_NATIVE_EXTERNAL
+    return matched[i] ? vu1_native_run_pass(u, i) : 0;
+#else
     return matched[i] ? native_passes[i].run(u) : 0;
+#endif
 }
 #endif
 
@@ -1462,34 +1549,45 @@ VU0C_INLINE __m128 vu0c_blend(__m128 old, __m128 v, int d)
     return _mm_or_ps(_mm_and_ps(m, v), _mm_andnot_ps(m, old));
 }
 VU0C_INLINE void vu0c_store(float *p, __m128 v, int d) { store_fields(p, _mm_castps_si128(v), d); }
+/* On 32-bit ARMv7 NEON, hardware always flushes denormals to zero, so operand4 (2 insns) matches arithmetic4 (8 insns). */
+#if defined(__ARM_NEON) && !defined(__aarch64__)
+#define VU0C_ARG(x) operand4(x)
+#else
+#define VU0C_ARG(x) arithmetic4(x)
+#endif
 VU0C_INLINE __m128 vu0c_add(__m128 a, __m128 b, int opaque)
 {
     if (opaque) PS2_OPAQUE_M128(a);
-    return _mm_add_ps(arithmetic4(a), arithmetic4(b));
+    return _mm_add_ps(VU0C_ARG(a), VU0C_ARG(b));
 }
 VU0C_INLINE __m128 vu0c_sub(__m128 a, __m128 b, int opaque)
 {
     if (opaque) PS2_OPAQUE_M128(a);
-    return _mm_sub_ps(arithmetic4(a), arithmetic4(b));
+    return _mm_sub_ps(VU0C_ARG(a), VU0C_ARG(b));
 }
 VU0C_INLINE __m128 vu0c_mul(__m128 a, __m128 b, int opaque)
 {
     if (opaque) PS2_OPAQUE_M128(a);
-    return _mm_mul_ps(arithmetic4(a), arithmetic4(b));
+    return _mm_mul_ps(VU0C_ARG(a), VU0C_ARG(b));
 }
 VU0C_INLINE __m128 vu0c_madd(__m128 acc, __m128 a, __m128 b, int opaque)
 {
     if (opaque) PS2_OPAQUE_M128(a);
-    return _mm_add_ps(arithmetic4(acc), _mm_mul_ps(arithmetic4(a), arithmetic4(b)));
+    return _mm_add_ps(VU0C_ARG(acc), _mm_mul_ps(VU0C_ARG(a), VU0C_ARG(b)));
 }
 VU0C_INLINE __m128 vu0c_msub(__m128 acc, __m128 a, __m128 b, int opaque)
 {
     if (opaque) PS2_OPAQUE_M128(a);
-    return _mm_sub_ps(arithmetic4(acc), _mm_mul_ps(arithmetic4(a), arithmetic4(b)));
+    return _mm_sub_ps(VU0C_ARG(acc), _mm_mul_ps(VU0C_ARG(a), VU0C_ARG(b)));
 }
 /* ITOF and FTOI: upper()'s VU0 expressions, lane by lane. */
 VU0C_INLINE __m128 vu0c_itof(__m128 a, int bc, int opaque)
 {
+#if defined(__ARM_NEON)
+    static const float inv_scale[4] = {1.0f, 1.0f / 16.0f, 1.0f / 4096.0f, 1.0f / 32768.0f};
+    if (opaque) PS2_OPAQUE_M128(a);
+    return vmulq_n_f32(vcvtq_f32_s32(vreinterpretq_s32_f32(a)), inv_scale[bc]);
+#else
     static const float scale[4] = {1.0f, 16.0f, 4096.0f, 32768.0f};
     uint32_t bits[4];
     float r[4];
@@ -1498,9 +1596,14 @@ VU0C_INLINE __m128 vu0c_itof(__m128 a, int bc, int opaque)
     for (int comp = 0; comp < 4; comp++)
         r[comp] = (float)(int32_t)bits[comp] / scale[bc];
     return _mm_loadu_ps(r);
+#endif
 }
 VU0C_INLINE __m128 vu0c_ftoi(__m128 a, int bc)
 {
+#if defined(__ARM_NEON)
+    static const float scale[4] = {1.0f, 16.0f, 4096.0f, 32768.0f};
+    return vu1_ftoi4(a, scale[bc]);
+#else
     static const int shift[4] = {0, 4, 12, 15};
     float s[4];
     uint32_t r[4];
@@ -1511,6 +1614,7 @@ VU0C_INLINE __m128 vu0c_ftoi(__m128 a, int bc)
         r[comp] = (uint32_t)v;
     }
     return _mm_loadu_ps((const float *)r);
+#endif
 }
 VU0C_INLINE uint32_t vu0c_lane_bits(__m128 v, int comp)
 {
@@ -1685,7 +1789,8 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
     if (native_geometry) native_key_targets[native_index]++;
 #endif
 #endif
-    memset(&u, 0, offsetof(Vu, vu1_file));  /* about 60k VU0 and 30k VU1 runs a second in a race */
+    memset(&u, 0, offsetof(Vu, vf_ready));  /* about 60k VU0 and 30k VU1 runs a second in a race */
+    int scoreboard_ready = 0;
     u.c = cpu;
     u.unit = unit; u.code_mask = mask; u.data_mask = unit ? 0x3FF : 0xFF;
     u.top = top; u.itop = itop; u.kick = kick; u.opaque = opaque;
@@ -1704,10 +1809,16 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
         if (native_geometry && pc == native_start / 8 && branch < 0 && !ending &&
             steps < MAX_STEPS - (native_kind >= 256 ? 262144 : 16384) &&
             native_code_matches(cpu->vu0_code, native_kind, native_start, native_end) &&
-            ((native_count = native_kind == 8192 ? native_geometry_3140(&u) : native_kind == 4096 ? native_geometry_0798(&u) :
+            ((native_count =
+#ifdef PS2_VU1_NATIVE_EXTERNAL
+                             vu1_native_run_kernel(&u, native_kind)
+#else
+                             native_kind == 8192 ? native_geometry_3140(&u) : native_kind == 4096 ? native_geometry_0798(&u) :
                              native_kind == 2048 ? native_particles_2e48(&u) : native_kind == 1024 ? native_particles_0e10(&u) : native_kind == 512 ? native_geometry_2dc8(&u) : native_kind == 256 ? native_geometry_1430(&u) : native_kind == 128 ? native_skin_468(&u) : native_kind == 64 ? native_geometry_800(&u) : native_kind == 16 ? native_geometry_20c(&u) :
                              native_kind == 32 ? native_geometry_260(&u) : native_kind == 4 ? native_geometry_1638(&u) :
-                             native_kind == 8 ? native_geometry_17e0(&u) : native_geometry_loop(&u)) ||
+                             native_kind == 8 ? native_geometry_17e0(&u) : native_geometry_loop(&u)
+#endif
+             ) ||
              native_kind < 64)) {  /* 08B0 and 0468 decline before writing anything: then they run pair by pair */
             unsigned count = native_count;
             if (!count || count > (unsigned)(MAX_STEPS - steps)) {
@@ -1764,6 +1875,10 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
             hi = translated->words[translated->count * 2 - 1];
         } else {
 #endif
+        if (!scoreboard_ready) {
+            memset(u.vf_ready, 0, sizeof u.vf_ready + sizeof u.component_ready);
+            scoreboard_ready = 1;
+        }
         lo = pair[0], hi = pair[1];
 #ifdef PS2_VU_COVERAGE
         if (unit) ps2_vu1_interpreted[pc]++;
@@ -1952,13 +2067,8 @@ int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
        nothing reads: under it, and under a vcallms (ps2asm.c), the word stays as it is (finding
        090 SP15: two host calls per call). */
 #if defined(__arm__) && defined(PS2_VU0_NO_STICKY)
-    uint32_t fpscr;
-    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
-    const int set_mode = (fpscr & (7u << 22)) != (7u << 22);
-    if (set_mode) {
-        const uint32_t v = fpscr | (7u << 22);
-        __asm__ volatile("vmsr fpscr, %0" :: "r"(v) : "memory");
-    }
+    /* Game thread fibers already run in HOST_FP_EE and ARMv7 NEON ignores FPSCR rounding; skip serializing vmrs/vmsr. */
+    const int set_mode = 0;
 #else
     unsigned control = host_fp_csr();
     const int set_mode = (control & ~0x3Fu) != 0xFFC0u;
@@ -2025,10 +2135,7 @@ int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
     } else
 #endif
         result = vu0_run_interp(cpu, addr);
-#if defined(__arm__) && defined(PS2_VU0_NO_STICKY)
-    if (set_mode)
-        __asm__ volatile("vmsr fpscr, %0" :: "r"(fpscr) : "memory");
-#else
+#if !(defined(__arm__) && defined(PS2_VU0_NO_STICKY))
     if (set_mode)
         host_fp_set_csr(control);
 #endif
@@ -2066,3 +2173,4 @@ int ps2_vu1_run(ps2_cpu *cpu, unsigned addr, unsigned top, unsigned itop,
 #endif
     return result;
 }
+#endif /* !PS2_VU1_NATIVE_ONLY */

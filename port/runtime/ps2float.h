@@ -49,6 +49,26 @@ static inline float ps2_float_sub(float a, float b)
 static inline float ps2_float_mul(float a, float b)
 { return ps2_float_result((double)ps2_float_input(a) * (double)ps2_float_input(b)); }
 #endif
+#if defined(PS2_VITA_ARM) && !defined(PS2_VITA_EXACT)
+static inline float ps2_float_div(float a, float b)
+{
+    uint32_t x, y;
+    __builtin_memcpy(&x, &a, 4); __builtin_memcpy(&y, &b, 4);
+    if (!(y & 0x7fffffffu)) {
+        x = ((x ^ y) & 0x80000000u) | 0x7f7fffffu;
+        __builtin_memcpy(&a, &x, 4);
+        return a;
+    }
+    return a / b;
+}
+static inline float ps2_float_sqrt(float a) { return __builtin_sqrtf(__builtin_fabsf(a)); }
+static inline int32_t ps2_float_to_int(float a)
+{
+    if (a >= 2147483648.0f) return INT32_MAX;
+    if (a <= -2147483648.0f) return INT32_MIN;
+    return (int32_t)a;
+}
+#else
 static inline float ps2_float_div(float a, float b)
 {
     a = ps2_float_input(a); b = ps2_float_input(b);
@@ -71,6 +91,7 @@ static inline int32_t ps2_float_to_int(float a)
     if (a <= -2147483648.0f) return INT32_MIN;
     return (int32_t)a;
 }
+#endif
 
 /* The EE FPU as PCSX2 runs it (pcsx2/x86/iFPU.cpp, v2.8.2; independently implemented). EE code runs
    with results rounded toward zero (kernel.c ee_float_mode), which MUL, RSQRT and CVT.S.W follow.
@@ -106,10 +127,11 @@ static inline float ps2_float_nearest(double value)
 #if defined(PS2_VITA_ARM) && !defined(PS2_VITA_EXACT)
 static inline float ps2_ee_add(float a, float b) { return a + b; }
 static inline float ps2_ee_sub(float a, float b) { return a - b; }
+static inline float ps2_ee_div(float a, float b) { return ps2_float_div(a, b); }
+static inline float ps2_ee_sqrt(float a) { return __builtin_sqrtf(__builtin_fabsf(a)); }
 #else
 static inline float ps2_ee_add(float a, float b) { ps2_ee_align(&a, &b); return ps2_float_add(a, b); }
 static inline float ps2_ee_sub(float a, float b) { ps2_ee_align(&a, &b); return ps2_float_sub(a, b); }
-#endif
 static inline float ps2_ee_div(float a, float b)
 {
     uint32_t y;
@@ -125,6 +147,7 @@ static inline float ps2_ee_div(float a, float b)
 }
 static inline float ps2_ee_sqrt(float a)
 { return ps2_float_input(ps2_float_nearest(__builtin_sqrt((double)__builtin_fabsf(ps2_float_input(a))))); }
+#endif
 
 /* VU RSQRT has a distinct zero/zero result, unlike EE DIV. */
 static inline float ps2_vu_rsqrt(float a, float b)

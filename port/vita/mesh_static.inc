@@ -243,7 +243,8 @@ static int mesh_static_send(unsigned addr)
     mesh_static_key(m, base, n, pose, key, &entries);
     MeshStatic *set = &mesh_statics[(key[0] ^ key[0] >> 16) % STATIC_SETS * STATIC_WAYS], *e = NULL, *room = NULL;
     for (unsigned i = 0; i < STATIC_WAYS && !e; i++) {
-        if (set[i].state && !memcmp(set[i].key, key, sizeof key)) e = &set[i];
+        if (set[i].state && set[i].key[0] == key[0] && set[i].key[1] == key[1] &&
+            set[i].key[2] == key[2] && set[i].key[3] == key[3]) e = &set[i];
         else if (!room && !set[i].state) room = &set[i];
     }
     if (!e) {   /* the first time: only its key, in a free place or one of a batch not kept */
@@ -269,8 +270,13 @@ static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q1
     static MeshCounts counts;
     static struct { GsMeshHeader h; GsMeshObject o; } item;
     MeshInput in = {.vf = vu1.vf, .memory = vu1.vu0_mem, .base = base, .object = mesh.object, .count = &counts};
-    if (prog->colour == MESH_COLOUR_SCALED)
-        for (unsigned i = 0; i < 4; i++) if (!((item.o.tint[i] = vu1.vf[31].f[i]) >= 0)) return 0;
+    if (prog->colour == MESH_COLOUR_SCALED) {
+        const float32x4_t t = vld1q_f32(vu1.vf[31].f);
+        const uint32x4_t ok = vcgeq_f32(t, vdupq_n_f32(0.0f));
+        const uint32x2_t all = vand_u32(vget_low_u32(ok), vget_high_u32(ok));
+        if (!(vget_lane_u32(all, 0) & vget_lane_u32(all, 1))) return 0;
+        vst1q_f32(item.o.tint, t);
+    }
     if (!mesh_header(&in, prog, &item.h)) return 0;
     const MeshPose *pose = prog->colour >= MESH_COLOUR_LIT_D5 ? mesh_posed : NULL;
     const int seen = pose && pose->kind ? 2 : mesh_static_seen(e, &vu1.vf[1], item.h.clip);   /* a posed one's box is not known */
