@@ -59,14 +59,22 @@ QUEUE_COUNTER(waiting);
 static int initialized;
 static int adaptive_waits;
 static int spike_waits;
+static uint32_t cached_consumed;
 static double spin_seconds = -1;  /* DHD_SPIN_US, read at the first long wait (idle_wait) */
 static _Thread_local double spin_end, spin_returned;  /* this thread's wait's spin, and its last return */
 
 /* Reads only acquire ownership published by the other side. A locked RMW here
    unnecessarily takes exclusive ownership of its cache line on every poll.
-   Keep the exchanging publications and sleep announcements below: their full
-   barriers also order each publication before the subsequent waiter check. */
+   publish() uses a release store + seq_cst fence instead of atomic_exchange so ARMv7
+   avoids ldrex/strex exclusive monitor contention while preserving the Dekker order
+   before wake()'s relaxed check of the sleeper flag. */
 static uint32_t position(_Atomic uint32_t *p) { return atomic_load_explicit(p, memory_order_acquire); }
+static uint32_t relaxed(_Atomic uint32_t *p) { return atomic_load_explicit(p, memory_order_relaxed); }
+static void publish(_Atomic uint32_t *p, uint32_t v)
+{
+    atomic_store_explicit(p, v, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+}
 
 /* An auto-reset event: wakes the sleeper, or makes its next wait return at once. Set only while
    it is clear, so a burst of packets leaves one wakeup, not one per packet. SIGNALLED beside the
@@ -74,7 +82,7 @@ static uint32_t position(_Atomic uint32_t *p) { return atomic_load_explicit(p, m
 #define SIGNALLED 0x80000000u
 static void wake(_Atomic uint32_t *flag, SDL_Semaphore *event)
 {
-    uint32_t sleepers = position(flag);
+    uint32_t sleepers = relaxed(flag);
     if (!sleepers || (sleepers & SIGNALLED) || (atomic_fetch_or(flag, SIGNALLED) & SIGNALLED)) return;
     SDL_SignalSemaphore(event);
 }
@@ -283,7 +291,7 @@ static int SDLCALL consume(void *unused)
 #endif
     unsigned idle_budget = 1024;
     for (;;) {
-        uint32_t at = position(&consumed);
+        uint32_t at = relaxed(&consumed);
         if (at == position(&written)) {
             if (position(&stopping)) return 0;
             int64_t idle = tl_begin();
@@ -301,7 +309,7 @@ static int SDLCALL consume(void *unused)
             execute(packet->unit, (const uint32_t *)(packet + 1), packet->words);
             worker_end(start);
         }
-        atomic_exchange(&consumed, at + packet->bytes);
+        publish(&consumed, at + packet->bytes);
         wake(&waiting, retired);
     }
 }
@@ -362,6 +370,7 @@ static void initialize(void)
     /* Cross the 32-bit publication counter rollover during the stress test. */
     written = consumed = 0xFFFFF800u;
 #endif
+    cached_consumed = position(&consumed);
 #if !defined(GRAPHICS_QUEUE_TEST) || defined(GS_QUEUE_TEST)
     gs_queue_initialize();
 #endif
@@ -399,16 +408,19 @@ static void feed_words(int unit, const uint32_t *words, uint32_t count)
     while (count) {
         unsigned take = count > RING_BYTES / 16 ? RING_BYTES / 16 : count;
         unsigned bytes = (sizeof(Packet) + take * 4 + 15) & ~15u;
-        uint32_t at = position(&written);
+        uint32_t at = relaxed(&written);
         unsigned tail = RING_BYTES - (at & (RING_BYTES - 1));
         unsigned wrap = bytes > tail ? tail : 0;
-        if (RING_BYTES - (at - position(&consumed)) < bytes + wrap) {
+        if (RING_BYTES - (at - cached_consumed) < bytes + wrap)
+            cached_consumed = position(&consumed);
+        if (RING_BYTES - (at - cached_consumed) < bytes + wrap) {
             int64_t full = tl_begin();
             uint32_t observed;
             while (RING_BYTES - (at - (observed = position(&consumed))) < bytes + wrap) {
                 away_turn("a full drawing queue");
                 wait_retired(observed);
             }
+            cached_consumed = observed;
             tl_add(TL_EE_FULL, full);
         }
         if (wrap) {
@@ -419,7 +431,7 @@ static void feed_words(int unit, const uint32_t *words, uint32_t count)
         Packet *packet = (Packet *)(ring + (at & (RING_BYTES - 1)));
         *packet = (Packet){bytes, (unsigned)unit, take, unit == 1 ? GADDR(words) : 0};
         memcpy(packet + 1, words, take * 4);
-        atomic_exchange(&written, at + bytes);
+        publish(&written, at + bytes);
         wake(&sleeping, available);
         words += take; count -= take;
     }

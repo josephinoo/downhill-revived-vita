@@ -31,13 +31,13 @@ static uint32_t gs_cached_consumed;
 static int gs_batching;
 static void gs_publish(void)
 {
-    if (gs_pending == gs_position(&gs_written)) return;
-    atomic_exchange(&gs_written, gs_pending);
+    if (gs_pending == relaxed(&gs_written)) return;
+    publish(&gs_written, gs_pending);
     wake(&gs_sleeping, gs_available);
 }
 static void gs_batch_begin(void)
 {
-    gs_pending = gs_position(&gs_written);
+    gs_pending = relaxed(&gs_written);
     gs_batching = 1;
 }
 static void gs_batch_end(void)
@@ -109,7 +109,7 @@ static int SDLCALL gs_consume(void *unused)
     unsigned idle_budget = 1024;
     fp_set_control(FP_IEEE(fp_control()));  /* IEEE (graphics_queue.c's macros: MXCSR, or FPCR on arm64) */
     for (;;) {
-        uint32_t at = gs_position(&gs_consumed);
+        uint32_t at = relaxed(&gs_consumed);
         if (at == gs_position(&gs_written)) {
             if (gs_position(&gs_stopping))
                 return 0;
@@ -127,7 +127,7 @@ static int SDLCALL gs_consume(void *unused)
             if (start)
                 gs_profile_busy += host_wall_seconds() - start;
         }
-        atomic_exchange(&gs_consumed, at + p->bytes);
+        publish(&gs_consumed, at + p->bytes);
         wake(&gs_waiting, gs_retired);
     }
 }
@@ -190,7 +190,7 @@ void graphics_gif_feed(unsigned path, const uint32_t *words, unsigned count)
     while (count) {
         unsigned take = count > GS_RING_BYTES / 16 ? GS_RING_BYTES / 16 : count;
         unsigned bytes = (sizeof(GsPacket) + take * 4 + 15) & ~15u;
-        uint32_t at = gs_batching ? gs_pending : gs_position(&gs_written);
+        uint32_t at = gs_batching ? gs_pending : relaxed(&gs_written);
         unsigned tail = GS_RING_BYTES - (at & (GS_RING_BYTES - 1)), wrap = bytes > tail ? tail : 0;
         /* A previously observed retired position remains a safe lower bound.
            Refresh it only when that bound no longer leaves enough room. */
@@ -220,7 +220,7 @@ void graphics_gif_feed(unsigned path, const uint32_t *words, unsigned count)
         p->provenance = graphics_provenance;
         memcpy(p + 1, words, take * 4);
         gs_pending = at + bytes;
-        if (!gs_batching || gs_pending - gs_position(&gs_written) >= 65536)
+        if (!gs_batching || gs_pending - relaxed(&gs_written) >= 65536)
             gs_publish();
         words += take;
         count -= take;

@@ -336,7 +336,7 @@ static void mesh_kicked(unsigned qword)
 static int mesh_enabled(void)
 {
     static int applied = -1, applied_mode = -1, reported, no_renderer;
-    int setting = __atomic_load_n(&gs_mesh_setting, __ATOMIC_ACQUIRE);
+    int setting = __atomic_load_n(&gs_mesh_setting, __ATOMIC_RELAXED);
     int mode = __atomic_load_n(&gs_mesh_mode, __ATOMIC_RELAXED);
     if (setting < 0) setting = 0;   /* not read yet (host_settings_load reads it before the game runs) */
     unsigned loops = (unsigned)setting & GS_MESH_ALL;
@@ -1072,6 +1072,25 @@ static void mesh_emulated(unsigned addr, unsigned mscnt)
     mesh_emulated_other++;
 }
 
+static int mesh_program_index(uint32_t vi13)
+{
+    switch (vi13) {
+    case 0x011: return 0;
+    case 0x2C9: return 1;
+    case 0x100: return 2;
+    case 0x0E0: return 3;
+    case 0x2FE: return 4;
+    case 0x20C: return 5;
+    case 0x260: return 6;
+    case 0x288: return 7;
+    case 0x616: return 8;
+    case 0x154: return 9;
+    case 0x186: return 10;
+    case 0x5BD: return 11;
+    default: return -1;
+    }
+}
+
 static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
 {
     if (!mesh_enabled()) return 0;
@@ -1079,8 +1098,8 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
     if (!mscnt || (addr != 0x1040 && addr != 0x1CB0 && addr != 0x12E0 && addr != 0x0590 && addr != 0x06E0 &&
                    addr != 0x3258))
         return 0;
-    for (unsigned p = 0; p < MESH_PROGRAMS; p++)
-        if (vu1.vi[13] == mesh_programs[p].vi13 && (mesh.enabled >> p & 1)) mesh.object = (int)p;
+    const int p = mesh_program_index(vu1.vi[13]);
+    if (p >= 0 && (mesh.enabled >> p & 1)) mesh.object = p;
     if (mesh.object < 0 || !mesh_overlay_b()) return mesh.object = -1, 0;
 #ifdef __vita__
     const int pass_ran = !mesh_posed;   /* else the shader does it and the pool stays as it came (mesh_static.inc) */
@@ -1096,10 +1115,11 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
     float parity = vu1.vf[6].f[0];
     /* The item's maths is the loop's, so it rounds as the VU does (toward zero, FTZ/DAZ; as
        ps2_vu1_run sets it): the positions it makes are then the VU's own bits (finding 249). */
-    unsigned control = host_fp_csr();
 #ifdef __arm__
+    const unsigned control = 0;
     const int set_mode = 0;   /* graphics_queue.c's FP_IEEE: ARMv7's NEON has one mode */
 #else
+    unsigned control = host_fp_csr();
     const int set_mode = (control & ~0x3Fu) != 0xFFC0u;
 #endif
     if (set_mode) host_fp_set_csr((control & ~0x603Fu) | 0xFFC0u);

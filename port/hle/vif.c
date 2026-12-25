@@ -937,7 +937,8 @@ static void unpack_run(Vif *v, const uint32_t *words, uint32_t n)
         int bits, count;
         unpack_format(cmd, &bits, &count);
         if (n * 32 >= num * (uint32_t)(bits * count) &&
-            unpack_neon(data_mem(v->unit), data_qwords(v->unit), v->addr, stride, cmd, v->code >> 14 & 1, v->mask, words, num)) {
+            unpack_neon(data_mem(v->unit), data_qwords(v->unit), v->addr, stride, cmd, v->code >> 14 & 1, v->mask,
+                        v->row, v->col[0], words, num)) {
             v->written = num;
             v->addr += num * stride;
             return;
@@ -1119,10 +1120,12 @@ void vif_feed(int unit, const uint32_t *words, uint32_t n)
 static void vif_words(Vif *v, const uint32_t *words, uint32_t n)
 {
     const int unit = v->unit;
+    const int watched = unit && codes_watched();
     uint32_t i = 0;
     while (i < n) {
         uint32_t cmd, take;
         if (v->need == 0) {
+            if (!words[i] && !watched) { i++; continue; }
 #if defined(__vita__) && !defined(DHD_VIF0_ONLY)
             if (!block_quiet) block_record.at = i;
 #endif
@@ -1137,15 +1140,27 @@ static void vif_words(Vif *v, const uint32_t *words, uint32_t n)
             static unsigned traced_mpg;
             if (unit && trace_enabled(unit) && traced_mpg++ < 100)
                 hle_log("vif1 MPG %X words %u first %08X from %p\n", v->addr, take, words[i], words + i);
-            for (k = 0; k < take; k++, v->addr += 4) {
-                uint32_t was;
-                memcpy(&was, m + (v->addr % size), 4);
-                if (was != words[i + k]) {
-                    memcpy(m + (v->addr % size), &words[i + k], 4);
+            const uint32_t off = v->addr & (size - 1), bytes = take * 4u;
+            if (off + bytes <= size) {
+                if (memcmp(m + off, words + i, bytes)) {
+                    memcpy(m + off, words + i, bytes);
 #if !defined(DHD_VIF0_ONLY)
                     if (unit) ps2_vu1_code_version++;
 #endif
                     if (!unit) ps2_vu0_code_version++;  /* the native VU0 routines match again (vu0_interp.c) */
+                }
+                v->addr += bytes;
+            } else {
+                for (k = 0; k < take; k++, v->addr += 4) {
+                    uint32_t was;
+                    memcpy(&was, m + (v->addr % size), 4);
+                    if (was != words[i + k]) {
+                        memcpy(m + (v->addr % size), &words[i + k], 4);
+#if !defined(DHD_VIF0_ONLY)
+                        if (unit) ps2_vu1_code_version++;
+#endif
+                        if (!unit) ps2_vu0_code_version++;  /* the native VU0 routines match again (vu0_interp.c) */
+                    }
                 }
             }
         } else if ((cmd & 0x60) == 0x60)

@@ -129,21 +129,10 @@ static MeshPose *mesh_pose_here(unsigned kind)
 }
 
 /* A pass over a pool, before the VU would run it: 1 when the shader does it. */
-static uint32_t dbg_sum(unsigned from, unsigned n) { uint32_t h = 7; for (unsigned i = 0; i < n * 4; i++) h = h * 31 + vu1.vu0_mem[from + i / 4].w[i % 4]; return h; }
-static int dbg_on(void)
-{
-    static int from = -1, to; static unsigned lines;
-    if (from < 0) { const char *s = getenv("DHD_DBG_FIELDS"); from = 0; if (s) sscanf(s, "%d-%d", &from, &to); }
-    return (int)kernel_vsync_count >= from && (int)kernel_vsync_count <= to && lines++ < 4000;
-}
 static int mesh_pose_pass(unsigned addr, int mscnt)
 {
-    if (!mscnt && mesh_overlay_b() && (addr == 0 || addr == 0x10 || addr == 0x20 || addr == 0x40) && dbg_on()) {
-        blocks_settle();
-        const uint32_t *c = vu1.vu0_mem[180].w;
-        hle_log("dbg pass %02X vi13 %X count %X %X %X %u pool %08X.. bones %08X vi1 %X vi2 %X\n", addr, vu1.vi[13], c[0], c[1], c[2], c[3], dbg_sum(181, 1), dbg_sum(856, 108), vu1.vi[1], vu1.vi[2]);
-    }
     if (mscnt) return 0;
+    if ((addr == 0x30 || addr == 0x50) && mesh_overlay_b()) return 0;   /* kicks a GIF packet below the pool */
     mesh_posed = NULL;
     if ((addr != 0 && addr != 0x10 && addr != 0x20 && addr != 0x40) || !mesh_skins_on() || !mesh_overlay_b() ||
         !((vu1.vi[13] == 0x20C && mesh.enabled & 1 << 5) || (vu1.vi[13] == 0x260 && mesh.enabled & 1 << 6))) return 0;
@@ -160,25 +149,39 @@ static int mesh_pose_pass(unsigned addr, int mscnt)
 }
 
 /* The box under the loop's matrix: 0 beside the picture or behind the eye, 1 in front of the near bound, 2 across it.
-   The picture's edges as mesh_positions_neon has them. */
+   The picture's edges as mesh_positions_neon has them. Kept pure NEON (no VFP inside the loop) to avoid A9 pipeline flushes. */
 static int mesh_static_seen(const MeshStatic *e, const ps2_q128 *matrix, const float clip[4])
 {
     const float32x2_t high = {2048 + 328, 2048 + 120}, low = {2048 - 328, 2048 - 120};
-    float32x4_t off = vdupq_n_f32(0), reach = off;
-    float w = matrix[3].f[3], depth = 0;
-    for (unsigned j = 0; j < 4; j++) {
-        const float32x2_t xy = vld1_f32(matrix[j].f), ww = vdup_n_f32(matrix[j].f[3]);
-        const float32x4_t side = vcombine_f32(vsub_f32(xy, vmul_f32(high, ww)), vsub_f32(vmul_f32(low, ww), xy));
-        if (j == 3) { off = vaddq_f32(off, side); break; }
-        off = vmlaq_n_f32(off, side, e->centre[j]);
-        reach = vmlaq_n_f32(reach, vabsq_f32(side), e->half[j]);
-        w += matrix[j].f[3] * e->centre[j];
-        depth += fabsf(matrix[j].f[3]) * e->half[j];
-    }
+    const float32x4_t m0 = vld1q_f32(matrix[0].f), m1 = vld1q_f32(matrix[1].f),
+                      m2 = vld1q_f32(matrix[2].f), m3 = vld1q_f32(matrix[3].f);
+    const float32x2_t w0 = vdup_lane_f32(vget_high_f32(m0), 1), w1 = vdup_lane_f32(vget_high_f32(m1), 1),
+                      w2 = vdup_lane_f32(vget_high_f32(m2), 1), w3 = vdup_lane_f32(vget_high_f32(m3), 1);
+    const float32x2_t xy0 = vget_low_f32(m0), xy1 = vget_low_f32(m1), xy2 = vget_low_f32(m2), xy3 = vget_low_f32(m3);
+    const float32x4_t s0 = vcombine_f32(vsub_f32(xy0, vmul_f32(high, w0)), vsub_f32(vmul_f32(low, w0), xy0));
+    const float32x4_t s1 = vcombine_f32(vsub_f32(xy1, vmul_f32(high, w1)), vsub_f32(vmul_f32(low, w1), xy1));
+    const float32x4_t s2 = vcombine_f32(vsub_f32(xy2, vmul_f32(high, w2)), vsub_f32(vmul_f32(low, w2), xy2));
+    const float32x4_t s3 = vcombine_f32(vsub_f32(xy3, vmul_f32(high, w3)), vsub_f32(vmul_f32(low, w3), xy3));
+    const float32x2_t c01 = vld1_f32(e->centre), h01 = vld1_f32(e->half);
+    const float32x2_t c2_1 = {e->centre[2], 1.0f}, h2_0 = {e->half[2], 0.0f};
+    float32x4_t off = vmlaq_lane_f32(s3, s0, c01, 0);
+    off = vmlaq_lane_f32(off, s1, c01, 1);
+    off = vmlaq_lane_f32(off, s2, c2_1, 0);
+    float32x4_t reach = vmulq_lane_f32(vabsq_f32(s0), h01, 0);
+    reach = vmlaq_lane_f32(reach, vabsq_f32(s1), h01, 1);
+    reach = vmlaq_lane_f32(reach, vabsq_f32(s2), h2_0, 0);
     /* a side the whole box is past: off - reach > 0, so reach - off has its sign bit */
     const uint32x4_t past = vshrq_n_u32(vreinterpretq_u32_f32(vsubq_f32(reach, off)), 31);
     const uint32x2_t any = vorr_u32(vget_low_u32(past), vget_high_u32(past));
-    if ((vget_lane_u32(any, 0) | vget_lane_u32(any, 1)) || w + depth <= 0) return 0;
+    if (vget_lane_u32(any, 0) | vget_lane_u32(any, 1)) return 0;
+    const float32x4_t mw = vcombine_f32(vzip_f32(vget_high_f32(m0), vget_high_f32(m1)).val[1],
+                                        vzip_f32(vget_high_f32(m2), vget_high_f32(m3)).val[1]);
+    const float32x4_t wp = vmulq_f32(mw, vcombine_f32(c01, c2_1));
+    const float32x4_t dp = vmulq_f32(vabsq_f32(mw), vcombine_f32(h01, h2_0));
+    const float32x2_t wd = vpadd_f32(vadd_f32(vget_low_f32(wp), vget_high_f32(wp)),
+                                     vadd_f32(vget_low_f32(dp), vget_high_f32(dp)));
+    const float w = vget_lane_f32(wd, 0), depth = vget_lane_f32(wd, 1);
+    if (w + depth <= 0) return 0;
     const float near_bound = -fabsf(clip[3]) - clip[2];
     return w - depth > 0 && w - depth >= near_bound ? 1 : 2;
 }
@@ -209,23 +212,17 @@ static int mesh_static_send(unsigned addr)
     const ps2_q128 *m = vu1.vu0_mem;
     const unsigned base = vu1.vi[2] & 1023, n = m[base].w[0] & 0x7FFF;
     const int lit = prog->colour == MESH_COLOUR_LIT_D5 || prog->colour == MESH_COLOUR_LIT || prog->colour == MESH_COLOUR_HIGHLIGHT;
-    if (lit && dbg_on()) {
-        unsigned most = 0, least = 9999;
-        if (block_batch) hle_log("dbg   batch sent\n");
-        else {
-            for (unsigned k = 0; k < n; k++) { const unsigned at = m[base + 1 + 3 * k].w[3] & 0xFFFF; if (at > most) most = at; if (at < least) least = at; }
-            hle_log("dbg   batch %s at %X: %u vertices, entries %u-%u\n", prog->name, base, n, least, most);
-        }
-    }
     if (prog->colour == MESH_COLOUR_HIGHLIGHT && addr == 0x1CB0 && on && mesh_skins_on()) {   /* no pass: its first batch */
         MeshPose *e = block_pose ? block_pose : mesh_pose_here(POSE_NONE);
         mesh_posed = NULL;   /* (the last pass's, of another pool) */
         if (e && e->state == 1) mesh_pose_take(e, m);
     }
     MeshPose *pose = lit ? mesh_posed : NULL;
+    static int has_verts;
+    if (!has_verts && __atomic_load_n(&vita_static_vertices, __ATOMIC_ACQUIRE)) has_verts = 1;
     if (!on || mesh.mode != MESH_SKIP || (!pose && prog->colour != MESH_COLOUR_SCALED && prog->colour != MESH_COLOUR_RAW) ||
         prog->st > MESH_ST_OFFSET || prog->ortho || prog->tag_loi || n < 3 || n > GS_MESH_MAX_VERTICES || base + 1 + 3 * n > 1024 ||
-        !__atomic_load_n(&vita_static_vertices, __ATOMIC_ACQUIRE)) {
+        !has_verts) {
         if (pose) return mesh_pose_drop();
         if (block_batch) block_break();
         return 0;
