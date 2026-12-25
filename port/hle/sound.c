@@ -90,25 +90,34 @@ static const int32_t k_filter[5][2] = {
 
 SND_INLINE uint8_t adpcm_block_inline(SndAdpcm *st, const uint8_t *block, int16_t out[28])
 {
-    int shift = block[0] & 0xF;
-    int filter = (block[0] >> 4) & 0xF;
-    int32_t f0, f1;
-    int i;
+    uint8_t b[16] SND_NO_INIT;
+    int shift, filter, i;
+    int32_t f0, f1, p1 = st->prev1, p2 = st->prev2;
+    memcpy(b, block, 16);
+    shift = b[0] & 0xF;
+    filter = (b[0] >> 4) & 0xF;
     if (filter > 4) filter = 0;
-    f0 = k_filter[filter][0], f1 = k_filter[filter][1];
-    for (i = 0; i < 28; i++) {
-        int byte = block[2 + i / 2];
-        int nib = (i & 1) ? (byte >> 4) : (byte & 0xF);
+    f0 = k_filter[filter][0]; f1 = k_filter[filter][1];
+    for (i = 0; i < 14; i++) {
+        int byte = b[2 + i];
+        int nib0 = byte & 0xF, nib1 = byte >> 4;
         int32_t s;
-        if (nib > 7) nib -= 16;
-        s = ((nib * 4096) >> shift) + ((st->prev1 * f0 + st->prev2 * f1 + 32) >> 6);
+        if (nib0 > 7) nib0 -= 16;
+        s = ((nib0 * 4096) >> shift) + ((p1 * f0 + p2 * f1 + 32) >> 6);
         if (s > 32767) s = 32767;
         if (s < -32768) s = -32768;
-        out[i] = (int16_t)s;
-        st->prev2 = st->prev1;
-        st->prev1 = s;
+        out[i * 2] = (int16_t)s;
+        p2 = p1; p1 = s;
+        if (nib1 > 7) nib1 -= 16;
+        s = ((nib1 * 4096) >> shift) + ((p1 * f0 + p2 * f1 + 32) >> 6);
+        if (s > 32767) s = 32767;
+        if (s < -32768) s = -32768;
+        out[i * 2 + 1] = (int16_t)s;
+        p2 = p1; p1 = s;
     }
-    return block[1];
+    st->prev1 = p1;
+    st->prev2 = p2;
+    return b[1];
 }
 
 uint8_t snd_adpcm_block(SndAdpcm *st, const uint8_t *block, int16_t out[28])
@@ -132,7 +141,7 @@ void snd_volume_set(SndVolume *v, uint16_t reg)
     if (!(reg & 0x8000)) v->level = (int16_t)(uint16_t)(reg * 2u);
 }
 
-int32_t snd_volume_tick(SndVolume *v)
+SND_INLINE int32_t volume_tick_inline(SndVolume *v)
 {
     int shift, step, dec, exp, negative, change;
     uint32_t inc;
@@ -158,7 +167,12 @@ int32_t snd_volume_tick(SndVolume *v)
     return v->level;
 }
 
-static void snd_adsr_prepare(SndAdsr *e, int phase)
+int32_t snd_volume_tick(SndVolume *v)
+{
+    return volume_tick_inline(v);
+}
+
+SND_INLINE void snd_adsr_prepare(SndAdsr *e, int phase)
 {
     int shift, step, exp, dec = phase != 0;
     if (phase == 0) {
@@ -630,7 +644,7 @@ SND_INLINE int32_t voice_interpolated(Voice *v)
             else next = UINT32_MAX;
         }
         if (next == UINT32_MAX) memset(v->preview, 0, sizeof v->preview);
-        else snd_adpcm_block(&decoder, v->adpcm + next * 16, v->preview);
+        else adpcm_block_inline(&decoder, v->adpcm + next * 16, v->preview);
         v->preview_ready = 1;
     }
     for (i = 0; i < 4; i++) {
@@ -937,8 +951,8 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
             }
             s = voice_interpolated(&lv);
             if (sweep) {
-                lv.vol_l = snd_volume_tick(&lv.gain[0]);
-                lv.vol_r = snd_volume_tick(&lv.gain[1]);
+                lv.vol_l = volume_tick_inline(&lv.gain[0]);
+                lv.vol_r = volume_tick_inline(&lv.gain[1]);
             }
             s = (s * level) >> 15;
             left = (s * lv.vol_l) >> 15; right = (s * lv.vol_r) >> 15;
@@ -976,8 +990,8 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
         Stream ls SND_NO_INIT;
         int k;
         if (!sp->used || sp->paused || g0 + (uint64_t)n <= sp->play_at) continue;
+        stream_mix_parameters(sp);
         ls = *sp;
-        stream_mix_parameters(&ls);
         for (k = 0; k < n; k++) {
             uint64_t g = g0 + 1 + (uint64_t)k;
             int ch, level;
@@ -1014,8 +1028,10 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
                             ls.block = 0;
                             ls.source_samples = 0;
                         } else if (ls.queue) {
-                            stream_next(&ls);
-                            stream_mix_parameters(&ls);
+                            *sp = ls;
+                            stream_next(sp);
+                            stream_mix_parameters(sp);
+                            ls = *sp;
                         } else if (ls.info.loop_byte || (!ls.disc_managed && ls.repeat)) {
                             ls.block = ls.info.loop_byte ? ls.info.loop_byte / 16 : ls.loop_block;
                             ls.source_samples = ls.block * BLOCK_SAMPLES;
@@ -1028,7 +1044,7 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
         *sp = ls;
     }
     for (i = 0; i < 2; i++)
-        reverb_block(&reverbs[i], wet_any[i] ? wet[i] : NULL, dry, n,
+        reverb_block(&reverbs[i], wet[i], wet_any[i], dry, n,
                      reverb_depth[i][0], reverb_depth[i][1], &snd_wet_samples[i]);
 }
 

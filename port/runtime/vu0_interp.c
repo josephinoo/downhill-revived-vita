@@ -188,6 +188,18 @@ static inline __attribute__((always_inline)) __m128 lane4(__m128 v, int comp)
 static inline __attribute__((always_inline)) void store_fields(void *p, __m128i v, int d)
 {
     if (d == 15) { _mm_storeu_si128((__m128i *)p, v); return; }
+#if defined(__ARM_NEON)
+    if (d == 14) {
+        float32x4_t fv = _mm_castsi128_ps(v);
+        vst1_f32((float *)p, vget_low_f32(fv));
+        vst1q_lane_f32((float *)p + 2, fv, 2);
+        return;
+    }
+    if (d == 8) { vst1q_lane_f32((float *)p, _mm_castsi128_ps(v), 0); return; }
+    if (d == 4) { vst1q_lane_f32((float *)p + 1, _mm_castsi128_ps(v), 1); return; }
+    if (d == 2) { vst1q_lane_f32((float *)p + 2, _mm_castsi128_ps(v), 2); return; }
+    if (d == 1) { vst1q_lane_f32((float *)p + 3, _mm_castsi128_ps(v), 3); return; }
+#endif
     __m128i keep = _mm_setr_epi32(d & 8 ? 0 : -1, d & 4 ? 0 : -1, d & 2 ? 0 : -1, d & 1 ? 0 : -1);
     __m128i old = _mm_loadu_si128((const __m128i *)p);
     _mm_storeu_si128((__m128i *)p, _mm_or_si128(_mm_and_si128(keep, old), _mm_andnot_si128(keep, v)));
@@ -1492,9 +1504,16 @@ enum { NATIVE_PASSES = sizeof native_passes / sizeof *native_passes };
 /* The pass that starts at pc, or NATIVE_PASSES */
 static inline __attribute__((always_inline)) unsigned native_pass_at(unsigned pc)
 {
-    unsigned i = 0;
-    while (i < NATIVE_PASSES && native_passes[i].at != pc * 8) i++;
-    return i;
+    switch (pc) {
+    case 0x1280 / 8: return 0;
+    case 0x0640 / 8: return 1;
+    case 0x1ae0 / 8: return 2;
+#if defined(__ARM_NEON) && defined(__clang__)
+    case 0x2ae0 / 8: return 3;
+    case 0x2dc0 / 8: return 4;
+#endif
+    default: return NATIVE_PASSES;
+    }
 }
 /* The pairs the pass ran, 0 for none */
 static unsigned native_pass(Vu *u, unsigned i)
@@ -1729,7 +1748,7 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
     unsigned pc = (addr / 8) & mask;
     int branch = -1, ending = 0;
     long steps;
-    unsigned history[16] = {0}, dispatched = 0;  /* the last 16 pairs or blocks run */
+    unsigned history[16] PS2_NO_AUTO_INIT, dispatched = 0;  /* the last 16 pairs or blocks run */
 #ifdef PS2_VU_AOT
     static int interpreter_only = -1, vu0_aot = -1;
     if (unit && interpreter_only < 0) interpreter_only = getenv("DHD_VU_INTERPRETER") != NULL;
@@ -1857,7 +1876,6 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
         const uint32_t *pair = (const uint32_t *)(cpu->vu0_code + pc * 8);
         uint32_t lo, hi;
         int next = -1, bad = 0;
-        Upper up;
 #ifdef PS2_VU_AOT
         /* Blocks start without a pending transition. Simple branch/E slots
            may be fused; a pending transition still selects a one-pair block. */
@@ -1875,6 +1893,7 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
             hi = translated->words[translated->count * 2 - 1];
         } else {
 #endif
+        Upper up;
         if (!scoreboard_ready) {
             memset(u.vf_ready, 0, sizeof u.vf_ready + sizeof u.component_ready);
             scoreboard_ready = 1;
@@ -2043,6 +2062,19 @@ __attribute__((noinline))
 #endif
 static int vu0_run_interp(ps2_cpu *cpu, unsigned addr) { return run(cpu, addr, 0, 0, 0, NULL, NULL); }
 
+static int vu0_cfg_init_done, vu0_cfg_timing, vu0_cfg_native, vu0_cfg_compiled;
+__attribute__((noinline)) static void vu0_cfg_init(void)
+{
+    const char *v;
+    v = getenv("DHD_VU0_STATS");
+    vu0_cfg_timing = v && atoll(v) != 0;
+    v = getenv("DHD_VU0_NATIVE");
+    vu0_cfg_native = (!v || atoi(v)) && !getenv("DHD_VU_INTERPRETER") && !getenv("DHD_VU_TRACE");
+    v = getenv("DHD_VU0_COMPILED");
+    vu0_cfg_compiled = (!v || atoi(v)) && !getenv("DHD_VU_INTERPRETER") && !getenv("DHD_VU_TRACE");
+    vu0_cfg_init_done = 1;
+}
+
 int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
 {
 #if defined(__wasm__) && defined(PS2_VU0_NATIVE)
@@ -2053,15 +2085,9 @@ int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
         ours = 1;
     }
 #endif
+    if (__builtin_expect(!vu0_cfg_init_done, 0)) vu0_cfg_init();
     capture(cpu, addr);
-    /* Timing is a launch-time diagnostic. Avoid two timestamp reads around
-       short native routines when no statistics have been requested. */
-    static int timing = -1;
-    if (timing < 0) {
-        const char *value = getenv("DHD_VU0_STATS");
-        timing = value && atoll(value) != 0;
-    }
-    unsigned long long start = timing ? host_cycles() : 0;
+    unsigned long long start = __builtin_expect(vu0_cfg_timing, 0) ? host_cycles() : 0;
     /* VU0 micro mode rounds like VU1 (PCSX2's default VU0FPCR is toward zero, FTZ/DAZ). The EE's
        own mode (fp_mode.c HOST_FP_EE) is the same word but for the sticky exception flags, which
        nothing reads: under it, and under a vcallms (ps2asm.c), the word stays as it is (finding
@@ -2077,55 +2103,40 @@ int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
 #endif
     int result;
 #if defined(PS2_VU0_COMPILED) && !defined(PS2_VU_REFERENCE)
-    /* The compiled microprograms (vu0_aot.inc), after the native routines. DHD_VU0_COMPILED=0,
-       DHD_VU_INTERPRETER or DHD_VU_TRACE keep them off. */
-    static int compiled = -1;
-    if (compiled < 0) {
-        const char *value = getenv("DHD_VU0_COMPILED");
-        compiled = (!value || atoi(value)) && !getenv("DHD_VU_INTERPRETER") && !getenv("DHD_VU_TRACE");
-    }
-    const int use_compiled = ps2_vu0_compiled_mode >= 0 ? ps2_vu0_compiled_mode : compiled;
+    const int use_compiled = ps2_vu0_compiled_mode >= 0 ? ps2_vu0_compiled_mode : vu0_cfg_compiled;
     int program;
 #endif
 #if (defined(PS2_VU_AOT) || defined(PS2_VU0_NATIVE)) && !defined(PS2_VU_REFERENCE)
-    /* Native VU0 routines (vu0_native.h, finding 066). DHD_VU0_NATIVE=0, DHD_VU_INTERPRETER
-       or DHD_VU_TRACE keep every program on the interpreter. */
-    static int native = -1;
-    if (native < 0) {
-        const char *value = getenv("DHD_VU0_NATIVE");
-        native = (!value || atoi(value)) && !getenv("DHD_VU_INTERPRETER") && !getenv("DHD_VU_TRACE");
+    const int use_native = ps2_vu0_native_mode >= 0 ? ps2_vu0_native_mode : vu0_cfg_native;
+    if (use_native && !cpu->vi[0]) {
+        switch (addr) {
+        case 0:
+            if (vu0_native_code(cpu, 0, 0, vu0_cull_words, sizeof vu0_cull_words)) {
+                native0_cull(cpu); ps2_vu0_native_runs++; vu0_native_entries[0]++; result = 0; goto vu0_done;
+            }
+            break;
+        case 0x5e8:
+            if (vu0_native_code(cpu, 2, 0x5e8, vu0_basis_words, sizeof vu0_basis_words)) {
+                native0_transform_basis(cpu); ps2_vu0_native_runs++; vu0_native_entries[2]++; result = 0; goto vu0_done;
+            }
+            break;
+        case 0x2e0:
+            if (vu0_native_code(cpu, 1, 0x2e0, vu0_bounds_words, sizeof vu0_bounds_words)) {
+                native0_bounds(cpu); ps2_vu0_native_runs++; vu0_native_entries[1]++; result = 0; goto vu0_done;
+            }
+            break;
+        case 0x7b8:
+            if (vu0_native_code(cpu, 3, 0x7b8, vu0_length_words, sizeof vu0_length_words)) {
+                native0_length_squared(cpu); ps2_vu0_native_runs++; vu0_native_entries[3]++; result = 0; goto vu0_done;
+            }
+            break;
+        case 0x808:
+            if (vu0_native_code(cpu, 4, 0x808, vu0_direction_words, sizeof vu0_direction_words)) {
+                native0_transform_direction(cpu); ps2_vu0_native_runs++; vu0_native_entries[4]++; result = 0; goto vu0_done;
+            }
+            break;
+        }
     }
-    const int use_native = ps2_vu0_native_mode >= 0 ? ps2_vu0_native_mode : native;
-    if (use_native && addr == 0 && !cpu->vi[0] && vu0_native_code(cpu, 0, 0, vu0_cull_words, sizeof vu0_cull_words)) {
-        native0_cull(cpu);
-        ps2_vu0_native_runs++;
-        vu0_native_entries[0]++;
-        result = 0;
-    } else if (use_native && addr == 0x5e8 && !cpu->vi[0] &&
-               vu0_native_code(cpu, 2, 0x5e8, vu0_basis_words, sizeof vu0_basis_words)) {
-        native0_transform_basis(cpu);
-        ps2_vu0_native_runs++;
-        vu0_native_entries[2]++;
-        result = 0;
-    } else if (use_native && addr == 0x2e0 && !cpu->vi[0] &&
-               vu0_native_code(cpu, 1, 0x2e0, vu0_bounds_words, sizeof vu0_bounds_words)) {
-        native0_bounds(cpu);
-        ps2_vu0_native_runs++;
-        vu0_native_entries[1]++;
-        result = 0;
-    } else if (use_native && addr == 0x7b8 && !cpu->vi[0] &&
-               vu0_native_code(cpu, 3, 0x7b8, vu0_length_words, sizeof vu0_length_words)) {
-        native0_length_squared(cpu);
-        ps2_vu0_native_runs++;
-        vu0_native_entries[3]++;
-        result = 0;
-    } else if (use_native && addr == 0x808 && !cpu->vi[0] &&
-               vu0_native_code(cpu, 4, 0x808, vu0_direction_words, sizeof vu0_direction_words)) {
-        native0_transform_direction(cpu);
-        ps2_vu0_native_runs++;
-        vu0_native_entries[4]++;
-        result = 0;
-    } else
 #endif
 #if defined(PS2_VU0_COMPILED) && !defined(PS2_VU_REFERENCE)
     if (use_compiled && (program = vu0_compiled_find(cpu, addr)) >= 0) {
@@ -2135,11 +2146,14 @@ int ps2_vu0_run(ps2_cpu *cpu, unsigned addr)
     } else
 #endif
         result = vu0_run_interp(cpu, addr);
+#if (defined(PS2_VU_AOT) || defined(PS2_VU0_NATIVE)) && !defined(PS2_VU_REFERENCE)
+vu0_done:
+#endif
 #if !(defined(__arm__) && defined(PS2_VU0_NO_STICKY))
     if (set_mode)
         host_fp_set_csr(control);
 #endif
-    if (timing) vu0_stats(addr, host_cycles() - start);
+    if (__builtin_expect(vu0_cfg_timing, 0)) vu0_stats(addr, host_cycles() - start);
     return result;
 }
 

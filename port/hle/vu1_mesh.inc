@@ -369,12 +369,16 @@ static int mesh_enabled(void)
     return 1;
 }
 
-static int mesh_overlay_b(void)
+__attribute__((noinline)) static int mesh_overlay_b_check(void)
 {
-    if (mesh.code_version != ps2_vu1_code_version || !mesh.code_version) {
-        mesh.code_version = ps2_vu1_code_version;
-        mesh.overlay_b = !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x269C60), 32);
-    }
+    mesh.code_version = ps2_vu1_code_version;
+    mesh.overlay_b = !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x269C60), 32);
+    return mesh.overlay_b;
+}
+static inline int mesh_overlay_b(void)
+{
+    if (__builtin_expect(mesh.code_version != ps2_vu1_code_version || !mesh.code_version, 0))
+        return mesh_overlay_b_check();
     return mesh.overlay_b;
 }
 
@@ -696,7 +700,8 @@ static int mesh_header(MeshInput *in, const MeshProgram *prog, GsMeshHeader *h)
         return mesh_fail(in, MESH_WHY_TAG);
     unsigned prim = tag1 >> 15 & 0x7FF;
     if ((prim & 7) != 4 || (prim & 0x110) == 0x110) return mesh_fail(in, MESH_WHY_PRIM);   /* a strip, not textured by UV */
-    memset(h, 0, sizeof *h);
+    h->vertices = 0;
+    h->indices = 0;
     h->magic = GS_MESH_MAGIC;
     h->flags = (mesh.mode == MESH_SHADOW ? GS_MESH_SHADOW : 0) | (prog->backface ? 0 : GS_MESH_TWO_SIDED);
     h->prim = prim;
@@ -1146,21 +1151,26 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
 
 static void packet_report(void);
 
-static void mesh_send(uint32_t *packet)
+static uint64_t mesh_report_at = 3000;
+__attribute__((noinline)) static void mesh_send_slow(uint32_t *packet)
 {
-    static uint64_t report_at = 3000;
     if (mesh.check && mesh.mode == MESH_SHADOW) {
         mesh_kick_watch = 0;
         if (mesh.fans_seen < mesh.fans) mesh.count[mesh.object].fans_missing += mesh.fans - mesh.fans_seen;
         mesh_check();
     }
-    if (kernel_vsync_count >= report_at) {   /* the counts so far, every 3000 fields (and at exit) */
+    if (kernel_vsync_count >= mesh_report_at) {   /* the counts so far, every 3000 fields (and at exit) */
         mesh_report();
         if (mesh_emulated_on > 0) mesh_emulated_report();
         packet_report();
-        report_at = kernel_vsync_count + 3000;
+        mesh_report_at = kernel_vsync_count + 3000;
     }
     if (packet) graphics_gif_feed(GS_PATH_MESH, packet, mesh.words);   /* else a kept one (mesh_static.inc) */
+}
+static inline void mesh_send(uint32_t *packet)
+{
+    if (__builtin_expect(packet != NULL || mesh.check || kernel_vsync_count >= mesh_report_at, 0))
+        mesh_send_slow(packet);
 }
 
 /* A skipped batch: the state its end leaves (0FF8, 1000-1030; 0170's parity store at 1014). */

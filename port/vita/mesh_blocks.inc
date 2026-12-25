@@ -4,25 +4,83 @@
    constants (matrix, texture registers) that the loops' setups and the batches' headers read. A rider's block has its
    pass too: the pose is kept with it (mesh_static.inc) and its bones come in a transfer of their own. What else it would
    have left in VU1's memory is owed: made from the game's copy of the block when a program that may read it runs.
-   DHD_VITA_BLOCKS=0: off; 2: unpacks all the same and compares every batch's key. */
+   DHD_VITA_BY_ADDRESS=0: every block copied into the queue. DHD_VITA_BLOCKS=0: off; 2: unpacks all the same and compares every batch's key. */
 enum { BLOCK_SETS = 2048, BLOCK_WAYS = 8, BLOCK_KEPT = 8192, BLOCK_RUNS = 49152, BLOCK_LOWS = 49152, BLOCK_LEAST = 64, BLOCK_OWED = 16, BLOCK_AGAIN = 64,
        BLOCK_LOW = 181, BLOCK_HIGH = 996 };   /* the pool and the batches: no setup program reads there */
-typedef struct { uint32_t written[32]; Vif start, end; uint32_t run, runs; } BlockKept;
+typedef struct {
+    uint32_t cl, wl, mask, base, offset, tops, dbf, itop;
+    uint32_t row[4], col[4];
+    uint8_t mode;
+} VifState;
+typedef struct { uint32_t written[32]; uint32_t summary; VifState start, end; uint32_t run, runs; } BlockKept;
 typedef struct { uint32_t hash[2], words; uint16_t kept; uint8_t state; } Block;   /* 0 free, 1 seen, 2 kept, 3 not (kept: times seen since) */
-typedef struct { uint32_t at; uint16_t base; uint32_t header[4], low, lows; MeshStatic *batch; MeshPose *pose; } BlockRun;   /* no batch: a setup, a pass (pose), or the end */
+typedef struct { uint32_t at, low; uint16_t base, lows; MeshStatic *batch; MeshPose *pose; uint32_t header[4]; } BlockRun;   /* no batch: a setup, a pass (pose), or the end */
 typedef struct { uint32_t at, w[4]; } BlockLow;
 static Block *blocks;
 static BlockKept *block_kept;
 static BlockRun *block_runs;
 static BlockLow *block_lows;
 static uint32_t block_kept_count, block_run_count, block_low_count;
-static struct { const uint32_t *words; uint32_t n, hash[2], need[32]; Vif start; } owed[BLOCK_OWED];
-static unsigned owed_count;
-static uint32_t owed_any[32];           /* every owed[].need together */
+static struct { const uint32_t *words; uint32_t n, hash[2]; VifState start; } owed[BLOCK_OWED];
+static uint32_t owed_need[BLOCK_OWED][28] __attribute__((aligned(16)));   /* words 4..31 only */
+static uint32_t owed_summary[BLOCK_OWED];
+static uint16_t owed_live;
+static uint32_t owed_any[32] __attribute__((aligned(16)));   /* every owed[].need together */
 static struct { int on, ok; const uint32_t *words; uint32_t at, run, low, fresh[32]; uint8_t fields[1024]; MeshPose *pose; } block_record;
-static struct { const uint32_t *words; uint32_t at; const Vif *start; Vif after; int broken; } block_play;
+static struct { const uint32_t *words; uint32_t at; VifState start; Vif after; int broken; } block_play;
 uint32_t vif_block_source;              /* graphics_queue.c: the guest address of the words, 0 when not known */
-unsigned vita_block_counts[6];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys */
+#include <stdatomic.h>
+int vif_block_by_address;               /* the words are the game's own memory, not a copy in the queue */
+unsigned vita_block_counts[8];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys,
+                                           words that came by address, blocks that changed under their address */
+/* Blocks that came the same from the same place BLOCK_STEADY times: the game's thread sends their address and no copy
+   (feed_words). The hash is still taken of every one, here, from the game's memory: one that changed is left out of
+   that picture (its new words may be half written) and is copied from then on. The VU thread writes, the game's reads. */
+enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001 };
+typedef struct { uint32_t at, words, hash[2]; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_* */
+static BlockSource block_sources[BLOCK_SOURCES];
+static inline BlockSource *block_source(uint32_t at, uint32_t words) { return &block_sources[(at >> 4 ^ at >> 17 ^ words * 5) % BLOCK_SOURCES]; }
+int vita_block_steady(uint32_t at, uint32_t words)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("DHD_VITA_BY_ADDRESS"); on = !v || atoi(v); }
+    if (!on) return 0;
+    BlockSource *s = block_source(at, words);
+    return atomic_load_explicit(&s->state, memory_order_acquire) == SOURCE_READY && s->at == at && s->words == words;
+}
+static void block_source_seen(uint32_t at, uint32_t words, const uint32_t hash[2])
+{
+    BlockSource *s = block_source(at, words);
+    const uint32_t state = atomic_load_explicit(&s->state, memory_order_relaxed);
+    const int own = s->at == at && s->words == words;
+    if (state == SOURCE_READY || (state == SOURCE_COPIED && own)) return;
+    if (own && s->hash[0] == hash[0] && s->hash[1] == hash[1]) {
+        atomic_store_explicit(&s->state, state + 1 >= BLOCK_STEADY ? SOURCE_READY : state + 1, memory_order_release);
+        return;
+    }
+    atomic_store_explicit(&s->state, 0, memory_order_release);
+    s->at = at; s->words = words; s->hash[0] = hash[0]; s->hash[1] = hash[1];
+}
+
+static inline void vif_state_save(VifState *s, const Vif *v)
+{
+    s->cl = v->cl; s->wl = v->wl; s->mode = v->mode; s->mask = v->mask; s->base = v->base;
+    s->offset = v->offset; s->tops = v->tops; s->dbf = v->dbf; s->itop = v->itop;
+    memcpy(s->row, v->row, 16); memcpy(s->col, v->col, 16);
+}
+static inline void vif_state_apply(Vif *v, const VifState *s)
+{
+    v->cl = s->cl; v->wl = s->wl; v->mode = s->mode; v->mask = s->mask; v->base = s->base;
+    v->offset = s->offset; v->tops = s->tops; v->dbf = s->dbf; v->itop = s->itop;
+    memcpy(v->row, s->row, 16); memcpy(v->col, s->col, 16);
+    v->need = 0;
+}
+static inline void vif_state_make(Vif *v, const VifState *s)
+{
+    memset(v, 0, sizeof *v);
+    v->unit = 1;
+    vif_state_apply(v, s);
+}
 
 static void vif_words(Vif *v, const uint32_t *words, uint32_t n);
 static void block_refuse(void) { block_record.ok = 0; }   /* a program or GS data in the block */
@@ -63,24 +121,28 @@ static void block_unpacks(Vif *v, const uint32_t *words, uint32_t n)
 static void blocks_settle(void)
 {
     static ps2_q128 now[1024];
-    if (!owed_count) return;
+    if (!owed_live) return;
     ps2_q128 *m = (ps2_q128 *)data_mem(1);
     memcpy(now, m, sizeof now);
-    for (unsigned i = 0; i < owed_count; i++) {
+    uint32_t live = owed_live;
+    while (live) {
+        const unsigned i = (unsigned)__builtin_ctz(live);
+        live &= live - 1;
         uint32_t any = 0;
-        for (unsigned j = 5; j < 32; j++) any |= owed[i].need[j];
+        for (unsigned j = 1; j < 28; j++) any |= owed_need[i][j];
         if (!any) continue;
         if (block_mode == 2) {
             uint32_t hash[2];
             block_hash(owed[i].words, owed[i].n, hash);
             if (hash[0] != owed[i].hash[0]) vita_block_counts[4]++;
         }
-        Vif v = owed[i].start;
+        Vif v;
+        vif_state_make(&v, &owed[i].start);
         block_unpacks(&v, owed[i].words, owed[i].n);
-        for (unsigned j = 5; j < 32; j++) {
-            uint32_t w = owed[i].need[j];
+        for (unsigned j = 1; j < 28; j++) {
+            uint32_t w = owed_need[i][j];
             while (w) {
-                const unsigned q = j * 32u + (unsigned)__builtin_ctz(w);
+                const unsigned q = (j + 4u) * 32u + (unsigned)__builtin_ctz(w);
                 w &= w - 1;
                 now[q] = m[q];
             }
@@ -88,14 +150,14 @@ static void blocks_settle(void)
         vita_block_counts[2]++;
     }
     memcpy(m, now, sizeof now);
-    owed_count = 0;
+    owed_live = 0;
     memset(owed_any, 0, sizeof owed_any);
 }
 
 static int block_owes(unsigned q) { return owed_any[(q & 1023) / 32] >> (q & 31) & 1; }
 static int block_owes_any(unsigned first, unsigned count)
 {
-    if (!owed_count) return 0;
+    if (!owed_live) return 0;
     uint32_t q = first & 1023, left = count;
     while (left) {
         const uint32_t off = q & 31;
@@ -124,10 +186,28 @@ static int block_apart(uint32_t addr, int mscnt)
     return !owes;
 }
 
+static inline void block_clear_owed_word(uint32_t word, uint32_t mask)
+{
+    owed_any[word] &= ~mask;
+    if (word < 4) return;
+    const uint32_t idx = word - 4;
+    uint32_t live = owed_live;
+    while (live) {
+        const unsigned i = (unsigned)__builtin_ctz(live);
+        live &= live - 1;
+        if (owed_summary[i] & (1u << idx)) {
+            if (!(owed_need[i][idx] &= ~mask)) {
+                owed_summary[i] &= ~(1u << idx);
+                if (!owed_summary[i]) owed_live &= (uint16_t)~(1u << i);
+            }
+        }
+    }
+}
+
 /* An UNPACK that is really done: into the record, and over what is owed. */
 static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num)
 {
-    if (block_quiet || (!block_record.on && !owed_count)) return;
+    if (block_quiet || (!block_record.on && !owed_live)) return;
     const int masked = cmd >> 4 & 1;
     const uint32_t wl = v->wl, cl = v->cl;
     if (v->mode || wl > cl || !wl) { block_record.ok = 0; blocks_settle(); return; }
@@ -146,8 +226,7 @@ static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num)
                 const uint32_t word = q >> 5, bit = 1u << (q & 31);
                 if (owed_any[word] & bit) {
                     if (fields != 15) { blocks_settle(); return; }
-                    for (unsigned i = 0; i < owed_count; i++) owed[i].need[word] &= ~bit;
-                    owed_any[word] &= ~bit;
+                    block_clear_owed_word(word, bit);
                 }
                 q = (q + cl) & 1023;
             }
@@ -161,10 +240,7 @@ static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num)
                     const uint32_t word = q >> 5, off = q & 31;
                     const uint32_t take = left < 32 - off ? left : 32 - off;
                     const uint32_t mask = (take == 32 ? ~0u : (1u << take) - 1u) << off;
-                    if (owed_any[word] & mask) {
-                        for (unsigned i = 0; i < owed_count; i++) owed[i].need[word] &= ~mask;
-                        owed_any[word] &= ~mask;
-                    }
+                    if (owed_any[word] & mask) block_clear_owed_word(word, mask);
                     q = (q + take) & 1023;
                     left -= take;
                 }
@@ -192,10 +268,7 @@ static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num)
         }
         if (owed_any[q >> 5] & bit) {
             if (fields != 15) blocks_settle();
-            else {
-                for (unsigned i = 0; i < owed_count; i++) owed[i].need[q >> 5] &= ~bit;
-                owed_any[q >> 5] &= ~bit;
-            }
+            else block_clear_owed_word(q >> 5, bit);
         }
         q = (q + 1) & 1023;
         if (++cycle == wl) { cycle = 0; q = (q + skip) & 1023; }
@@ -211,13 +284,21 @@ static BlockRun *block_next(uint32_t at)
     }
     BlockRun *r = &block_runs[block_run_count + block_record.run++];
     *r = (BlockRun){.at = at, .low = block_low_count + block_record.low};
-    for (unsigned q = 0; q < 1024; q++) if (block_record.fresh[q / 32] >> q % 32 & 1) {
-        if (block_record.fields[q] != 15 || r->lows == 256) { block_record.ok = 0; return NULL; }
-        BlockLow *l = &block_lows[r->low + r->lows++];
-        l->at = q; memcpy(l->w, m[q].w, 16);
+    /* fresh only ever sets bits for q < BLOCK_LOW (181, words 0..5) or q >= BLOCK_HIGH (996, word 31). */
+    static const uint8_t fresh_words[7] = {0, 1, 2, 3, 4, 5, 31};
+    for (unsigned wi = 0; wi < 7; wi++) {
+        const unsigned j = fresh_words[wi];
+        uint32_t w = block_record.fresh[j];
+        block_record.fresh[j] = 0;
+        while (w) {
+            const unsigned q = j * 32u + (unsigned)__builtin_ctz(w);
+            w &= w - 1;
+            if (block_record.fields[q] != 15 || r->lows == 256) { block_record.ok = 0; return NULL; }
+            BlockLow *l = &block_lows[r->low + r->lows++];
+            l->at = q; memcpy(l->w, m[q].w, 16);
+        }
     }
     block_record.low += r->lows;
-    memset(block_record.fresh, 0, sizeof block_record.fresh);
     return r;
 }
 
@@ -254,14 +335,14 @@ static void blocks_before(uint32_t addr, int mscnt, int posed)
         else block_next(block_record.at);
     }
     const int packet = !mscnt && mesh_overlay_b() && (addr == 0x30 || addr == 0x50) && block_packet_low();
-    if (owed_count && !setup && !packet && !block_apart(addr, mscnt)) blocks_settle();
+    if (owed_live && !setup && !packet && !block_apart(addr, mscnt)) blocks_settle();
 }
 
 /* A sent block's batch has to be built after all: VU1's memory as it would be here. */
 static void block_break(void)
 {
     blocks_settle();
-    block_play.after = *block_play.start;
+    vif_state_make(&block_play.after, &block_play.start);
     block_unpacks(&block_play.after, block_play.words, block_play.at + 1);
     block_play.broken = 1;
 }
@@ -303,7 +384,7 @@ static void block_ran(const Vif *v)
     memcpy(r->header, m[base].w, 16);
 }
 
-static int block_same(const Vif *a, const Vif *b)
+static int block_same(const Vif *a, const VifState *b)
 {
     return a->cl == b->cl && a->wl == b->wl && a->mode == b->mode && a->mask == b->mask && a->base == b->base &&
            a->offset == b->offset && a->tops == b->tops && a->dbf == b->dbf && a->itop == b->itop &&
@@ -334,14 +415,31 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
     }
     uint32_t hash[2];
     block_hash(words, n, hash);
+    const uint32_t plain[2] = {hash[0], hash[1]};
+    int changed = 0;
+    if (vif_block_by_address) {
+        BlockSource *s = block_source(vif_block_source, n);
+        vita_block_counts[6] += n;
+        if (s->at == vif_block_source && s->words == n && (s->hash[0] != hash[0] || s->hash[1] != hash[1])) {
+            changed = 1;
+            vita_block_counts[7]++;
+            hash[0] = s->hash[0]; hash[1] = s->hash[1];
+            atomic_store_explicit(&s->state, SOURCE_COPIED, memory_order_release);
+        }
+    }
     hash[1] ^= v->tops << 20 ^ v->dbf << 31 ^ v->base << 10 ^ v->offset ^ v->mask * 31;   /* one record for each half of the double buffer */
-    Block *set = &blocks[hash[0] % BLOCK_SETS * BLOCK_WAYS], *b = NULL;
-    for (unsigned i = 0; i < BLOCK_WAYS && !b; i++)
-        if (set[i].state && set[i].words == n && set[i].hash[0] == hash[0] && set[i].hash[1] == hash[1]) b = &set[i];
+    Block *set = &blocks[hash[0] % BLOCK_SETS * BLOCK_WAYS], *b = NULL, *free_slot = NULL;
+    for (unsigned i = 0; i < BLOCK_WAYS; i++) {
+        if (!set[i].state) { free_slot = &set[i]; break; }
+        if (set[i].words == n && set[i].hash[0] == hash[0] && set[i].hash[1] == hash[1]) { b = &set[i]; break; }
+    }
+    if (changed) {   /* the state it would have left is all that is kept of it */
+        if (b && b->state == 2 && block_same(v, &block_kept[b->kept].start)) vif_state_apply(v, &block_kept[b->kept].end);
+        return 1;
+    }
     if (!b) {
         static unsigned turn;
-        for (unsigned i = 0; i < BLOCK_WAYS && !b; i++) if (!set[i].state) b = &set[i];
-        if (!b) b = &set[turn++ % BLOCK_WAYS];
+        b = free_slot ? free_slot : &set[turn++ % BLOCK_WAYS];
         *b = (Block){{hash[0], hash[1]}, n, 0, 1};
         return 0;
     }
@@ -352,7 +450,8 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
     if (b->state < 2 || !block_same(v, &block_kept[b->kept].start)) {
         /* its batches are kept the second time they come, so a first try may be too early: up to four */
         BlockKept *k = &block_kept[b->state == 2 ? b->kept : block_kept_count];
-        const Vif start = *v;
+        VifState start;
+        vif_state_save(&start, v);
         const unsigned generation = vita_static_counts[3];
         block_record.on = block_record.ok = 1; block_record.words = words; block_record.run = block_record.low = 0;
         block_record.pose = NULL;
@@ -367,21 +466,28 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
             if (b->state == 2 || ++b->kept >= 4) { b->state = 3; b->kept = 0; }
             return 1;
         }
-        k->start = start; k->end = *v; k->run = block_run_count; k->runs = block_record.run;
+        k->start = start; vif_state_save(&k->end, v); k->run = block_run_count; k->runs = block_record.run;
         block_run_count += block_record.run; block_low_count += block_record.low;
         memset(k->written, 0, sizeof k->written);
-        for (unsigned q = 0; q < 1024; q++) if (q >= BLOCK_LOW && q < BLOCK_HIGH && block_record.fields[q]) k->written[q / 32] |= 1u << q % 32;
+        for (unsigned q = BLOCK_LOW; q < BLOCK_HIGH; q++)
+            if (block_record.fields[q]) k->written[q / 32] |= 1u << (q & 31);
+        uint32_t sum = 0;
+        for (unsigned j = 0; j < 28; j++) if (k->written[j + 4]) sum |= 1u << j;
+        k->summary = sum;
         if (b->state != 2) b->kept = (uint16_t)block_kept_count++;
         b->state = 2;
         return 1;
     }
+    block_source_seen(vif_block_source, n, plain);
     const BlockKept *k = &block_kept[b->kept];
-    const Vif start = *v;
+    VifState start;
+    vif_state_save(&start, v);
     ps2_q128 *m = (ps2_q128 *)data_mem(1);
     vita_block_counts[0]++; vita_block_counts[1] += n;
-    block_play.words = words; block_play.start = &start; block_play.broken = 0;
-    for (uint32_t i = 0; i < k->runs; i++) {
-        const BlockRun *r = &block_runs[k->run + i];
+    block_play.words = words; block_play.start = start; block_play.broken = 0;
+    const BlockRun *r = &block_runs[k->run], *const rend = r + k->runs;
+    for (; r < rend; r++) {
+        __builtin_prefetch(r + 1);
         const BlockLow *l = &block_lows[r->low], *const lend = l + r->lows;
         for (; l < lend; l++) vst1q_u32(m[l->at].w, vld1q_u32(l->w));
         if (r->at == n) break;
@@ -412,39 +518,63 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
             return 1;
         }
     }
-    const uint32_t tpc = v->tpc;
-    *v = k->end; v->tpc = tpc;
-    if (owed_count) {
-        /* words 0..3 cover [0, 128), below BLOCK_LOW (181), so only words 4..31 can overlap */
-        uint32x4_t hit = vdupq_n_u32(0);
-        for (unsigned j = 4; j < 32; j += 4)
-            hit = vorrq_u32(hit, vandq_u32(vld1q_u32(owed_any + j), vld1q_u32(k->written + j)));
+    vif_state_apply(v, &k->end);
+    /* Load k->written[4..31] once into 7 Q registers for overlap test, owed_any update, vbic and new owed entry. */
+    const uint32x4_t w0 = vld1q_u32(k->written + 4),  w1 = vld1q_u32(k->written + 8);
+    const uint32x4_t w2 = vld1q_u32(k->written + 12), w3 = vld1q_u32(k->written + 16);
+    const uint32x4_t w4 = vld1q_u32(k->written + 20), w5 = vld1q_u32(k->written + 24);
+    const uint32x4_t w6 = vld1q_u32(k->written + 28);
+    uint32x4_t a0 = vld1q_u32(owed_any + 4),  a1 = vld1q_u32(owed_any + 8);
+    uint32x4_t a2 = vld1q_u32(owed_any + 12), a3 = vld1q_u32(owed_any + 16);
+    uint32x4_t a4 = vld1q_u32(owed_any + 20), a5 = vld1q_u32(owed_any + 24);
+    uint32x4_t a6 = vld1q_u32(owed_any + 28);
+    if (owed_live) {
+        uint32x4_t hit = vorrq_u32(vorrq_u32(vandq_u32(a0, w0), vandq_u32(a1, w1)),
+                                   vorrq_u32(vandq_u32(a2, w2), vandq_u32(a3, w3)));
+        hit = vorrq_u32(hit, vorrq_u32(vandq_u32(a4, w4), vorrq_u32(vandq_u32(a5, w5), vandq_u32(a6, w6))));
         const uint32x2_t hf = vorr_u32(vget_low_u32(hit), vget_high_u32(hit));
         if (vget_lane_u32(hf, 0) | vget_lane_u32(hf, 1)) {
-            unsigned left = 0;
-            for (unsigned i = 0; i < owed_count; i++) {   /* what this block writes is not owed by the ones before */
-                uint32x4_t any = vdupq_n_u32(0);
-                uint32_t *need = owed[i].need;
-                for (unsigned j = 4; j < 32; j += 4) {
-                    const uint32x4_t r = vbicq_u32(vld1q_u32(need + j), vld1q_u32(k->written + j));
-                    vst1q_u32(need + j, r);
-                    any = vorrq_u32(any, r);
-                }
+            const uint32_t ksum = k->summary;
+            uint32_t live = owed_live;
+            while (live) {
+                const unsigned i = (unsigned)__builtin_ctz(live);
+                live &= live - 1;
+                if (!(owed_summary[i] & ksum)) continue;
+                uint32_t *need = owed_need[i];
+                const uint32x4_t r0 = vbicq_u32(vld1q_u32(need + 0), w0),  r1 = vbicq_u32(vld1q_u32(need + 4), w1);
+                const uint32x4_t r2 = vbicq_u32(vld1q_u32(need + 8), w2),  r3 = vbicq_u32(vld1q_u32(need + 12), w3);
+                const uint32x4_t r4 = vbicq_u32(vld1q_u32(need + 16), w4), r5 = vbicq_u32(vld1q_u32(need + 20), w5);
+                const uint32x4_t r6 = vbicq_u32(vld1q_u32(need + 24), w6);
+                vst1q_u32(need + 0, r0);  vst1q_u32(need + 4, r1);  vst1q_u32(need + 8, r2);
+                vst1q_u32(need + 12, r3); vst1q_u32(need + 16, r4); vst1q_u32(need + 20, r5);
+                vst1q_u32(need + 24, r6);
+                uint32x4_t any = vorrq_u32(vorrq_u32(r0, r1), vorrq_u32(r2, r3));
+                any = vorrq_u32(any, vorrq_u32(r4, vorrq_u32(r5, r6)));
                 const uint32x2_t folded = vorr_u32(vget_low_u32(any), vget_high_u32(any));
-                if (vget_lane_u32(folded, 0) | vget_lane_u32(folded, 1)) {
-                    if (left != i) owed[left] = owed[i];
-                    left++;
+                if (!(vget_lane_u32(folded, 0) | vget_lane_u32(folded, 1))) {
+                    owed_live &= (uint16_t)~(1u << i);
+                    owed_summary[i] = 0;
                 }
             }
-            owed_count = left;
         }
     }
-    if (owed_count == BLOCK_OWED) blocks_settle();
-    owed[owed_count].words = (const uint32_t *)GUEST(vif_block_source); owed[owed_count].n = n;
-    memcpy(owed[owed_count].hash, hash, sizeof hash);
-    memcpy(owed[owed_count].need, k->written, sizeof k->written);
-    owed[owed_count++].start = start;
-    for (unsigned j = 4; j < 32; j += 4)
-        vst1q_u32(owed_any + j, vorrq_u32(vld1q_u32(owed_any + j), vld1q_u32(k->written + j)));
+    if (owed_live == 0xFFFFu) {
+        blocks_settle();
+        a0 = a1 = a2 = a3 = a4 = a5 = a6 = vdupq_n_u32(0);
+    }
+    const unsigned slot = (unsigned)__builtin_ctz((uint32_t)(~owed_live));
+    owed_live |= (uint16_t)(1u << slot);
+    owed[slot].words = (const uint32_t *)GUEST(vif_block_source); owed[slot].n = n;
+    memcpy(owed[slot].hash, hash, sizeof hash);
+    owed[slot].start = start;
+    owed_summary[slot] = k->summary;
+    uint32_t *sn = owed_need[slot];
+    vst1q_u32(sn + 0, w0);  vst1q_u32(sn + 4, w1);  vst1q_u32(sn + 8, w2);
+    vst1q_u32(sn + 12, w3); vst1q_u32(sn + 16, w4); vst1q_u32(sn + 20, w5);
+    vst1q_u32(sn + 24, w6);
+    vst1q_u32(owed_any + 4, vorrq_u32(a0, w0));  vst1q_u32(owed_any + 8, vorrq_u32(a1, w1));
+    vst1q_u32(owed_any + 12, vorrq_u32(a2, w2)); vst1q_u32(owed_any + 16, vorrq_u32(a3, w3));
+    vst1q_u32(owed_any + 20, vorrq_u32(a4, w4)); vst1q_u32(owed_any + 24, vorrq_u32(a5, w5));
+    vst1q_u32(owed_any + 28, vorrq_u32(a6, w6));
     return 1;
 }

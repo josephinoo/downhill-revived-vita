@@ -1,3 +1,6 @@
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 /* Native renderer (DHD_RENDER=native), the part every graphics API shares: recording, the exact
    Z probe, texture decoding, frame hand-off, DHD_INTERP and the reports. GS primitives become
    ordinary triangles drawn into real render targets with a real depth buffer, hardware blending
@@ -748,7 +751,19 @@ static uint64_t native_palette_digest(Native *n, const Gs *g, uint64_t tex0, int
     unsigned count = full ? 256 : 16, cpsm = (unsigned)clut_key & 15;
     uint32_t words[256] PS2_NO_AUTO_INIT, tag = 0;  /* written for every entry read */
     native_palette_words(g, tex0, count, words);
+#ifdef __ARM_NEON
+    {
+        uint32x4_t acc = vdupq_n_u32(0), mul = {1, 3, 5, 7}, step = vdupq_n_u32(8);
+        for (unsigned i = 0; i < count; i += 4) {
+            acc = vmlaq_u32(acc, vld1q_u32(words + i), mul);
+            mul = vaddq_u32(mul, step);
+        }
+        uint32x2_t folded = vadd_u32(vget_low_u32(acc), vget_high_u32(acc));
+        tag = vget_lane_u32(vpadd_u32(folded, folded), 0);
+    }
+#else
     for (unsigned i = 0; i < count; i++) tag += words[i] * (2 * i + 1);
+#endif
     tag = ((tag ^ (uint32_t)texa ^ (uint32_t)(texa >> 32) * 31 ^ count ^ cpsm << 12) * 0x9E3779B1u) | 1;
     unsigned first = (tag >> 16) % NATIVE_PALETTES, slot = NATIVE_PALETTES;
     for (unsigned probe = 0; probe < NATIVE_PALETTE_PROBES && slot == NATIVE_PALETTES; probe++) {
@@ -853,8 +868,6 @@ static NativeTexture *native_decode(Native *n, Gs *g, unsigned ctxt, uint64_t te
     }
     if (!victim) return NULL;
     native_texture_drop(n, victim);
-    uint32_t *pixels = native_decode_pixels(n, g, tex0, w, h);
-    if (!pixels) return NULL;
     unsigned psm = (unsigned)(tex0 >> 20) & 63;
     int indexed = psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H || psm == GS_PSMT4HL || psm == GS_PSMT4HH;
     /* The text engine's font, made sharp for high resolutions (dhd.ini font, finding 058), or with
@@ -862,15 +875,42 @@ static NativeTexture *native_decode(Native *n, Gs *g, unsigned ctxt, uint64_t te
        replacement is looked up here. */
     int sharp = indexed && n->replace_on && font_sharp_active() && font_sharp_match(tex0);
     TexPackEntry *pack = sharp && n->texpack ? texpack_find(g, ctxt) : NULL;
-    int made = native_texture_create(n, victim, pixels, w, h, sharp, key, pack);
-    free(pixels);
-    if (!made) {
-        /* A full device (finding 281): free what no queued field uses and try once more. */
-        if (!n->texture_bytes || !native_texture_trim(n, n->texture_bytes / 2)) return NULL;
-        if (!(pixels = native_decode_pixels(n, g, tex0, w, h))) return NULL;
+    int made = 0;
+#ifdef __vita__
+    if (indexed && !sharp) {
+        extern DhdrTexture *vita_texture_create_indexed_u32(const uint32_t palette[256], const uint32_t *indices, uint32_t w, uint32_t h);
+        static uint32_t *idx_scratch;
+        static size_t idx_scratch_cap;
+        const size_t need = (size_t)w * h;
+        if (need > idx_scratch_cap) {
+            uint32_t *grown = realloc(idx_scratch, need * 4);
+            if (!grown) return NULL;
+            idx_scratch = grown; idx_scratch_cap = need;
+        }
+        unsigned tbp = (unsigned)tex0 & 0x3FFF, tbw = (unsigned)(tex0 >> 14) & 63;
+        if (!tbw) tbw = 1;
+        gs_image_rect(g->vram, psm, tbp, tbw, w, h, idx_scratch);
+        const uint32_t *pal = native_palette(n, g, tex0, 1);
+        victim->gpu = vita_texture_create_indexed_u32(pal, idx_scratch, w, h);
+        if (!victim->gpu && n->texture_bytes && native_texture_trim(n, n->texture_bytes / 2))
+            victim->gpu = vita_texture_create_indexed_u32(pal, idx_scratch, w, h);
+        made = victim->gpu != NULL;
+        if (!made) return NULL;
+    } else
+#endif
+    {
+        uint32_t *pixels = native_decode_pixels(n, g, tex0, w, h);
+        if (!pixels) return NULL;
         made = native_texture_create(n, victim, pixels, w, h, sharp, key, pack);
         free(pixels);
-        if (!made) return NULL;
+        if (!made) {
+            /* A full device (finding 281): free what no queued field uses and try once more. */
+            if (!n->texture_bytes || !native_texture_trim(n, n->texture_bytes / 2)) return NULL;
+            if (!(pixels = native_decode_pixels(n, g, tex0, w, h))) return NULL;
+            made = native_texture_create(n, victim, pixels, w, h, sharp, key, pack);
+            free(pixels);
+            if (!made) return NULL;
+        }
     }
     victim->key = key; victim->used = n->field;
     victim->bytes = w * h * 4;
@@ -2498,7 +2538,8 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
                !memcmp(k->mesh_clip, h->clip, sizeof k->mesh_clip) && !memcmp(k->mesh_fog, h->fog, sizeof k->mesh_fog);
 #ifdef __vita__
     const int fixed = (h->flags & GS_MESH_STATIC) != 0;
-    same = same && !(k->flags & NATIVE_STATIC) == !fixed && (!fixed || !memcmp(k->object, h + 1, sizeof k->object));
+    same = same && !(k->flags & NATIVE_STATIC) == !fixed &&
+           (!fixed || (k->object[12] == ((const float *)(h + 1))[12] && !memcmp(k->object, h + 1, sizeof k->object)));
 #endif
     if (!same) {
         native_close(n, g);
@@ -2522,15 +2563,24 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
         extern uint16_t *vita_static_indices;
         const GsMeshObject *object = (const GsMeshObject *)(h + 1);
         const uint16_t *from = vita_static_indices + object->index;
+        const unsigned n_idx = h->indices;
+        const uint32_t vbase = object->vertex;
         uint32_t *to = f->indices + f->index_count;
-        const uint32x4_t base_v = vdupq_n_u32(object->vertex);
+        const uint32x4_t base_v = vdupq_n_u32(vbase);
         unsigned i = 0;
-        for (; i + 4 <= h->indices; i += 4)
+        for (; i + 8 <= n_idx; i += 8) {
+            uint16x8_t v = vld1q_u16(from + i);
+            uint32x4_t lo = vaddq_u32(vmovl_u16(vget_low_u16(v)), base_v);
+            uint32x4_t hi = vaddq_u32(vmovl_u16(vget_high_u16(v)), base_v);
+            vst1q_u32(to + i, lo);
+            vst1q_u32(to + i + 4, hi);
+        }
+        for (; i + 4 <= n_idx; i += 4)
             vst1q_u32(to + i, vaddq_u32(vmovl_u16(vld1_u16(from + i)), base_v));
-        for (; i < h->indices; i++) to[i] = object->vertex + from[i];
-        f->index_count += h->indices;
-        f->path1 += h->indices / 3;
-        n->stats.primitives += h->indices / 3;
+        for (; i < n_idx; i++) to[i] = vbase + from[i];
+        f->index_count += n_idx;
+        f->path1 += n_idx / 3;
+        n->stats.primitives += n_idx / 3;
         n->stats.draws++;
         return;
     }
@@ -2538,13 +2588,27 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
     native_reserve(f, h->vertices);
     const GsMeshVertex *v = (const GsMeshVertex *)(h + 1);
     const uint16_t *index = (const uint16_t *)(v + h->vertices);
+    const unsigned n_idx = h->indices;
     uint32_t base = f->vertex_count, *o = f->indices + f->index_count;
     memcpy(f->vertices + base, v, h->vertices * sizeof *v);
     f->vertex_count += h->vertices;
-    for (unsigned i = 0; i < h->indices; i++) o[i] = base + index[i];
-    f->index_count += h->indices;
-    f->path1 += h->indices / 3;
-    n->stats.primitives += h->indices / 3;
+#ifdef __ARM_NEON
+    {
+        const uint32x4_t base_v = vdupq_n_u32(base);
+        unsigned i = 0;
+        for (; i + 8 <= n_idx; i += 8) {
+            uint16x8_t idx = vld1q_u16(index + i);
+            vst1q_u32(o + i, vaddq_u32(vmovl_u16(vget_low_u16(idx)), base_v));
+            vst1q_u32(o + i + 4, vaddq_u32(vmovl_u16(vget_high_u16(idx)), base_v));
+        }
+        for (; i < n_idx; i++) o[i] = base + index[i];
+    }
+#else
+    for (unsigned i = 0; i < n_idx; i++) o[i] = base + index[i];
+#endif
+    f->index_count += n_idx;
+    f->path1 += n_idx / 3;
+    n->stats.primitives += n_idx / 3;
     n->stats.draws++;
 }
 

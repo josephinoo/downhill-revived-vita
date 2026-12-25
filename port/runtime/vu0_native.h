@@ -63,7 +63,7 @@ static void native0_cull(ps2_cpu *cpu)
     sticky |= native0_status(native0_mac(v30,15));
     __m128 v27=native0_add(v29,offset);
     store_fields(cpu->vf[27].f,_mm_castps_si128(v27),14);
-    mac=native0_mac(v27,14); cpu->vi[3]=mac & 0xc0; sticky |= native0_status(mac);
+    unsigned mac27=native0_mac(v27,14); cpu->vi[3]=mac27 & 0xc0; sticky |= native0_status(mac27);
     __m128 v25=native0_sub(v29,neg_radius);
     store_fields(cpu->vf[25].f,_mm_castps_si128(v25),14);
     mac=native0_mac(v25,14); cpu->vi[4]=mac & 0xc0; sticky |= native0_status(mac);
@@ -78,12 +78,15 @@ static void native0_cull(ps2_cpu *cpu)
     mac=native0_mac(v10,8); sticky |= native0_status(mac);
     cpu->vi[6]=0xc0; cpu->vi[7]=0x80;
     cpu->vi[3]=mac & 0x80;
-    cpu->vi[2]=sx | (native0_mac(v27,14)&0xc0) | cpu->vi[3];
+    cpu->vi[2]=sx | (mac27&0xc0) | cpu->vi[3];
     cpu->vi[5]=sy | cpu->vi[4];
     cpu->i=1.0f;
+#ifndef PS2_VU0_NO_FINAL_FLAGS
     cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u) | native0_status(mac) | native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
-    cpu->vu0_ctrl[1]=mac; cpu->vu0_ctrl[10]=0xc0;
+    cpu->vu0_ctrl[1]=mac;
+#endif
+    cpu->vu0_ctrl[10]=0xc0;
 }
 
 /* 05E8..0758: transpose the local basis, then transform its three axes by
@@ -96,22 +99,36 @@ static void native0_cull(ps2_cpu *cpu)
 #endif
 NATIVE0_INLINE void native0_record(__m128 value, unsigned mask, unsigned *sticky, unsigned *mac)
 {
+#ifndef PS2_VU0_NO_FINAL_FLAGS
     *mac=native0_mac(value,mask);
+#else
+    (void)value; (void)mask; (void)mac;
+#endif
 #ifndef PS2_VU0_NO_STICKY
     *sticky |= native0_status(*mac);
+#else
+    (void)sticky;
 #endif
+}
+NATIVE0_INLINE __m128 native0_transform_rows(__m128 r0, __m128 r1, __m128 r2, __m128 ax,
+                                             unsigned mask, unsigned *sticky, unsigned *mac,
+                                             float *save_acc)
+{
+    __m128 acc=_mm_mul_ps(r0,lane4(ax,0));
+    native0_record(acc,mask,sticky,mac);
+    acc=_mm_add_ps(operand4(acc),_mm_mul_ps(r1,lane4(ax,1)));
+    native0_record(acc,mask,sticky,mac);
+    if (save_acc) store_fields(save_acc,_mm_castps_si128(acc),mask);
+    __m128 result=_mm_add_ps(operand4(acc),_mm_mul_ps(r2,lane4(ax,2)));
+    native0_record(result,mask,sticky,mac);
+    return result;
 }
 NATIVE0_INLINE __m128 native0_transform(Vu *view, unsigned first, unsigned second, unsigned third,
                                __m128 axis, unsigned mask, unsigned *sticky, unsigned *mac)
 {
-    __m128 acc=native0_mul(vf4(view,first),lane4(axis,0));
-    native0_record(acc,mask,sticky,mac);
-    acc=native0_madd(vf4(view,second),lane4(axis,1),acc);
-    native0_record(acc,mask,sticky,mac);
-    store_fields(view->c->vacc,_mm_castps_si128(acc),mask);
-    __m128 result=native0_madd(vf4(view,third),lane4(axis,2),acc);
-    native0_record(result,mask,sticky,mac);
-    return result;
+    return native0_transform_rows(operand4(vf4(view,first)), operand4(vf4(view,second)),
+                                  operand4(vf4(view,third)), operand4(axis),
+                                  mask, sticky, mac, view->c->vacc);
 }
 static void native0_transform_basis(ps2_cpu *cpu)
 {
@@ -121,6 +138,7 @@ static void native0_transform_basis(ps2_cpu *cpu)
     store_fields(cpu->vf[31].f,_mm_castps_si128(origin),14);
     __m128 axis[3]={vf4(&view,1),vf4(&view,2),vf4(&view,3)};
     for(unsigned j=0;j<3;j++)store_fields(cpu->vf[6+j].f,_mm_castps_si128(axis[j]),15);
+    __m128 axc[3]={operand4(axis[0]),operand4(axis[1]),operand4(axis[2])};
     __m128 v=native0_add(_mm_setzero_ps(),lane4(axis[2],0));
     native0_record(v,2,&sticky,&mac);store_fields(cpu->vf[1].f,_mm_castps_si128(v),2);
     v=native0_add(_mm_setzero_ps(),lane4(axis[2],1));
@@ -135,22 +153,32 @@ static void native0_transform_basis(ps2_cpu *cpu)
        Its flags are sticky only, so collect it before that multiply. */
     v=native0_add(_mm_setzero_ps(),lane4(axis[1],2));
     native0_record(v,4,&sticky,&mac);store_fields(cpu->vf[3].f,_mm_castps_si128(v),4);
-    v=native0_transform(&view,9,10,11,axis[0],15,&sticky,&mac);
+    __m128 m0=operand4(vf4(&view,9)), m1=operand4(vf4(&view,10)), m2=operand4(vf4(&view,11));
+    v=native0_transform_rows(m0,m1,m2,axc[0],15,&sticky,&mac,NULL);
     store_fields(cpu->vf[21].f,_mm_castps_si128(v),15);
-    v=native0_transform(&view,1,2,3,origin,14,&sticky,&mac);
+    v=native0_transform_rows(operand4(vf4(&view,1)),operand4(vf4(&view,2)),operand4(vf4(&view,3)),
+                             operand4(origin),14,&sticky,&mac,NULL);
     store_fields(cpu->vf[4].f,_mm_castps_si128(v),14);
     for(unsigned j=1;j<3;j++) {
-        v=native0_transform(&view,9,10,11,axis[j],15,&sticky,&mac);
+        v=native0_transform_rows(m0,m1,m2,axc[j],15,&sticky,&mac,NULL);
         store_fields(cpu->vf[21+j].f,_mm_castps_si128(v),15);
     }
     const unsigned matrices[3][4]={{13,14,15,25},{17,18,19,9},{12,16,20,28}};
-    for(unsigned m=0;m<3;m++)for(unsigned j=0;j<3;j++) {
-        v=native0_transform(&view,matrices[m][0],matrices[m][1],matrices[m][2],axis[j],15,&sticky,&mac);
-        store_fields(cpu->vf[matrices[m][3]+j].f,_mm_castps_si128(v),15);
+    for(unsigned m=0;m<3;m++) {
+        __m128 r0=operand4(vf4(&view,matrices[m][0])), r1=operand4(vf4(&view,matrices[m][1])),
+               r2=operand4(vf4(&view,matrices[m][2]));
+        for(unsigned j=0;j<3;j++) {
+            float *save = (m == 2 && j == 2) ? cpu->vacc : NULL;
+            v=native0_transform_rows(r0,r1,r2,axc[j],15,&sticky,&mac,save);
+            store_fields(cpu->vf[matrices[m][3]+j].f,_mm_castps_si128(v),15);
+        }
     }
+#ifndef PS2_VU0_NO_FINAL_FLAGS
     cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
-    cpu->vu0_ctrl[1]=mac;cpu->vu0_ctrl[10]=0x760;
+    cpu->vu0_ctrl[1]=mac;
+#endif
+    cpu->vu0_ctrl[10]=0x760;
 }
 
 NATIVE0_INLINE __m128 native0_dot3(Vu *view, unsigned first, unsigned second, unsigned third,
@@ -217,21 +245,24 @@ static void native0_bounds(ps2_cpu *cpu)
     v=native0_add(vf4(&view,27),vf4(&view,18));
     native0_record(v,14,&sticky,&mac);store_fields(cpu->vf[19].f,_mm_castps_si128(v),14);
     v=native0_add(vf4(&view,20),vf4(&view,21));
-    native0_record(v,14,&sticky,&mac);store_fields(cpu->vf[18].f,_mm_castps_si128(v),14);
+    mac=native0_mac(v,14); sticky|=native0_status(mac); store_fields(cpu->vf[18].f,_mm_castps_si128(v),14);
     cpu->vi[3]=mac&0xc0;
     v=native0_add(vf4(&view,19),vf4(&view,22));
-    native0_record(v,14,&sticky,&mac);store_fields(cpu->vf[17].f,_mm_castps_si128(v),14);
+    mac=native0_mac(v,14); sticky|=native0_status(mac); store_fields(cpu->vf[17].f,_mm_castps_si128(v),14);
     cpu->vi[4]=mac&0xe0;
     v=native0_sub(vf4(&view,20),vf4(&view,21));
-    native0_record(v,14,&sticky,&mac);store_fields(cpu->vf[27].f,_mm_castps_si128(v),14);
+    mac=native0_mac(v,14); sticky|=native0_status(mac); store_fields(cpu->vf[27].f,_mm_castps_si128(v),14);
     cpu->vi[5]=mac&0xc0;
     v=native0_sub(vf4(&view,19),vf4(&view,22));
-    native0_record(v,14,&sticky,&mac);store_fields(cpu->vf[28].f,_mm_castps_si128(v),14);
+    mac=native0_mac(v,14); sticky|=native0_status(mac); store_fields(cpu->vf[28].f,_mm_castps_si128(v),14);
     cpu->vi[6]=mac&0xe0;cpu->vi[9]=0xe0;cpu->vi[10]=0xc0;
     cpu->vi[2]=cpu->vi[3]|cpu->vi[4];cpu->vi[5]|=cpu->vi[6];
+#ifndef PS2_VU0_NO_FINAL_FLAGS
     cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
-    cpu->vu0_ctrl[1]=mac;cpu->vu0_ctrl[10]=0x4f0;
+    cpu->vu0_ctrl[1]=mac;
+#endif
+    cpu->vu0_ctrl[10]=0x4f0;
 }
 
 /* 07B8..0800: squared length of a translated point. ACC.x keeps x*x+y*y;
@@ -251,9 +282,12 @@ static void native0_length_squared(ps2_cpu *cpu)
     native0_record(acc,8,&sticky,&mac);store_fields(cpu->vacc,_mm_castps_si128(acc),8);
     __m128 result=native0_madd(one,lane4(squared,2),acc);
     native0_record(result,8,&sticky,&mac);store_fields(cpu->vf[6].f,_mm_castps_si128(result),8);
+#ifndef PS2_VU0_NO_FINAL_FLAGS
     cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
-    cpu->vu0_ctrl[1]=mac;cpu->vu0_ctrl[10]=0x808;
+    cpu->vu0_ctrl[1]=mac;
+#endif
+    cpu->vu0_ctrl[10]=0x808;
 }
 
 /* 0808..0828: a direction transformed by three rows, with homogeneous W=1. */
@@ -264,7 +298,10 @@ static void native0_transform_direction(ps2_cpu *cpu)
     native0_record(one,1,&sticky,&mac);store_fields(cpu->vf[6].f,_mm_castps_si128(one),1);
     __m128 result=native0_transform(&view,1,2,3,vf4(&view,4),14,&sticky,&mac);
     store_fields(cpu->vf[6].f,_mm_castps_si128(result),14);
+#ifndef PS2_VU0_NO_FINAL_FLAGS
     cpu->vu0_ctrl[0]=(cpu->vu0_ctrl[0]&0xff0u)|native0_status(mac)|native0_sticky(sticky);
     cpu->vu0_ctrl[2]&=0xffffffu;
-    cpu->vu0_ctrl[1]=mac;cpu->vu0_ctrl[10]=0x830;
+    cpu->vu0_ctrl[1]=mac;
+#endif
+    cpu->vu0_ctrl[10]=0x830;
 }

@@ -540,6 +540,22 @@ static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num);
 static void blocks_settle(void);
 #endif
 
+#if !defined(DHD_VIF0_ONLY)
+static int vu1_diag_init_done, vu1_diag_any;
+static int vu1_diag_traced, vu1_diag_isolate, vu1_diag_captured, vu1_diag_watch, vu1_diag_capture_failure;
+__attribute__((noinline)) static void vu1_diag_init(void)
+{
+    vu1_diag_traced = getenv("DHD_GS_TRACE") != NULL;
+    vu1_diag_isolate = getenv("DHD_DRAW_SKIP_VU") != NULL || getenv("DHD_DRAW_SKIP_OVERLAY") != NULL || getenv("DHD_DRAW_SKIP_PROGRAM") != NULL;
+    vu1_diag_captured = getenv("DHD_VU_CAPTURE") || getenv("DHD_VU_CAPTURE_REP") || getenv("DHD_VU_SEQ");
+    vu1_diag_watch = getenv("DHD_VU_SUSPECT") != NULL;
+    vu1_diag_capture_failure = getenv("DHD_VU_CAPTURE_FAILURE") != NULL;
+    vu1_diag_any = vu1_diag_traced || vu1_diag_isolate || vu1_diag_captured || vu1_diag_watch || vu1_diag_capture_failure;
+    if (vu1_diag_traced || vu1_diag_isolate) ps2_vu1_set_kick_trace(kick_trace);
+    vu1_diag_init_done = 1;
+}
+#endif
+
 static void run_micro(Vif *v, uint32_t addr)
 {
 #if !defined(_WIN64) && !defined(__x86_64__) && !defined(__aarch64__) && !defined(__arm__)
@@ -556,85 +572,77 @@ static void run_micro(Vif *v, uint32_t addr)
     v->top = v->tops & 1023;
     v->dbf ^= 1;
     v->tops = (v->base + (v->dbf ? v->offset : 0)) & 1023;
+    const int is_mscnt = (v->code >> 24 & 0x7f) == MSCNT;
 #ifdef __vita__
     if (block_quiet) return;
-    const int posed = mesh_pose_pass(addr, (v->code >> 24 & 0x7f) == MSCNT);
-    blocks_before(addr, (v->code >> 24 & 0x7f) == MSCNT, posed);
+    const int posed = mesh_pose_pass(addr, is_mscnt);
+    blocks_before(addr, is_mscnt, posed);
     mesh_static_last = NULL;
 #endif
-    *(uint32_t *)GUEST(0x10003C00) = v->dbf << 7;
-    *(uint32_t *)GUEST(0x10003CE0) = v->top;
-    *(uint32_t *)GUEST(0x10003CC0) = v->tops;
-    *(uint32_t *)GUEST(0x10003CD0) = v->itop;
-    static int traced = -1;
-    if (traced < 0) traced = getenv("DHD_GS_TRACE") != NULL;
-    static int isolate = -1;
-    if (isolate < 0) isolate = getenv("DHD_DRAW_SKIP_VU") != NULL || getenv("DHD_DRAW_SKIP_OVERLAY") != NULL || getenv("DHD_DRAW_SKIP_PROGRAM") != NULL;
-    if (traced || isolate) ps2_vu1_set_kick_trace(kick_trace);
+    uint32_t *const vif1_mmio = (uint32_t *)GUEST(0x10003C00);
+    vif1_mmio[0] = v->dbf << 7;
+    vif1_mmio[0xE0 / 4] = v->top;
+    vif1_mmio[0xC0 / 4] = v->tops;
+    vif1_mmio[0xD0 / 4] = v->itop;
+    if (__builtin_expect(!vu1_diag_init_done, 0)) vu1_diag_init();
     graphics_provenance.entry = addr; graphics_provenance.top = v->top; graphics_provenance.itop = v->itop;
-    if (traced || isolate) graphics_provenance.seconds = host_seconds();
-    /* Compare the local retail package, never embed its instructions here.
-       Both overlays upload at zero; entry numbers alone can overlap. */
-    if (traced || isolate)
-        graphics_provenance.overlay = !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x265C10), 32) ? 1 :
-                        !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x269C60), 32) ? 2 : 0;
-    static int captured = -1;
-    if (captured < 0) captured = getenv("DHD_VU_CAPTURE") || getenv("DHD_VU_CAPTURE_REP") || getenv("DHD_VU_SEQ");
-    if (captured) {
-        capture_micro(addr, v->top, v->itop);
-        capture_representative(addr, v->top, v->itop);
-        capture_sequence(addr, v->top, v->itop);
-    }
-    /* Capture the input, before VU stores destroy it, only when requested.
-       The oracle accepts this same header/register/code/data format. */
-    static int watch = -1, capture_failure;
-    if (watch < 0) {
-        watch = getenv("DHD_VU_SUSPECT") != NULL;
-        capture_failure = getenv("DHD_VU_CAPTURE_FAILURE") != NULL;
-    }
-    uint64_t suspects = watch ? gs.suspect_draws : 0;
-    if (watch || capture_failure) {
-        suspect.header[0] = addr; suspect.header[1] = v->top; suspect.header[2] = v->itop;
-        suspect.header[3] = sizeof vu1; suspect.cpu = vu1;
-        memcpy(suspect.code, vu1.vu0_code, 0x4000); memcpy(suspect.mem, vu1.vu0_mem, 0x4000);
+    uint64_t suspects = 0;
+    if (__builtin_expect(vu1_diag_any, 0)) {
+        if (vu1_diag_traced || vu1_diag_isolate) {
+            graphics_provenance.seconds = host_seconds();
+            graphics_provenance.overlay = !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x265C10), 32) ? 1 :
+                            !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x269C60), 32) ? 2 : 0;
+        }
+        if (vu1_diag_captured) {
+            capture_micro(addr, v->top, v->itop);
+            capture_representative(addr, v->top, v->itop);
+            capture_sequence(addr, v->top, v->itop);
+        }
+        suspects = vu1_diag_watch ? gs.suspect_draws : 0;
+        if (vu1_diag_watch || vu1_diag_capture_failure) {
+            suspect.header[0] = addr; suspect.header[1] = v->top; suspect.header[2] = v->itop;
+            suspect.header[3] = sizeof vu1; suspect.cpu = vu1;
+            memcpy(suspect.code, vu1.vu0_code, 0x4000); memcpy(suspect.mem, vu1.vu0_mem, 0x4000);
+        }
     }
     double profile_start = vu_profile_begin();
     unsigned profile_overlay = 0;
-    if (profile_start) profile_overlay = !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x265C10), 32) ? 1 :
-                                       !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x269C60), 32) ? 2 : 0;
-    if (layout.state != 1) layout_run(addr, (v->code >> 24 & 0x7f) == MSCNT);
+    if (__builtin_expect(profile_start != 0.0, 0))
+        profile_overlay = !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x265C10), 32) ? 1 :
+                          !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x269C60), 32) ? 2 : 0;
+    if (__builtin_expect(layout.state != 1, 0)) layout_run(addr, is_mscnt);
     uint32_t *mesh_packet = NULL;
-    double mesh_start = profile_start && mesh.state == MESH_ON ? host_wall_seconds() : 0;
+    double mesh_start = __builtin_expect(profile_start != 0.0, 0) && mesh.state == MESH_ON ? host_wall_seconds() : 0;
     int mesh_batch = 0;
 #ifdef __vita__
     if (posed) {
         /* a rider's or a bike's pass: the shader does it (mesh_static.inc) */
     } else
 #endif
-    if (packet_program(addr, (v->code >> 24 & 0x7f) == MSCNT, v->top, v->itop, traced)) {
+    if (packet_program(addr, is_mscnt, v->top, v->itop, vu1_diag_traced)) {
         /* 0030/0050: the EE's packet kicked in C, every renderer (vu1_mesh.inc) */
-    } else if ((mesh_batch = mesh_before(addr, (v->code >> 24 & 0x7f) == MSCNT, &mesh_packet)) == 1) {   /* Native VU: live */
+    } else if ((mesh_batch = mesh_before(addr, is_mscnt, &mesh_packet)) == 1) {   /* Native VU: live */
         mesh_send(mesh_packet);
         mesh_skipped();
-        if (mesh_start) mesh_timed(host_wall_seconds() - mesh_start);
+        if (__builtin_expect(mesh_start != 0.0, 0)) mesh_timed(host_wall_seconds() - mesh_start);
     } else {
         graphics_provenance.shadow = mesh_batch == 2;
 #ifdef __vita__
-        if ((v->code >> 24 & 0x7f) == MSCNT) blocks_settle();   /* a batch that left it owed (block_apart) and runs after all */
+        if (is_mscnt) blocks_settle();   /* a batch that left it owed (block_apart) and runs after all */
 #endif
-        if (mesh.state == MESH_ON && !mesh_batch) mesh_emulated(addr, (v->code >> 24 & 0x7f) == MSCNT);
+        if (mesh.state == MESH_ON && !mesh_batch) mesh_emulated(addr, is_mscnt);
         if (ps2_vu1_run(&vu1, addr, v->top, v->itop, kick, NULL)) {
             hle_log("vif1: microprogram at 0x%X failed\n", addr);
-            if (capture_failure) save_suspect("DHD_VU_CAPTURE_FAILURE", "failed");
+            if (vu1_diag_capture_failure) save_suspect("DHD_VU_CAPTURE_FAILURE", "failed");
         }
         graphics_provenance.shadow = 0;
         mesh_emulated_kicks = NULL;
         if (mesh_batch == 2) mesh_send(mesh_packet);
-        if (mesh.state == MESH_ON) mesh_after(addr, (v->code >> 24 & 0x7f) == MSCNT);
+        if (mesh.state == MESH_ON) mesh_after(addr, is_mscnt);
     }
     layout.run = NULL;
-    if (profile_start) vu_profile_end(profile_start, profile_overlay, graphics_provenance.program, addr, (v->code >> 24 & 0x7f) == MSCNT);
-    if (watch && gs.suspect_draws != suspects) save_suspect("DHD_VU_SUSPECT", "suspect");
+    if (__builtin_expect(profile_start != 0.0, 0)) vu_profile_end(profile_start, profile_overlay, graphics_provenance.program, addr, is_mscnt);
+    if (__builtin_expect(vu1_diag_watch && gs.suspect_draws != suspects, 0)) save_suspect("DHD_VU_SUSPECT", "suspect");
     v->tpc = vu1.vu0_ctrl[10] / 8;
 #ifdef __vita__
     block_ran(v);
@@ -1026,13 +1034,12 @@ static void unpack_stats(const Vif *v, uint32_t cmd, uint32_t num)
 }
 
 /* A new VIF code: returns how many data words follow it. */
-static uint32_t command(Vif *v, uint32_t code)
+static uint32_t command(Vif *v, uint32_t code, int watched)
 {
     uint32_t cmd = code >> 24 & 0x7F, num = code >> 16 & 0xFF, imm = code & 0xFFFF;
     static uint32_t unknown;
     static unsigned traced;
-    const int watched = v->unit && codes_watched();
-    if (watched && trace_enabled(v->unit) && traced++ < 600)
+    if (__builtin_expect(watched, 0) && trace_enabled(v->unit) && traced++ < 600)
         hle_log("vif1 command %08X\n", code);
     v->code = code;
     v->have = 0;
@@ -1119,17 +1126,22 @@ void vif_feed(int unit, const uint32_t *words, uint32_t n)
 
 static void vif_words(Vif *v, const uint32_t *words, uint32_t n)
 {
+#if !defined(DHD_VIF0_ONLY) && defined(__arm__)
+    const int unit = 1;
+#else
     const int unit = v->unit;
+#endif
     const int watched = unit && codes_watched();
     uint32_t i = 0;
     while (i < n) {
         uint32_t cmd, take;
         if (v->need == 0) {
-            if (!words[i] && !watched) { i++; continue; }
+            const uint32_t code = words[i++];
+            if (!code && !watched) continue;
 #if defined(__vita__) && !defined(DHD_VIF0_ONLY)
-            if (!block_quiet) block_record.at = i;
+            if (__builtin_expect(block_record.on, 0)) block_record.at = i - 1;
 #endif
-            v->need = command(v, words[i++]);
+            v->need = command(v, code, watched);
             continue;
         }
         cmd = v->code >> 24 & 0x7F;

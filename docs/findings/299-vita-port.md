@@ -64,7 +64,8 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `game` 66-77 ms (41-43 ms finish), `vu` 55-67 ms, `gs` 26-39 ms, `gl draw` 15-23 ms, `sound` 32-45 ms (14.6-17.8 ms
   quiet), GL memory steady at 120-125 of 155 MiB (0 `[VMEM-bound]`, `error 0`, `0 changed, 0 wrong`); Round 4 timed in
   Vita3K and ready for retail Vita measurement.
-- [ ] Page conversions and alpha uploads of the native renderer are not drawn; colours differ in places.
+- [ ] Alpha uploads and page conversions of the native renderer are not drawn, but for the dust's (below); colours differ
+  in places.
 - [ ] A race in Vita3K, then on the console with times per thread; GO or NO-GO for 30 FPS.
 
 ## Decisions
@@ -296,6 +297,52 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   40.4 -> 26.0 ms (-36 %), `game` dropped 71.7 -> 63.1 ms (46.2-47.8 ms CPU, Core 0 at 96-99 % is the #1 limiter on
   every frame), `gs` dropped 37.1 -> 33.3 ms, and `gl draw` dropped 19.4 -> 17.6 ms. `deliver`, `kernel_poll`,
   `intc_read`, `vsync` and `vu0c_08D0` dropped out of the top 25.
+- PC-level profiling of the Round 5 retail `prof.bin` exposed exact hotspots across all three cores, fixed in Round 6:
+  1. Core 2 `sound` (`w2c_core_render` 34.6 %, 26.0 ms): `Voice lv`, `wet[2][200][2]` and `Stream ls` still escaped
+     `arm_pass.cpp`'s `escapes()` onto the guest shadow stack (`vita_pages`) because `snd_volume_tick`,
+     `snd_adsr_prepare`, `snd_adpcm_block` inside `voice_interpolated`, `stream_mix_parameters`/`stream_next` on `&ls`,
+     and the `wet_any[i] ? wet[i] : NULL` `SelectInst` ternary ran before `dhd-arm`. Made `volume_tick_inline` and
+     `snd_adsr_prepare` `SND_INLINE`, switched `voice_interpolated` to `adpcm_block_inline` (single 16-byte `memcpy`
+     + 2-nibble loop), hoisted `stream_mix_parameters`/`stream_next` onto `sp`, and replaced the ternary with an
+     explicit `has_input` parameter in `reverb_block()`. Verified `lv`/`wet`/`ls`/`dry`/`down`/`up` all live on the
+     16-byte-realigned native ARM stack (`5.8 KB`, `bfc #0, #4`), all `:128` stores aligned, and `test_sound: ok`.
+  2. Core 2 `gs` + `native` GL (`draw` 10.9 %, `native_mesh` 5.4 %, `memcmp` 4.6 %, `gs_write_pixels` 3.8 %,
+     `index_colours` 1.6 %): added a NEON `--wrap=memcmp` (`port/vita/host_vita.c`, `build_vita.py`, replacing newlib's
+     4B/10-insn Thumb loop across all threads); rewrote `write_ct32` (`port/gs/memory.c`) with an 8-pixel NEON paired
+     path + 64-entry LUT (verified 11.2M pixels, 0 differing in `test_gs`); cached `h->indices` and unrolled 8-wide
+     NEON index widening + `object[12]` fast-reject in `native_mesh` and 4-wide NEON `vmlaq_u32` in
+     `native_palette_digest` (`port/gs/native_core.inc`); added direct indexed texture upload
+     (`vita_texture_create_indexed_u32`) skipping 4x RGBA expansion and `index_colours` when `indexed && !sharp`; added
+     an unclipped non-mesh fast path (eliminating `used[]` double copies and per-triangle scissor VFP stalls) plus
+     4-wide NEON `inverse4` and `all_q1` fast path in `port/vita/gl_render.c:draw()`.
+  3. Core 0 `game` (`rc_func_0021B8A8` 9.2 %, `vu0n_run`/`vu0c_run`/`vcallms` 10.3 %, `rc_func_00213C08` 4.9 %,
+     `feed_words`/`dma_poll`/`dma_mmio_write`/`ps2_vita_io_address` 5.8 %): switched `recomp.py` to lazy
+     `ps2.gpr`/`ps2.fpr`/`ps2.fpu_acc` write-back under `PS2_VITA_ARM && !PS2_VITA_EXACT` (`RC_W_*`/`RC_FLUSH`, flushing
+     only written regs before calls/returns/`PS2X`/direct `ps2.gpr` reads, preserving `_rc_ret` across `RC_RELOAD_ALL`
+     — unlocked a hardware `tbb`/`tbh` jump table in `0021B8A8`); fused adjacent `ldl`/`ldr` and `lwl`/`lwr` pairs into
+     `rc_load64_unaligned`/`rc_load32_unaligned` (with 4 MiB boundary guard) and inlined `pcgth` as NEON `vcgt.s16`
+     (2 emitted in `00213C08`); added a 256-entry direct-mapped cache + direct calls to `ps2_recomp_scalar_call`;
+     collapsed `ps2_vcallms` -> `vcallms`, consolidated `vu0_cfg_init()` + `switch (addr)` in `vu0_interp.c`, hoisted
+     matrix-row/axis clamps and dropped redundant `vacc` stores in `vu0_native.h`, added NEON `store_fields` for
+     `d=14/8/4/2/1`, and added `PS2_VU0_NO_FINAL_FLAGS` in `vu0_native.c`/`vu0_aot.py`; killed Clang's 4x `vmov.u16`
+     stalls in `ps2_vita_io_address` and `dma_mmio_write`, added single-channel `dma_run_channel()`, skipped 0-length
+     `feed()`, coalesced contiguous TTE+CNT transfers in `dma.c`, and inlined `<= 4`-word copies in `feed_words()`.
+  4. Core 1 `vu` (`vif_words` 11.9 %, `block_feed` 7.4 %, `run_micro` 6.1 %, `vu1_native_run_kernel` 4.1 %,
+     `mesh_static_draw` 3.1 %, `vu1_native_run_pass` 2.9 %, `ps2_vu1_run` 2.5 %): passed `watched` into `command()`
+     (0 `bl codes_watched` in `vif_words`), fixed `block_record.at` aliasing on `words[i]`, unrolled V4-32/V3-32 4x in
+     `noinline` `unpack_neon()` (`test_unpack`: 105k commands OK); inlined `vu_profile_enabled`/`mesh_overlay_b`/
+     `mesh_send` fast paths, merged `vu1_diag` checks and cached `vif1_mmio` in `run_micro()`, dropped `memset(124)` in
+     `mesh_header()`, and replaced GCC's scalar-VFP `vcgeq_f32` tint check in `mesh_static_draw` with integer IEEE bits;
+     split `owed_need` + `owed_live` bitmask + `owed_summary` with 7-Q-reg unrolled `vbic` (eliminating `memcpy(300)`
+     compaction), stopped 8-way probe on first free slot, compacted `BlockRun` and `VifState` (68 B vs 156 B `Vif`),
+     and used `__builtin_ctz` in `block_next()` (`mesh_blocks.inc`); specialized `native_setup_1ae0` on
+     `sticky_complete` and streamed `cpu.vf` stores (`vu1_native_pass.h`); migrated `native_particles_2e48` to clean
+     `c[]` operands + `NATIVE_STORE_FILE` + scalar `VU_DIVF` (`vu1_native_2e48.h`); moved `Upper up` into the
+     interpreter branch, added `switch (pc)` in `native_pass_at()`, and skipped per-block `memcmp` in `aot_find()`
+     when `aot_package()` already verified the overlay (`vu1_aot.py`). Verified in Vita3K: `game` 4.5-5.2 ms, `vu`
+     3.2-4.4 ms, `gl draw` 3.0-4.3 ms (~42 % faster across all three in Vita3K), `sound` 0.2-0.5 ms, 438k draws,
+     `error 0`, `0 without room`, and `DHD_VITA_BLOCKS=2` passing inside the race with `0 changed, 0 wrong`; not yet
+     timed on retail hardware.
 
 ## Surprises
 
@@ -367,6 +414,33 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `gs_write_pixels` for `PSMT8`/`PSMT4`, `tex_memo` CSM1 validation, `--wrap=memcmp` NEON and a static
   `GL_ELEMENT_ARRAY_BUFFER` for `vita_static_indices`; on `vu` (Core 1), pure-NEON `native_setup_1ae0`, clean `c[]`
   operands in `native_particles_2e48`/`0e10`, and masked `V4-32`/`V4-8`/`V4-5` in `unpack_neon()`.
+- Round 6 on the console: 13.5 to 17.8 fps in 30 s race windows, limit `cpu:game`, with the sampling profiler on. The
+  profiler itself took about 2.4 ms of each 3.9 ms round; it now samples every 20 ms. Speed without it: not measured.
+- Dark solid squares beside the rider on the console: dust is made in the 64x64 buffers of finding 096, whose alpha is
+  their green, moved there through a 16-bit view. `gl_render.c` did not draw that conversion, so the cloud had no shape.
+  `shuffle()` now does it with two copies. In Vita3K the buffer's alpha was empty before and holds the four puffs after;
+  the squares themselves were never seen there, so the console has to confirm it.
+- Sound out of step: the console's log says `game x0.45-x0.54, sound x0.45-x0.54`. A step is at most two fields, so
+  below 30 fps the game runs slow, and the sound was slowed with it. `DHD_SOUND_WALL=1` (the Vita's default) keeps the
+  sound in real time, with a 130 ms cushion for its bursts; the game stays slow until it reaches 30 fps. Not heard on
+  the console yet.
+- About 18 % of the game thread's running samples were in what looks like the system's memcpy (inferred from return
+  addresses), feeding the graphics ring. `copy_words` (`graphics_queue.c`) copies with NEON and prefetch; gain not measured.
+- The same package without the profiler, on the console: 16.6 to 21.2 fps in 30 s race windows (26.1 in the best),
+  game thread 45 to 53 ms of CPU a picture, limit `cpu:game`; sound at x0.98 to x1.00 of real time; the dust has its
+  cloud shape. Windows still have single pictures of 220 to 530 ms: cause not looked at yet.
+- Recompiled code around calls: each call wrote back and read again every register of the caller (about 35). A C
+  function cannot change them, and recompiled code keeps the callee-saved ones (`recomp.py` `kept_registers` reads
+  that from its assembly), so on the Vita they stay in the locals (`RC_RELOAD_KEPT`). `$s0` stays the known scratchpad
+  address in func_0021B8A8 and func_0021CC44, whose accesses then need no I/O test or page lookup. Code size: 41973 to
+  37765 bytes, 9782 to 7618, func_00213C08 25062 to 21236. Speed on the console: not measured yet.
+- Blocks sent by address (`vita_block_steady`, `mesh_blocks.inc`): a VIF1 block that came the same from the same place
+  eight times is no longer copied into the ring; the VU thread hashes the game's own memory. One that changed since is
+  left out of that picture and copied from then on (0 to 1 in a 30 s race in Vita3K). More than half of a race's
+  geometry words. `DHD_VITA_BY_ADDRESS=0` turns it off.
+- One console session froze in a race: the render thread stopped first, inside a draw, then all but the game thread
+  slept. Cause unknown.
+- `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
 

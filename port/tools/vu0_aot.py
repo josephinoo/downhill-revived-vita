@@ -438,6 +438,7 @@ class Generator:
             out.append('c->vi[%d] = vi[%d];' % (r, r))
         if p.i_dirty:
             out.append('{ const uint32_t bits = 0x%08Xu; memcpy(&c->i, &bits, 4); }' % p.i_bits)
+        out.append('#ifndef PS2_VU0_NO_FINAL_FLAGS')
         if p.writers:
             name, d = p.writers[-1]
             out.append('{ const unsigned mac = vu0c_mac(%s, %d);' % (name, d))
@@ -446,6 +447,7 @@ class Generator:
         else:
             out.append('c->vu0_ctrl[0] = status_in; c->vu0_ctrl[1] = mac_in;')
         out.append('c->vu0_ctrl[2] &= 0xFFFFFFu;')
+        out.append('#endif')
         out.append('c->vu0_ctrl[10] = 0x%X;' % (p.pc * 8))
         out.append('return;')
 
@@ -514,14 +516,18 @@ def compile_entry(pairs, entry):
     body = []
     g.run(p, body)
     head = ['static void vu0c_%04X(ps2_cpu *c)' % entry, '{',
+            '#ifndef PS2_VU0_NO_FINAL_FLAGS',
             '    const unsigned status_in = c->vu0_ctrl[0] & 0xFFFu, mac_in = c->vu0_ctrl[1] & 0xFFFFu;',
+            '#else',
+            '    const unsigned status_in = c->vu0_ctrl[0] & 0xFFFu, mac_in = 0;',
+            '#endif',
             '    __m128 sticky_zero = _mm_setzero_ps(), sticky_sign = _mm_setzero_ps();',
             '    uint16_t vi[16]; memcpy(vi, c->vi, sizeof vi);']
     if g.uses_i:
         head.append('    __m128 vu0c_i = _mm_load1_ps(&c->i);')
     if g.uses_q:
         head.append('    const __m128 vu0c_q = _mm_load1_ps(&c->q);')
-    head.append('    (void)mac_in; (void)vi;')
+    head.append('    (void)status_in; (void)mac_in; (void)sticky_zero; (void)sticky_sign; (void)vi;')
     return head + ['    ' + line for line in body] + ['}'], g.reached, g.emitted
 
 

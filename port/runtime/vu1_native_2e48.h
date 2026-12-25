@@ -13,108 +13,118 @@ static inline __attribute__((always_inline)) unsigned native_particles_2e48_impl
   drain_flags(u);
   update_q(u);
   unsigned entry_status = u->status;
-  __m128 v[32], acc = _mm_loadu_ps(cpu.vacc);
-  for (unsigned i = 0; i < 32; i++)
-    v[i] = vf4(u, i);
+  __m128 v[32], c[32], acc = _mm_loadu_ps(cpu.vacc);
+  NATIVE_LOAD_FILE();
   NativeFlags flags = {_mm_setzero_si128(), _mm_setzero_si128(),
                        _mm_setzero_si128(), _mm_setzero_ps(), 0};
-    flags.sticky_complete = sticky_complete;
+  flags.sticky_complete = sticky_complete;
   unsigned clip = u->clip, pairs = 0;
   uint16_t *vi = cpu.vi;
   float q = cpu.q;
   unsigned q_flags = u->status & 0x30;
-#define NADD(a, b, d) native_add(&flags, (a), (b), (d))
-#define NSUB(a, b, d) native_sub(&flags, (a), (b), (d))
-#define NMUL(a, b, d) native_mul(&flags, (a), (b), (d))
-#define NMADD(a, b, c, d) native_madd(&flags, (a), (b), (c), (d))
-#define NMSUB(a, b, c, d)                                                      \
+#define NADD(a, b, d) native_add_c(&flags, (a), (b), (d))
+#define NSUB(a, b, d) native_sub_c(&flags, (a), (b), (d))
+#define NMUL(a, b, d) native_mul_c(&flags, (a), (b), (d))
+#define NMADD(a, b, c_, d) native_madd_c(&flags, (a), (b), (c_), (d))
+#define NMSUB(a, b, c_, d)                                                     \
   native_result(&flags,                                                        \
-                VU_SUB4(operand4(a), VU_PRODUCT4(operand4(b), operand4(c))), \
+                VU_SUB4(proven_operand4((a), 1),                               \
+                        VU_PRODUCT4(proven_operand4((b), 1),                   \
+                                    proven_operand4((c_), 1))),                \
                 (d))
-#define SET(r, x, d) v[r] = native_merge(v[r], (x), (d))
+#define FULL(r, x) NATIVE_FULL(r, x)
+#define SET(r, x, d) NATIVE_SET(r, x, d)
+#define RAW(r, x) NATIVE_RAW(r, x)
+#define SETRAW(r, x, d) NATIVE_SETRAW(r, x, d)
+#define SETMR32(r, s, d) do {                                                  \
+    __m128 _sv = _mm_shuffle_ps(v[s], v[s], 0x39);                             \
+    __m128 _sc = _mm_shuffle_ps(c[s], c[s], 0x39);                             \
+    v[r] = native_merge(v[r], _sv, (d));                                       \
+    c[r] = native_merge(c[r], _sc, (d));                                       \
+  } while (0)
 #define LOAD(a) _mm_loadu_ps(memory[(a) & 1023].f)
 #define STORE(a, x, d)                                                         \
   store_fields(memory[(a) & 1023].f, _mm_castps_si128(x), (d))
-#define DIVIDE(w)                                                              \
+#define DIVIDE(cw)                                                             \
   do {                                                                         \
-    float den = _mm_cvtss_f32(arithmetic4(lane4((w), 3)));                     \
+    float den = _mm_cvtss_f32(lane4((cw), 3));                                 \
     q_flags = den == 0 ? 0x20 : 0;                                             \
-    q = den == 0 ? vu_max(signbit(den))                                        \
-                 : _mm_cvtss_f32(arithmetic4(                                  \
-                       VU_DIV_SS(_mm_set_ss(1), _mm_set_ss(den))));           \
+    q = den == 0 ? vu_max(signbit(den)) : native_arithmetic(VU_DIVF(1.0f, den)); \
   } while (0)
   do {
-    v[8] = NMADD(acc, v[9], lane4(v[25], 1), 15);
-    SET(10, NMUL(v[10], v[25], 12), 12);
-    SET(25, NSUB(v[25], v[26], 12), 12);
-    SET(17, NADD(v[28], lane4(v[7], 3), 2), 2);
-    DIVIDE(v[7]);
+    FULL(8, NMADD(acc, c[9], lane4(c[25], 1), 15));
+    SET(10, NMUL(c[10], c[25], 12), 12);
+    SET(25, NSUB(c[25], c[26], 12), 12);
+    SET(17, NADD(c[28], lane4(c[7], 3), 2), 2);
+    DIVIDE(c[7]);
     float q1 = q;
-    SET(18, NADD(v[28], lane4(v[8], 3), 2), 2);
-    v[6] = LOAD(256 + vi[5]);
-    acc = native_merge(acc, NMUL(v[16], v[10], 12), 12);
-    v[5] = LOAD(vi[5]);
+    SET(18, NADD(c[28], lane4(c[8], 3), 2), 2);
+    RAW(6, LOAD(256 + vi[5]));
+    acc = native_merge(acc, NMUL(c[16], c[10], 12), 12);
+    RAW(5, LOAD(vi[5]));
     vi[5]++;
-    SET(9, NMSUB(acc, v[14], v[10], 12), 12);
-    SET(7, lane4(v[27], 3), 1);
-    SET(10, NMADD(acc, v[14], v[10], 12), 12);
-    SET(9, _mm_shuffle_ps(v[0], v[0], 0x39), 3);
-    acc = NMUL(v[0], lane4(v[27], 2), 15);
-    v[6] = native_itof(v[6], 1.0f / 16);
-    SET(16, _mm_shuffle_ps(v[5], v[5], 0x39), 2);
+    SET(9, NMSUB(acc, c[14], c[10], 12), 12);
+    v[7] = native_merge(v[7], lane4(v[27], 3), 1);
+    c[7] = native_merge(c[7], lane4(c[27], 3), 1);
+    SET(10, NMADD(acc, c[14], c[10], 12), 12);
+    SETMR32(9, 0, 3);
+    acc = NMUL(c[0], lane4(c[27], 2), 15);
+    FULL(6, native_itof(v[6], 1.0f / 16));
+    SETMR32(16, 5, 2);
     /* 2FE0 consumes the first Q while replacing it with 1/vf8.w. */
-    v[7] = NMADD(acc, v[7], _mm_set1_ps(q1), 15);
-    DIVIDE(v[8]);
-    v[9] = NMUL(v[9], _mm_set1_ps(q1), 15);
+    FULL(7, NMADD(acc, c[7], _mm_set1_ps(q1), 15));
+    DIVIDE(c[8]);
+    FULL(9, NMUL(c[9], _mm_set1_ps(q1), 15));
     vi[7] =
         (uint16_t)_mm_cvtsi128_si32(_mm_srli_si128(_mm_castps_si128(v[5]), 12));
-    acc = NMUL(v[1], lane4(v[5], 0), 15);
-    acc = NMADD(acc, v[2], lane4(v[5], 1), 15);
-    SET(16, _mm_shuffle_ps(v[16], v[16], 0x39), 4);
-    SET(7, minmax4(v[7], lane4(v[27], 0), 0), 1);
-    SET(10, _mm_shuffle_ps(v[0], v[0], 0x39), 3);
-    SET(17, NADD(v[28], v[7], 12), 12);
-    SET(14, _mm_shuffle_ps(v[6], v[6], 0x39), 2);
-    acc = NMADD(acc, v[3], lane4(v[5], 2), 15);
+    acc = NMUL(c[1], lane4(c[5], 0), 15);
+    acc = NMADD(acc, c[2], lane4(c[5], 1), 15);
+    SETMR32(16, 16, 4);
+    SETRAW(7, minmax4(v[7], lane4(v[27], 0), 0), 1);
+    SETMR32(10, 0, 3);
+    SET(17, NADD(c[28], c[7], 12), 12);
+    SETMR32(14, 6, 2);
+    acc = NMADD(acc, c[3], lane4(c[5], 2), 15);
     vi[7] &= vi[14];
-    v[8] = NMUL(v[8], _mm_set1_ps(q), 15);
-    SET(16, _mm_shuffle_ps(v[16], v[16], 0x39), 8);
-    v[10] = NMUL(v[10], _mm_set1_ps(q), 15);
+    FULL(8, NMUL(c[8], _mm_set1_ps(q), 15));
+    SETMR32(16, 16, 8);
+    FULL(10, NMUL(c[10], _mm_set1_ps(q), 15));
     vi[6] = (uint16_t)(vi[6] + 6);
-    v[19] = native_ftoi(v[7], 16);
+    RAW(19, native_ftoi(v[7], 16));
     STORE(vi[6] + 1, v[15], 15);
     clip = ((clip << 6) | native_clip(v[17], lane4(v[28], 3))) & 0xffffff;
     STORE(vi[6] + 4, v[15], 15);
-    SET(18, NADD(v[28], v[8], 12), 12);
+    SET(18, NADD(c[28], c[8], 12), 12);
     STORE(vi[6], v[9], 15);
-    SET(8, native_ftoi(v[8], 16), 14);
+    SETRAW(8, native_ftoi(v[8], 16), 14);
     STORE(vi[6] + 3, v[10], 15);
-    v[7] = NMADD(acc, v[4], lane4(v[0], 3), 15);
-    SET(8, lane4(v[19], 3), 1);
-    acc = NMUL(v[11], lane4(v[6], 0), 15);
+    FULL(7, NMADD(acc, c[4], lane4(c[0], 3), 15));
+    v[8] = native_merge(v[8], lane4(v[19], 3), 1);
+    c[8] = native_merge(c[8], lane4(c[19], 3), 1);
+    acc = NMUL(c[11], lane4(c[6], 0), 15);
     vi[13] = (uint16_t)_mm_cvtsi128_si32(
         _mm_srli_si128(_mm_castps_si128(v[19]), 12));
     clip = ((clip << 6) | native_clip(v[18], lane4(v[28], 3))) & 0xffffff;
-    SET(14, _mm_shuffle_ps(v[14], v[14], 0x39), 4);
-    acc = NMADD(acc, v[12], lane4(v[6], 1), 15);
+    SETMR32(14, 14, 4);
+    acc = NMADD(acc, c[12], lane4(c[6], 1), 15);
     STORE(vi[6] + 2, v[19], 15);
     /* 3068 SQ reads the old VF8, before its upper MADD commits. */
     STORE(vi[6] + 5, v[8], 15);
-    v[8] = NMADD(acc, v[13], lane4(v[6], 2), 15);
-    acc = native_merge(acc, NADD(v[30], v[0], 12), 12);
+    FULL(8, NMADD(acc, c[13], lane4(c[6], 2), 15));
+    acc = native_merge(acc, NADD(c[30], c[0], 12), 12);
     vi[13] |= vi[3];
-    SET(10, NMADD(acc, v[31], lane4(v[7], 3), 12), 12);
+    SET(10, NMADD(acc, c[31], lane4(c[7], 3), 12), 12);
     vi[1] = (clip & 0xbefbef) != 0;
     /* FMAND at 3098 sees this 3078 result, four pairs earlier. */
     __m128 flag_value = v[10];
-    SET(25, minmax4(v[25], lane4(v[0], 3), 0), 12);
+    SETRAW(25, minmax4(v[25], lane4(v[0], 3), 0), 12);
     vi[1] |= vi[9];
-    v[9] = NMUL(v[8], lane4(v[6], 3), 15);
+    FULL(9, NMUL(c[8], lane4(c[6], 3), 15));
     remaining--;
     vi[8] = (uint16_t)remaining;
-    SET(16, NMUL(v[27], lane4(v[8], 3), 4), 4);
+    SET(16, NMUL(c[27], lane4(c[8], 3), 4), 4);
     unsigned clipped = vi[1];
-    SET(10, minmax4(v[10], v[29], 0), 12);
+    SETRAW(10, minmax4(v[10], v[29], 0), 12);
     Upper branch = {0};
     fmac_flags4(&branch, flag_value, 12);
     vi[9] = (uint16_t)(branch.mac & vi[15]);
@@ -124,14 +134,15 @@ static inline __attribute__((always_inline)) unsigned native_particles_2e48_impl
       native_clipped_vertices += 2;
       pairs += 2;
     }
-    acc = NADD(v[7], lane4(v[0], 0), 15);
-    v[7] = NMSUB(acc, v[9], lane4(v[25], 1), 15);
+    acc = NADD(c[7], lane4(c[0], 0), 15);
+    FULL(7, NMSUB(acc, c[9], lane4(c[25], 1), 15));
     vi[9] |= vi[7];
     pairs += 36;
     native_vertices += 2;
   } while (remaining);
-  for (unsigned i = 1; i < 32; i++)
-    _mm_storeu_ps(cpu.vf[i].f, v[i]);
+  NATIVE_STORE_FILE(1u << 5 | 1u << 6 | 1u << 7 | 1u << 8 | 1u << 9 | 1u << 10 |
+                    1u << 14 | 1u << 16 | 1u << 17 | 1u << 18 | 1u << 19 |
+                    1u << 25);
   _mm_storeu_ps(cpu.vacc, acc);
   cpu.q = q;
   Upper last = {0};
@@ -157,7 +168,11 @@ static inline __attribute__((always_inline)) unsigned native_particles_2e48_impl
 #undef NMUL
 #undef NMADD
 #undef NMSUB
+#undef FULL
 #undef SET
+#undef RAW
+#undef SETRAW
+#undef SETMR32
 #undef LOAD
 #undef STORE
 #undef DIVIDE

@@ -1,11 +1,11 @@
-/* DHD_VITA_PROF=1, included by host_vita.c: where each named thread is about 500 times a second (its pc and lr) in
+/* DHD_VITA_PROF=1, included by host_vita.c: where each named thread is about 50 times a second (its pc and lr) in
    prof.bin as {thread (+ 256 in a race), pc, lr}, which port/vita/profile.py reads. A console may end the game for asking: prof-try is there
    while it is not known, and a start that finds it does not ask again. (The ARM counters of psp2/perf.h did end it.) */
 int sceKernelGetThreadContextForVM(SceUID thread, void *cpu, void *vfp);
 int sceKernelSuspendThreadForVM(SceUID thread);
 int sceKernelResumeThreadForVM(SceUID thread);
 
-enum { PROF_THREADS = 5, PROF_SAMPLES = 8192 };
+enum { PROF_THREADS = 5, PROF_SAMPLES = 1024 };
 static struct { SceUID id; char name[8]; } prof[PROF_THREADS];
 static int prof_count;
 
@@ -42,7 +42,7 @@ extern int perf_log_riding(void);   /* perf_log.c */
 static int prof_run(SceSize size, void *unused)
 {
     (void)size; (void)unused;
-    /* away from the game's and the VU thread's cores: it wakes 500 times a second */
+    /* away from the game's and the VU thread's cores: it wakes 50 times a second */
     if (sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x80000) < 0) sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000);
     static uint32_t samples[PROF_SAMPLES][3];
     while (__atomic_load_n(&prof_count, __ATOMIC_ACQUIRE) < PROF_THREADS) sceKernelDelayThread(100000);
@@ -59,7 +59,7 @@ static int prof_run(SceSize size, void *unused)
     const uint64_t fields = kernel_vsync_count;
     SceUID file = sceIoOpen(DATA "/prof.bin", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     for (;;) {
-        sceKernelDelayThread(1500);
+        sceKernelDelayThread(20000);   /* a round stops each thread for about 0.5 ms: at 1.5 ms it slowed what it measured */
         const int threads = __atomic_load_n(&prof_count, __ATOMIC_ACQUIRE);
         for (int i = 0; i < threads; i++)
             if (prof_look(prof[i].id, &samples[n][1])) { samples[n][0] = i | (perf_log_riding() ? 256 : 0); if (++n == PROF_SAMPLES) {

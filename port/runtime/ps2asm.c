@@ -37,6 +37,10 @@ void (*ps2_intc_read)(void);
 #ifdef PS2_VITA_ARM
 __attribute__((noinline)) uintptr_t ps2_vita_io_address(uintptr_t address)
 {
+    /* Fast-reject the two hottest unfenced IO ranges (DMAC/INTC/timers 0x10008000..0x1000FFFF and
+       VU0 mem 0x11000000..0x11007FFF) before PS2_FENCED to avoid Clang SLP 4x vmov.u16 stalls. */
+    if (__builtin_expect(((address & 0xFFFF8000u) == 0x10008000u) || ((address & 0xFFFF8000u) == 0x11000000u), 1))
+        return address;
     if (ps2_graphics_sync && PS2_FENCED(address)) ps2_graphics_sync();
     return address;
 }
@@ -528,7 +532,7 @@ void ps2_vu0_register_micro(unsigned addr, ps2_vu0_micro_fn fn)
    the microcode failed. Native microprograms are host implementations of a coprocessor: they
    round like VU0 micro mode (toward zero, denormals flushed; ps2_vu0_run) and keep their
    intermediates outside EE first-fault diagnostics. */
-static int vcallms(unsigned addr)
+static inline int vcallms(unsigned addr)
 {
     ps2_vu0_micro_fn fn = micro[(addr / 8) % (sizeof micro / sizeof *micro)];
 #if defined(__wasm__) && defined(PS2_VITA_ARM)
@@ -1282,13 +1286,17 @@ void ps2_asm(const char *tmpl, const char *constraints, int n, ps2_op *ops)
     }
 }
 
+__attribute__((noinline)) static void ps2_vcallms_fail(const char *tmpl, unsigned addr)
+{
+    char at[16];
+    sprintf(at, "0x%x", addr);
+    report(lookup(tmpl, RECOMPILED, 0), "vcallms: the microcode failed at", at);
+}
+
 /* A recompiled vcallms (recomp.py, finding 090 SP11): run_ins's V_CALLMS without ps2_exec's
    template lookup. The template only names the call site when the microcode fails. */
 void ps2_vcallms(const char *tmpl, unsigned addr)
 {
-    if (vcallms(addr)) {
-        char at[16];
-        sprintf(at, "0x%x", addr);
-        report(lookup(tmpl, RECOMPILED, 0), "vcallms: the microcode failed at", at);
-    }
+    if (__builtin_expect(vcallms(addr), 0))
+        ps2_vcallms_fail(tmpl, addr);
 }

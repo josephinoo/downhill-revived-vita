@@ -418,6 +418,13 @@ class Func:
                     L.append('ps2.gpr[%d].d[%d] = ps2.gpr[%d].d[%d] | ps2.gpr[%d].d[%d];'
                              % (g(a[0]), i, g(a[1]), i, g(a[2]), i))
             return
+        if op == 'pcgth' and WASM_EMIT:
+            L.append('ps2_exec_kept("%s");' % text)
+            if g(a[0]):
+                L.append('{ rc_i16x8 _a, _b, _r; __builtin_memcpy(&_a, &ps2.gpr[%d], 16); '
+                         '__builtin_memcpy(&_b, &ps2.gpr[%d], 16); _r = _a > _b; '
+                         '__builtin_memcpy(&ps2.gpr[%d], &_r, 16); }' % (g(a[1]), g(a[2]), g(a[0])))
+            return
         # FPU
         if op == 'lwc1':
             L.append('FPRW(%d) = M32(%s);' % (f(a[0]), self.addr(a[1])))
@@ -485,6 +492,7 @@ class Func:
             if any('%' in x for x in a):
                 raise Fail('%s: relocation in %s' % (self.name, text))
             if WASM_EMIT:  # straight to its generated code (ps2asm_aot.py), no run-time lookup
+                L.append(flush_named(a))
                 L.append('PS2X(ps2x_%s, "%s");' % (hashlib.sha1(text.encode()).hexdigest()[:16], text))
                 L.append(reload_named(a))
             else:
@@ -497,22 +505,71 @@ class Func:
 
 RELOAD_ALL = 'RC_RELOAD_ALL;'
 RELOAD_SOME = re.compile(r'^RC_RELOAD\(([\d,]*)\);$')
+FLUSH_ALL = 'RC_FLUSH_ALL;'
+RELOAD_NATIVE = 'RC_RELOAD_NATIVE;'  # after a C function: only its results can have changed
+FLUSH_NATIVE = 'RC_FLUSH_NATIVE;'    # before one: what it, or recompiled code below it, may look at
+RELOAD_KEPT = re.compile(r'^RC_RELOAD_BUT\(([\w,]*)\);$')  # after recompiled code: all but these
+SAVED_GPRS = frozenset([*range(16, 24), 28, 30])  # the EE ABI's callee-saved registers
+SAVED_FPRS = frozenset(range(20, 32))
+# Handwritten renderer code: func_0021CC44 is only called by func_0021B8A8, with the scratchpad in $s0.
+KNOWN_GPRS = {'func_0021CC44': (16, 0x70000000)}
+_kept = {}
+
+
+def kept_registers(name, recompiled, above=()):
+    """The callee-saved registers (numbers, FPRs as 'f<n>') a call of recompiled `name` leaves alone: it
+    saves them on its stack, or neither it nor the recompiled code it calls writes them."""
+    if name in _kept:
+        return _kept[name]
+    everything = {str(r) for r in SAVED_GPRS} | {'f%d' % r for r in SAVED_FPRS}
+    if name in above:
+        return everything  # the outer visit of name decides
+    saved, written, below = set(), set(), []
+    for _, op, a in parse(name)[0]:
+        first = a[0].lstrip('$') if a else ''
+        reg = str(GPR[first]) if first in GPR else first
+        if op in ('sd', 'sq', 'swc1', 's.s') and a[-1].endswith('($sp)'):
+            saved.add(reg)
+        elif op in ('mtc1', 'ctc1'):
+            written.add(a[1].lstrip('$'))
+        elif not re.match(r'(s[bhwdq]|swc1|sqc2|s\.s|sd[lr]|sw[lr]|b\w*|j|jr)$', op):
+            written.add(reg)
+        if op in ('jal', 'j') and a[0] in recompiled:
+            below.append(a[0])
+    kept = everything - (written - saved)
+    for c in below:
+        kept &= kept_registers(c, recompiled, (*above, name)) | saved
+    if not above:
+        _kept[name] = kept
+    return kept
+
+FLUSH_SOME = re.compile(r'^RC_FLUSH_REGS\(([\d,]*)\);$')
+
+
+def _named_regs(args):
+    regs = set()
+    for x in args:
+        for r in re.findall(r'\$(\w+)', x):
+            if re.fullmatch(r'f\d+', r):
+                return None
+            if r.isdigit():
+                regs.add(int(r))
+            elif r in GPR:
+                regs.add(GPR[r])
+    return sorted(regs - {0})
 
 
 def reload_named(args):
     """The marker after an instruction run through its generated code (PS2X): the GPRs its
     operands name are read back, as the code works on ps2. An FPU operand (none of the VU0/MMI
     instructions has one) reads everything back."""
-    regs = set()
-    for x in args:
-        for r in re.findall(r'\$(\w+)', x):
-            if re.fullmatch(r'f\d+', r):
-                return RELOAD_ALL
-            if r.isdigit():
-                regs.add(int(r))
-            elif r in GPR:
-                regs.add(GPR[r])
-    return 'RC_RELOAD(%s);' % ','.join(str(r) for r in sorted(regs - {0}))
+    regs = _named_regs(args)
+    return RELOAD_ALL if regs is None else 'RC_RELOAD(%s);' % ','.join(str(r) for r in regs)
+
+
+def flush_named(args):
+    regs = _named_regs(args)
+    return FLUSH_ALL if regs is None else 'RC_FLUSH_REGS(%s);' % ','.join(str(r) for r in regs)
 
 
 REG_USE = re.compile(r'\b(GPR|UW|SW|FPR|FPRW)\((\d+)\)|\bADDR\((\d+),')
@@ -520,19 +577,17 @@ REG_SET = re.compile(r'\b(GPR|FPR|FPRW)\((\d+)\)\s*=(?!=)')
 # ps2.gpr[n] written in place (lq, por, qmfc2, cfc2, a quadword result), or passed by address to
 # anything but a store
 DIRECT_GPR = re.compile(r'\bps2\.gpr\[(\d+)\](?:\.d\[\d\])?\s*=(?!=)|(?<!_store128\()(?<!, )&ps2\.gpr\[(\d+)\]')
+ANY_DIRECT_GPR = re.compile(r'\bps2\.gpr\[(\d+)\]')
 ACC_SET = re.compile(r'\bps2\.fpu_acc\s*=(?!=)')
 
 
 def cache_registers(lines):
     """The body with the GPRs (their low 64 bits), FPRs and the FPU accumulator it uses in locals:
-    (declarations, lines). A write sets the local and ps2 (store-through), a read takes the
-    local; the locals are read back from ps2 after a call (RC_RELOAD_ALL), after an instruction
-    run through its generated code (RC_RELOAD(n...)) and after a line that writes ps2.gpr[n]
-    itself (lq, por, qmfc2, cfc2, a quadword result). ps2 therefore always holds
-    the registers, as before: interrupts and fiber switches (an INTC_STAT read, an MMIO store)
-    save and restore them around the game code they run, the state trace reads them there, and
-    ps2_exec sees them. The upper 64 bits of the GPRs, LO/HI and the VU registers stay in ps2."""
+    (declarations, lines). On desktop/wasm, writes store through to ps2 via RC_W_*; under
+    PS2_VITA_ARM (without PS2_VITA_EXACT), RC_W_* writes only the local and RC_FLUSH(...) writes
+    modified locals back before calls, returns, PS2X and direct ps2.gpr reads."""
     gprs, fprs, acc = set(), set(), False
+    written_gprs, written_fprs, written_acc = set(), set(), False
     for l in lines:
         for m in REG_USE.finditer(l):
             if m.group(3) is not None:
@@ -541,11 +596,26 @@ def cache_registers(lines):
                 fprs.add(int(m.group(2)))
             else:
                 gprs.add(int(m.group(2)))
+        for m in REG_SET.finditer(l):
+            kind, n = m.group(1), int(m.group(2))
+            if kind == 'GPR':
+                written_gprs.add(n)
+            else:
+                written_fprs.add(n)
         if 'ps2.fpu_acc' in l:
             acc = True
+            if ACC_SET.search(l):
+                written_acc = True
         if 'ps2.fpr[' in l:
             raise Fail('ps2.fpr named directly: %s' % l)
     gprs.discard(0)
+    written_gprs.discard(0)
+
+    def reload_most(back_gprs, back_fprs, with_acc):
+        """Reads everything back on desktop; the Vita only what may have changed."""
+        out = reload(back_gprs, back_fprs, with_acc)
+        rest = reload(gprs - back_gprs, fprs - back_fprs, acc and not with_acc)
+        return out + (['RC_RELOAD_KEPT(%s)' % ' '.join(rest)] if rest else [])
 
     def reload(regs, floats=(), with_acc=False):
         out = ['rg%d = ps2.gpr[%d].d[0];' % (n, n) for n in sorted(regs & gprs)]
@@ -554,15 +624,22 @@ def cache_registers(lines):
             out.append('rfacc = ps2.fpu_acc;')
         return out
 
+    def flush(regs, floats=(), with_acc=False):
+        stmts = ['ps2.gpr[%d].d[0] = rg%d;' % (n, n) for n in sorted(regs & written_gprs)]
+        stmts += ['*(int32_t *)&ps2.fpr[%d] = rf%d.w;' % (n, n) for n in sorted(set(floats) & written_fprs)]
+        if with_acc and written_acc:
+            stmts.append('ps2.fpu_acc = rfacc;')
+        return ['RC_FLUSH(%s)' % ' '.join(stmts)] if stmts else []
+
     def assign(m):
         kind, n = m.group(1), int(m.group(2))
         if kind == 'GPR':
             if n == 0:
                 raise Fail('write to $zero: %s' % m.string)
-            return 'ps2.gpr[%d].d[0] = rg%d =' % (n, n)
+            return 'RC_W_GPR(%d) rg%d =' % (n, n)
         if kind == 'FPR':
-            return 'ps2.fpr[%d] = rf%d.f =' % (n, n)
-        return '*(int32_t *)&ps2.fpr[%d] = rf%d.w =' % (n, n)
+            return 'RC_W_FPR(%d) rf%d.f =' % (n, n)
+        return 'RC_W_FPRW(%d) rf%d.w =' % (n, n)
 
     def use(m):
         if m.group(3) is not None:
@@ -582,15 +659,41 @@ def cache_registers(lines):
         if l == RELOAD_ALL:
             out += reload(gprs, fprs, True)
             continue
+        if l == RELOAD_NATIVE:
+            out += reload_most({2, 3}, {0}, False)
+            continue
+        m = RELOAD_KEPT.match(l)
+        if m:
+            kept = m.group(1).split(',')
+            out += reload_most({n for n in gprs if str(n) not in kept}, {n for n in fprs if 'f%d' % n not in kept}, True)
+            continue
+        if l == FLUSH_NATIVE:
+            out += flush(written_gprs - {12, 13, 14, 15, 24, 25}, {n for n in written_fprs if n == 0 or n >= 12})
+            continue
+        if l == FLUSH_ALL:
+            out += flush(written_gprs, written_fprs, True)
+            continue
         m = RELOAD_SOME.match(l)
         if m:
             out += reload({int(x) for x in m.group(1).split(',') if x})
             continue
+        m = FLUSH_SOME.match(l)
+        if m:
+            out += flush({int(x) for x in m.group(1).split(',') if x})
+            continue
+        if l.strip() == 'return;':
+            out += flush(written_gprs, written_fprs, True)
+            out.append(l)
+            continue
+        # Any line directly mentioning ps2.gpr[n] (sq, lq, por, pcgth, qmtc2, qmfc2) needs rgN flushed first
+        direct_mention = {int(x) for x in ANY_DIRECT_GPR.findall(l)}
+        if direct_mention:
+            out += flush(direct_mention)
         direct = {int(x or y) for x, y in DIRECT_GPR.findall(l)}
         l = ACC_SET.sub('\x01', l)
-        l = REG_SET.sub(lambda m: assign(m).replace('ps2.', '\x02'), l)
+        l = REG_SET.sub(lambda m: assign(m), l)
         l = REG_USE.sub(use, l)
-        l = l.replace('ps2.fpu_acc', 'rfacc').replace('\x01', 'ps2.fpu_acc = rfacc =').replace('\x02', 'ps2.')
+        l = l.replace('ps2.fpu_acc', 'rfacc').replace('\x01', 'RC_W_ACC rfacc =')
         out.append(l)
         out += reload(direct)
     decls = ['uint64_t rg%d = ps2.gpr[%d].d[0];' % (n, n) for n in sorted(gprs)]
@@ -1008,18 +1111,30 @@ def translate(name, recompiled, sigs):
     def call(callee):
         if callee in recompiled:
             fn.callees.add(callee)
+            if WASM_EMIT:
+                L.append(FLUSH_ALL)
             L.append('rc_%s();' % callee)
             if WASM_EMIT:
-                L.append(RELOAD_ALL)
+                L.append('RC_RELOAD_BUT(%s);' % ','.join(sorted(kept_registers(callee, recompiled))))
             return
         sig = sigs[callee]
         fn.callees.add(callee)
         srcs, ret = marshal(sig)
         if sig['variadic'] or (sig['from'] is None and not WASM_EMIT):
             srcs = srcs + ['UW(%d)' % r for r in INT_ARGS[len(srcs):]]  # pass every argument register
-        L.append(ret % ('%s(%s)' % (callee, ', '.join(srcs))))
+        call_expr = '%s(%s)' % (callee, ', '.join(srcs))
         if WASM_EMIT:
-            L.append(RELOAD_ALL)
+            L.append(FLUSH_NATIVE)
+            if sig['ret'] == 'void':
+                L.append('%s;' % call_expr)
+                L.append(RELOAD_NATIVE)
+            else:
+                L.append('{ %s _rc_ret = %s;' % (CTYPE[sig['ret']], call_expr))
+                L.append(RELOAD_NATIVE)
+                L.append(ret % '_rc_ret')
+                L.append('}')
+        else:
+            L.append(ret % call_expr)
 
     labels.add(start)
     i = 0
@@ -1088,6 +1203,29 @@ def translate(name, recompiled, sigs):
             continue
         control = op in BRANCH or op in LIKELY or op in ('j', 'jal', 'jr', 'jalr')
         if not control:
+            # Fuse adjacent ldl/ldr (diff 7) and lwl/lwr (diff 3) unaligned load pairs
+            if i + 1 < len(insns) and insns[i + 1][0] not in labels:
+                op2, a2 = insns[i + 1][1], insns[i + 1][2]
+                fused = False
+                if (op, op2) in (('ldl', 'ldr'), ('ldr', 'ldl'), ('lwl', 'lwr'), ('lwr', 'lwl')) and len(a) == 2 and len(a2) == 2 and a[0] == a2[0]:
+                    is64 = op in ('ldl', 'ldr')
+                    hi_op, diff = ('ldl', 7) if is64 else ('lwl', 3)
+                    hi_a, lo_a = (a, a2) if op == hi_op else (a2, a)
+                    m_hi = re.match(r'^(-?(?:0x[0-9a-fA-F]+|\d+))?\((\$\w+)\)$', hi_a[1])
+                    m_lo = re.match(r'^(-?(?:0x[0-9a-fA-F]+|\d+))?\((\$\w+)\)$', lo_a[1])
+                    if m_hi and m_lo and m_hi.group(2) == m_lo.group(2):
+                        rt, base = fn.gpr(hi_a[0]), fn.gpr(m_lo.group(2))
+                        hi_off = int(m_hi.group(1), 0) if m_hi.group(1) else 0
+                        lo_off = int(m_lo.group(1), 0) if m_lo.group(1) else 0
+                        if rt != 0 and rt != base and hi_off - lo_off == diff:
+                            if is64:
+                                L.append('GPR(%d) = rc_load64_unaligned(ADDR(%d, %d));' % (rt, base, lo_off))
+                            else:
+                                L.append('GPR(%d) = S32(rc_load32_unaligned(ADDR(%d, %d)));' % (rt, base, lo_off))
+                            i += 2
+                            fused = True
+                if fused:
+                    continue
             fn.insn(op, a, text(op, a))
             i += 1
             continue
@@ -1129,12 +1267,22 @@ def translate(name, recompiled, sigs):
         elif op == 'jalr':
             delay()
             reg = fn.gpr(a[-1])
-            L.append('if (!ps2_recomp_scalar_call(UW(%d)))' % reg)
-            L.append('GPR(2) = S32(((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, '
-                     'uint32_t, uint32_t))(uintptr_t)UW(%d))(UW(4), UW(5), UW(6), UW(7), UW(8), UW(9), UW(10), '
-                     'UW(11)));' % reg)
             if WASM_EMIT:
+                L.append(FLUSH_ALL)
+                L.append('if (!ps2_recomp_scalar_call(UW(%d))) {' % reg)
+                L.append('uint32_t _rc_ret = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, '
+                         'uint32_t, uint32_t))(uintptr_t)UW(%d))(UW(4), UW(5), UW(6), UW(7), UW(8), UW(9), UW(10), '
+                         'UW(11));' % reg)
                 L.append(RELOAD_ALL)
+                L.append('GPR(2) = S32(_rc_ret);')
+                L.append('} else {')
+                L.append(RELOAD_ALL)
+                L.append('}')
+            else:
+                L.append('if (!ps2_recomp_scalar_call(UW(%d)))' % reg)
+                L.append('GPR(2) = S32(((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, '
+                         'uint32_t, uint32_t))(uintptr_t)UW(%d))(UW(4), UW(5), UW(6), UW(7), UW(8), UW(9), UW(10), '
+                         'UW(11)));' % reg)
         elif op == 'jr':
             reg = fn.gpr(a[0])
             if reg == 31:
@@ -1171,11 +1319,14 @@ def write(name, recompiled, sigs):
         else:
             out.append('extern %s;' % prototype(c, sigs[c]))
     sig = sigs[name]
-    decls, body = cache_registers(fn.lines) if WASM_EMIT else ([], fn.lines)
+    lines_with_ret = fn.lines + ['return;']
+    decls, body = cache_registers(lines_with_ret) if WASM_EMIT else ([], lines_with_ret)
     out += ['', 'void rc_%s(void)' % name, '{', '    int fcc = 0;', '    (void)fcc;']
     out += ['    ' + l for l in decls]
+    if WASM_EMIT and name in KNOWN_GPRS:
+        out.append('    RC_KNOWN(%d, 0x%Xu)' % KNOWN_GPRS[name])
     out += ['    ' + l if not re.match(r'^L_\w+:;$', l) else l for l in body]
-    out += ['    return;', '}', '']
+    out += ['}', '']
     # the wrapper native callers see
     places, body = arg_places(sig), []
     stack_end = max([n + (16 if c == 'i128' else 8) for c, (w, n) in zip(sig['args'], places)
@@ -1233,24 +1384,46 @@ def write(name, recompiled, sigs):
 
 def write_scalar_dispatch(sigs=None, path=None):
     """Known scalar callbacks must not pass through the generic eight-int cast.
-    Use the same complete GPR/FPR/stack marshalling as a direct native call.
-    Address aliases avoid conflicting C declarations or C++ name mangling.
+    Use direct calls (so arm_pass compiles this unit to native ARM without indirect-table lookup)
+    and a 256-entry direct-mapped cache for O(1) dispatch.
     """
     sigs=ABI_SIGNATURES if sigs is None else sigs
     selected={n:s for n,s in sigs.items() if not s['variadic'] and
               ({s['ret']}|set(s['args'])) & {'float','double','i64','i128'}}
+    items = sorted(selected.items())
     lines=['/* Generated scalar callback dispatcher; do not edit. */',
            '#include "recomp.h"','#include "quad_abi.h"']
-    for name in sorted(selected):
-        lines.append('extern char scalar_%s[] __asm__("%s%s");' % (c_ident(name),P,name))
-    lines += ['int ps2_recomp_scalar_call(uintptr_t target) {']
-    for name,sig in sorted(selected.items()):
-        args,store=marshal(sig)
-        ctype='%s (*)(%s)' % (CTYPE[sig['ret']],', '.join(CTYPE[c] for c in sig['args']) or 'void')
-        call='((%s)target)(%s)' % (ctype,', '.join(args))
-        lines += ['    if (target==(uintptr_t)scalar_%s) {' % c_ident(name),
-                  '        '+store % call,'        return 1;','    }']
-    lines += ['    return 0;','}']
+    for name, sig in items:
+        params = ', '.join(CTYPE[c] for c in sig['args']) or 'void'
+        lines.append('extern %s scalar_%s(%s) __asm__("%s%s");' % (CTYPE[sig['ret']], c_ident(name), params, P, name))
+    lines += [
+        'static uintptr_t sc_addr[256];',
+        'static uint16_t sc_id[256];',
+        '__attribute__((noinline)) static unsigned sc_lookup(uintptr_t target) {',
+    ]
+    for idx, (name, _) in enumerate(items, 1):
+        lines.append('    if (target == (uintptr_t)scalar_%s) return %du;' % (c_ident(name), idx))
+    lines += [
+        '    return 0u;',
+        '}',
+        'int ps2_recomp_scalar_call(uintptr_t target) {',
+        '    unsigned slot = ((uint32_t)target * 0x9E3779B1u) >> 24;',
+        '    unsigned id;',
+        '    if (__builtin_expect(sc_addr[slot] == target && target != 0, 1)) {',
+        '        id = sc_id[slot];',
+        '    } else {',
+        '        id = sc_lookup(target);',
+        '        sc_addr[slot] = target;',
+        '        sc_id[slot] = (uint16_t)id;',
+        '    }',
+        '    if (!id) return 0;',
+        '    switch (id) {',
+    ]
+    for idx, (name, sig) in enumerate(items, 1):
+        args, store = marshal(sig)
+        call = 'scalar_%s(%s)' % (c_ident(name), ', '.join(args))
+        lines.append('    case %du: %s return 1;' % (idx, store % call))
+    lines += ['    default: return 0;', '    }', '}']
     path=path or os.path.join(OUT,'scalar_dispatch.c')
     with open(path,'w') as f:f.write('\n'.join(lines)+'\n')
     return path

@@ -208,11 +208,12 @@ static void timing(void)
                    (vita_static_counts[0] - sent[0]) / pictures, (vita_static_counts[2] - sent[2]) / pictures, vita_static_counts[1], vita_static_counts[3],
                    (vita_static_counts[4] - sent[4]) / pictures, vita_static_counts[5], vita_static_counts[6]);
     memcpy(sent, vita_static_counts, sizeof sent);
-    extern unsigned vita_block_counts[6];
-    static unsigned blocks[6];
-    if (since) say("vita blocks: %u a picture sent whole, %u of %u words; %u made after all; %u changed, %u wrong",
+    extern unsigned vita_block_counts[8];
+    static unsigned blocks[8];
+    if (since) say("vita blocks: %u a picture sent whole, %u of %u words; %u made after all; %u changed, %u wrong; %u words by address, %u changed there",
                    (vita_block_counts[0] - blocks[0]) / pictures, (vita_block_counts[1] - blocks[1]) / pictures,
-                   (vita_block_counts[3] - blocks[3]) / pictures, (vita_block_counts[2] - blocks[2]) / pictures, vita_block_counts[4], vita_block_counts[5]);
+                   (vita_block_counts[3] - blocks[3]) / pictures, (vita_block_counts[2] - blocks[2]) / pictures, vita_block_counts[4], vita_block_counts[5],
+                   (vita_block_counts[6] - blocks[6]) / pictures, vita_block_counts[7]);
     memcpy(blocks, vita_block_counts, sizeof blocks);
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
@@ -472,6 +473,24 @@ DhdrTexture *dhdr_texture_create(const uint32_t *rgba, uint32_t w, uint32_t h)
     t->references = 1; t->w = w; t->h = h; t->views = NULL;
     return t;
 }
+/* Direct indexed texture upload from GS palette + uint32 index array (skips RGBA expand and index_colours). */
+DhdrTexture *vita_texture_create_indexed_u32(const uint32_t palette[256], const uint32_t *indices, uint32_t w, uint32_t h)
+{
+    const size_t count = (size_t)w * h;
+    DhdrTexture *t = count && w <= 4096 && h <= 4096 ? malloc(sizeof *t + 1024 + count) : NULL;
+    if (!t) { dhdr_memory_report("texture", (uint64_t)count); return NULL; }
+    memcpy(t->pixels, palette, 1024);
+    uint8_t *dst = (uint8_t *)(t->pixels + 256);
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        uint16x4_t lo = vmovn_u32(vld1q_u32(indices + i));
+        uint16x4_t hi = vmovn_u32(vld1q_u32(indices + i + 4));
+        vst1_u8(dst + i, vmovn_u16(vcombine_u16(lo, hi)));
+    }
+    for (; i < count; i++) dst[i] = (uint8_t)indices[i];
+    t->indexed = 1; t->references = 1; t->w = w; t->h = h; t->views = NULL;
+    return t;
+}
 DhdrTexture *dhdr_replace_create(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t levels)
 {
     (void)levels;
@@ -657,17 +676,21 @@ static void texture_matrix(float su, float sv, float tu, float tv)
     matrix(u_texmat, m);
 }
 
-/* The bound texture as it is, its part (u0, v0)-(u1, v1) over (x0, y0)-(x1, y1). */
-static void copy_quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1)
+/* The bound texture, its part (u0, v0)-(u1, v1) over (x0, y0)-(x1, y1): as it is (env 4), or its green as the alpha (env 8). */
+static void copy_as(float env, int mask, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1)
 {
     const Corner q[6] = {{x0, y0, 0, 1, u0, v0, 1, 1, 1, 1}, {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1},
                          {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1}, {x1, y1, 0, 1, u1, v1, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1}};
     texture_matrix(1, 1, 0, 0);
     set_blend(0, 0, 0, 0);
     set_depth(0, 0, 0);
-    set_color_mask(15);
-    glUniform1f(u_test, 7); glUniform1f(u_env, 4);
+    set_color_mask(mask);
+    glUniform1f(u_test, 7); glUniform1f(u_env, env);
     draw_quad(q);
+}
+static void copy_quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1)
+{
+    copy_as(4, 15, x0, y0, x1, y1, u0, v0, u1, v1);
 }
 
 /* The whole target in one colour, and its Z to 0 (depth). glClear and glScissor draw nothing here: vitaGL
@@ -1048,49 +1071,91 @@ static void mesh_vertices(DhdrVertex *o, const DhdrVertex *in, uint32_t n, const
     }
 }
 
-/* The command's triangles inside box (left, top, right, bottom): its vertices, and those cutting makes,
-   into cut; the triangles into this picture's indices. How many of both; 0 vertices: nothing to draw. */
-static uint32_t gather(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *indices, const float box[4], uint32_t *index_count)
+/* The command's triangles inside box (left, top, right, bottom): its vertices (in *verts_out, either
+   cut or directly p->vertices + low when unclipped non-mesh), and its indices in ring_indices. */
+static uint32_t gather(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *indices, const float box[4],
+                       uint32_t *index_count, const DhdrVertex **verts_out)
 {
     uint32_t low = c->first, high = c->first + c->count - 1;
     if (indices) {
         low = ~0u; high = 0;
         for (uint32_t i = c->first; i < c->first + c->count; i++) {
-            if (indices[i] < low) low = indices[i];
-            if (indices[i] > high) high = indices[i];
+            uint32_t idx = indices[i];
+            if (idx < low) low = idx;
+            if (idx > high) high = idx;
         }
     }
     *index_count = 0;
+    *verts_out = NULL;
     if (high >= p->vertex_count) return 0;
     uint32_t n = high - low + 1;
+    int mesh = (c->constants.flags & F_MESH) != 0, cull = mesh && !(c->constants.flags & F_TWO_SIDED);
     /* A command joins batches from all over the picture: then only the vertices it uses, in the order of use. */
     static uint32_t *place, place_capacity;   /* a picture's vertex: 1 + its place in this command */
-    static DhdrVertex *used;
-    static uint32_t used_capacity;
     const DhdrVertex *from = p->vertices + low;
     const int packed = indices && n > c->count / 2 + 64;
+    if (ring_index_at + c->count > RING_INDICES) { counts.no_room++; return 0; }
+    uint16_t *out_index = ring_indices[ring_now] + ring_index_at;
+    const uint32_t tri_count = c->count - (c->count % 3);
     if (packed) {
         if (place_capacity < p->vertex_count) {
             free(place);
             place_capacity = p->vertex_count + p->vertex_count / 2;
             if (!(place = calloc(place_capacity, sizeof *place))) { place_capacity = 0; counts.no_room++; return 0; }
         }
-        if (used_capacity < c->count) {
-            free(used);
-            used_capacity = c->count + c->count / 2;
-            if (!(used = malloc(used_capacity * sizeof *used))) { used_capacity = 0; counts.no_room++; return 0; }
-        }
+        if (!cut_room(c->count)) return 0;
         n = 0;
-        for (uint32_t i = c->first; i < c->first + c->count; i++)
-            if (!place[indices[i]]) { used[n] = p->vertices[indices[i]]; place[indices[i]] = ++n; }
-        from = used;
+        const float bx0 = box[0], by0 = box[1], bx1 = box[2], by1 = box[3];
+        unsigned any_out = 0;
+        for (uint32_t i = 0; i < c->count; i++) {
+            const uint32_t idx = indices[c->first + i];
+            uint32_t at = place[idx];
+            if (!at) {
+                const DhdrVertex v = p->vertices[idx];
+                cut[n] = v;
+                if (!mesh) any_out |= (v.x < bx0) | (v.y < by0) | (v.x > bx1) | (v.y > by1);
+                place[idx] = at = ++n;
+            }
+            if (!mesh && i < tri_count) out_index[i] = (uint16_t)(at - 1);
+        }
+        if (!mesh && !any_out) {
+            for (uint32_t i = c->first; i < c->first + c->count; i++) place[indices[i]] = 0;
+            if (n > 65536) { counts.no_room++; return 0; }
+            *verts_out = cut;
+            *index_count = tri_count;
+            return tri_count ? n : 0;
+        }
+        from = cut;
+    } else if (!mesh) {
+        const float bx0 = box[0], by0 = box[1], bx1 = box[2], by1 = box[3];
+        unsigned any_out = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            const float vx = from[i].x, vy = from[i].y;
+            if (vx < bx0 || vy < by0 || vx > bx1 || vy > by1) { any_out = 1; break; }
+        }
+        if (!any_out) {
+            if (n > 65536) { counts.no_room++; return 0; }
+            if (indices) {
+                const uint32_t *src = indices + c->first;
+                const uint32x4_t base_v = vdupq_n_u32(low);
+                uint32_t i = 0;
+                for (; i + 4 <= tri_count; i += 4)
+                    vst1_u16(out_index + i, vmovn_u32(vsubq_u32(vld1q_u32(src + i), base_v)));
+                for (; i < tri_count; i++) out_index[i] = (uint16_t)(src[i] - low);
+            } else {
+                for (uint32_t i = 0; i < tri_count; i++) out_index[i] = (uint16_t)i;
+            }
+            *verts_out = from;
+            *index_count = tri_count;
+            return tri_count ? n : 0;
+        }
     }
-    if (!cut_room(n)) return 0;
-    int mesh = (c->constants.flags & F_MESH) != 0, cull = mesh && !(c->constants.flags & F_TWO_SIDED);
+    if (!cut_room(n)) {
+        if (packed) for (uint32_t i = c->first; i < c->first + c->count; i++) place[indices[i]] = 0;
+        return 0;
+    }
     if (mesh) mesh_vertices(cut, from, n, &c->constants);
-    else memcpy(cut, from, n * sizeof *cut);
-    if (ring_index_at + c->count > RING_INDICES) { counts.no_room++; return 0; }
-    uint16_t *out_index = ring_indices[ring_now] + ring_index_at;
+    else if (from != cut) memcpy(cut, from, n * sizeof *cut);
     uint32_t made_indices = 0;
     for (uint32_t i = 0; i + 2 < c->count; i += 3) {
         uint32_t at[3];
@@ -1137,8 +1202,46 @@ static uint32_t gather(const DhdrPicture *p, const DhdrCommand *c, const uint32_
     }
     if (packed) for (uint32_t i = c->first; i < c->first + c->count; i++) place[indices[i]] = 0;
     if (n > 65536) { counts.no_room++; return 0; }   /* shortcut: 16-bit indices; split the command if the log ever counts one */
+    *verts_out = cut;
     *index_count = made_indices;
     return made_indices ? n : 0;
+}
+
+/* The 64x64 buffers of the dust and the rider's shadow (finding 096): the game draws a 32-bit buffer through a 16-bit
+   view of its own memory, 8 pixels to the right, which puts every pixel's green in its alpha: the cloud's shape. Here
+   the view's surface takes a copy of the buffer, and the page coming back from it gives its green to the alpha (the
+   colours are drawn again after it). 1 when c was a part of that.
+   shortcut: that one shuffle only, whose 16-bit view nothing else reads; native.wgsl's native_convert if a game needs more. */
+static int shuffle(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *indices)
+{
+    enum { CT32 = 0, CT16 = 2, WIDE = 2 };
+    static int16_t green_of[SURFACES];   /* a view's surface: 1 + the buffer it has a copy of */
+    const DhdrConvert *v = &p->converts[c->convert];
+    const int source = v->surface[0];
+    if (source < 0 || source >= SURFACES || source == c->target || v->surface[1] >= 0) return 0;
+    const Surface *from = &drawing->surface[source];
+    const int x = c->scissor[0], y = c->scissor[1], w = c->scissor[2] - x;
+    int h = c->scissor[3] - y;
+    if (!from->texture || from->depth || w <= 0 || h <= 0) return 0;
+    if (v->constants.tex[0] == CT16 && v->constants.slot[0][2] == 0) {
+        const DhdrVertex *first = &p->vertices[indices ? indices[c->first] : c->first];
+        if (first->x < x + 8) { green_of[c->target] = 0; return 1; }   /* the page as it was: the copy stands for it */
+        h /= 2;   /* 16-bit pages are twice as high */
+        aim(c->target, -1);
+        bind_tex(from->texture);
+        sampler(1, 1, 0);
+        copy_quad(x, y, x + w, y + h, (float)x / from->w, (float)y / from->h, (float)(x + w) / from->w, (float)(y + h) / from->h);
+        green_of[c->target] = (int16_t)(source + 1);
+        return 1;
+    }
+    if (v->constants.tex[0] == CT32 && v->constants.slot[0][2] == WIDE && green_of[source] == c->target + 1) {
+        aim(c->target, -1);
+        bind_tex(from->texture);
+        sampler(1, 1, 0);
+        copy_as(8, 8, x, y, x + w, y + h, (float)x / from->w, (float)y / from->h, (float)(x + w) / from->w, (float)(y + h) / from->h);
+        return 1;
+    }
+    return 0;
 }
 
 static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *indices, uint32_t index_count)
@@ -1149,6 +1252,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (flags & F_MESH) counts.meshes++;
     Surface *s = &drawing->surface[c->target];
     if (!s->texture) return;
+    if (flags & F_TEXTURED && c->convert >= 0 && shuffle(p, c, indices)) return;
     int textured = (flags & F_TEXTURED) != 0, tfx = flags >> 2 & 3, tcc = textured && (flags & F_TCC);
     uint32_t mask = c->color_mask, key = c->blend_key, src = key >> 1 & 31, dst = key >> 6 & 31, op = key >> 11 & 7;
     if (key & 1 && src == D3D_ZERO && dst == D3D_ONE) { key = 0; mask &= 8; }   /* pipelines.rs without_kept_colour */
@@ -1226,7 +1330,8 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (flags & F_STATIC && !raw_ready) { counts.no_room++; return; }
     const int gpu = raw_ready && indices && flags & F_MESH;   /* its vertices and its scissor are the GPU's from here on */
     const uint64_t gathering = gl_timers && !gpu ? now_us() : 0;
-    uint32_t index_first = ring_index_at, triangles = 0, count = gpu ? 0 : gather(p, c, indices, box, &triangles);
+    const DhdrVertex *verts = cut;
+    uint32_t index_first = ring_index_at, triangles = 0, count = gpu ? 0 : gather(p, c, indices, box, &triangles, &verts);
     const uint64_t gathered = gl_timers && !gpu ? now_us() : 0;
     if (gl_timers && !gpu) spent[3] += gathered - gathering;
     if (!count && !gpu) return;
@@ -1243,9 +1348,14 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     float alpha = !tcc ? 1 / unit : flags & F_TEXA ? k->texa_alpha / 128 / unit : 255 / 128.0f / unit;
     float whole = tcc && tfx == 1 ? (flags & F_TEXA ? k->texa_alpha : 255) / unit : 0;   /* the texel's alpha alone */
     float fogged = 0;
-    int perspective = textured;
-    for (uint32_t i = 0; i < count && perspective; i++)
-        if (!(cut[i].q > 1e-20f)) perspective = 0;
+    int perspective = textured, all_q1 = 1;
+    for (uint32_t i = 0; i < count; i++) {
+        const float qv = verts[i].q;
+        if (qv != 1.0f) {
+            all_q1 = 0;
+            if (!(qv > 1e-20f)) { perspective = 0; break; }
+        }
+    }
     /* a colour is its bytes times by plus add, but for the few forms where all four are its alpha */
     const float set_alpha = fixed ? clamp1(c->blend_fix / 128.0f) : whole;
     const int as_colour = (flags & F_AS_COLOUR) != 0;
@@ -1253,8 +1363,52 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     const float32x4_t target_alpha = {1, 1, 1, 128 / 255.0f}, one = vdupq_n_f32(1);
     const float32x4_t fog_colour = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 0};
     float32x4_t least_fog = one;
-    for (uint32_t i = 0; i < count; i++) {
-        const DhdrVertex *v = &cut[i];
+    if (count && !as_colour && !alpha_apart && !extra && (!textured || all_q1)) {
+        for (uint32_t i = 0; i < count; i++) {
+            const DhdrVertex *v = &verts[i];
+            Corner *o = &corners[i];
+            const float32x4_t place = vsetq_lane_f32(1, vld1q_f32(&v->x), 3);
+            const float32x2_t uv = vld1_f32(&v->s);
+            const uint8x8_t bytes = vreinterpret_u8_u32(vld1_dup_u32(&v->rgba));
+            const float32x4_t colour = vmlaq_f32(add, vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes)))), by);
+            vst1q_f32(&o->x, place);
+            vst1_f32(&o->u, uv);
+            vst1q_f32(&o->r, colour);
+        }
+    } else if (count && !as_colour && !alpha_apart && !extra && perspective) {
+        uint32_t i = 0;
+        for (; i + 4 <= count; i += 4) {
+            const float qarr[4] = {verts[i].q, verts[i + 1].q, verts[i + 2].q, verts[i + 3].q};
+            const float32x4_t inv4 = inverse4(vld1q_f32(qarr));
+            float warr[4];
+            vst1q_f32(warr, inv4);
+            for (uint32_t j = 0; j < 4; j++) {
+                const DhdrVertex *v = &verts[i + j];
+                Corner *o = &corners[i + j];
+                const float32x4_t w = vdupq_n_f32(warr[j]);
+                const float32x4_t place = vmulq_f32(vsetq_lane_f32(1, vld1q_f32(&v->x), 3), w);
+                const float32x2_t uv = vmul_f32(vld1_f32(&v->s), vget_low_f32(w));
+                const uint8x8_t bytes = vreinterpret_u8_u32(vld1_dup_u32(&v->rgba));
+                const float32x4_t colour = vmlaq_f32(add, vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes)))), by);
+                vst1q_f32(&o->x, place);
+                vst1_f32(&o->u, uv);
+                vst1q_f32(&o->r, colour);
+            }
+        }
+        for (; i < count; i++) {
+            const DhdrVertex *v = &verts[i];
+            Corner *o = &corners[i];
+            const float32x4_t w = inverse4(vld1q_dup_f32(&v->q));
+            const float32x4_t place = vmulq_f32(vsetq_lane_f32(1, vld1q_f32(&v->x), 3), w);
+            const float32x2_t uv = vmul_f32(vld1_f32(&v->s), vget_low_f32(w));
+            const uint8x8_t bytes = vreinterpret_u8_u32(vld1_dup_u32(&v->rgba));
+            const float32x4_t colour = vmlaq_f32(add, vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes)))), by);
+            vst1q_f32(&o->x, place);
+            vst1_f32(&o->u, uv);
+            vst1q_f32(&o->r, colour);
+        }
+    } else for (uint32_t i = 0; i < count; i++) {
+        const DhdrVertex *v = &verts[i];
         Corner *o = &corners[i];
         const float32x4_t head = vld1q_f32(&v->x), q = vld1q_dup_f32(&v->q);
         const float32x4_t w = perspective ? inverse4(q) : one;

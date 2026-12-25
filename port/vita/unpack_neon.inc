@@ -5,6 +5,7 @@
 
 /* vectors of an UNPACK in mode 0 to mem[addr], mem[addr + stride]... (quadwords), all of them in cycle 0; 0, with nothing
    written, for what the code in vif.c has to do. mask: the masked forms' first row; row/col0: VIF row/col[0] for masked fills. */
+__attribute__((noinline))
 static int unpack_neon(uint32_t *mem, uint32_t qwords, uint32_t addr, uint32_t stride, uint32_t cmd, int usn, uint32_t mask,
                        const uint32_t *row, uint32_t col0, const uint32_t *words, uint32_t vectors)
 {
@@ -141,17 +142,27 @@ static int unpack_neon(uint32_t *mem, uint32_t qwords, uint32_t addr, uint32_t s
         for (; k < vectors; k++, b += 4, d += step) for (int i = 0; i < 4; i++) d[i] = b[i];
         return 1;
     case 0x0C:   /* V4-32 */
-        for (; k < vectors; k++, b += 16, d += step) {
-            if (!(k & 3)) __builtin_prefetch(b + 96);
+        for (; k + 4 <= vectors; k += 4, b += 64, d += 4 * step) {
+            __builtin_prefetch(b + 96);
             vst1q_u32(d, vld1q_u32((const uint32_t *)b));
+            vst1q_u32(d + step, vld1q_u32((const uint32_t *)(b + 16)));
+            vst1q_u32(d + 2 * step, vld1q_u32((const uint32_t *)(b + 32)));
+            vst1q_u32(d + 3 * step, vld1q_u32((const uint32_t *)(b + 48)));
         }
+        for (; k < vectors; k++, b += 16, d += step)
+            vst1q_u32(d, vld1q_u32((const uint32_t *)b));
         return 1;
     case 0x08: {   /* V3-32, w 0 */
         const uint32x4_t of = {~0u, ~0u, ~0u, 0};
-        for (; k + 1 < vectors; k++, b += 12, d += step) {
-            if (!(k & 3)) __builtin_prefetch(b + 96);
+        for (; k + 4 < vectors; k += 4, b += 48, d += 4 * step) {
+            __builtin_prefetch(b + 96);
             vst1q_u32(d, vandq_u32(vld1q_u32((const uint32_t *)b), of));
+            vst1q_u32(d + step, vandq_u32(vld1q_u32((const uint32_t *)(b + 12)), of));
+            vst1q_u32(d + 2 * step, vandq_u32(vld1q_u32((const uint32_t *)(b + 24)), of));
+            vst1q_u32(d + 3 * step, vandq_u32(vld1q_u32((const uint32_t *)(b + 36)), of));
         }
+        for (; k + 1 < vectors; k++, b += 12, d += step)
+            vst1q_u32(d, vandq_u32(vld1q_u32((const uint32_t *)b), of));
         for (int i = 0; i < 3; i++) d[i] = ((const uint32_t *)b)[i];
         d[3] = 0;
         return 1;

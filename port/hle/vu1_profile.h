@@ -14,26 +14,29 @@ static struct VuProfileRow {
     double total, kick;
 } vu_profile_rows[256];
 
-static int vu_profile_enabled(void)
+__attribute__((noinline)) static void vu_profile_init(void)
 {
-    if (!vu_profile_initialized) {
-        vu_profile_initialized = 1;
-        const char *path = getenv("DHD_VU1_PROFILE");
-        if (path) {
-            vu_profile_file = fopen(path, "w");
-            if (!vu_profile_file) { fprintf(stderr, "cannot open VU1 profile %s\n", path); return 0; }
-            const char *after = getenv("DHD_VU1_PROFILE_AFTER"), *until = getenv("DHD_VU1_PROFILE_UNTIL");
-            vu_profile_after = after ? atof(after) : 0;
-            vu_profile_until = until ? atof(until) : 1e30;
-            /* DHD_VU1_PROFILE_FIELDS=first-last: the window in virtual GS fields (as DHD_BENCH), one row
-               per key for the whole window, instead of wall seconds. */
-            /* DHD_VU1_PROFILE_FIELDS=first-last[/step] also writes the rows every step fields. */
-            const char *fields = getenv("DHD_VU1_PROFILE_FIELDS");
-            if (fields && sscanf(fields, "%lf-%lf/%u", &vu_profile_after, &vu_profile_until, &vu_profile_step) >= 2)
-                vu_profile_by_field = 1;
-            fprintf(vu_profile_file, "start,end,frames,overlay,entry,address,mscnt,calls,vu_ms,gif_ms\n");
-        }
+    vu_profile_initialized = 1;
+    const char *path = getenv("DHD_VU1_PROFILE");
+    if (path) {
+        vu_profile_file = fopen(path, "w");
+        if (!vu_profile_file) { fprintf(stderr, "cannot open VU1 profile %s\n", path); return; }
+        const char *after = getenv("DHD_VU1_PROFILE_AFTER"), *until = getenv("DHD_VU1_PROFILE_UNTIL");
+        vu_profile_after = after ? atof(after) : 0;
+        vu_profile_until = until ? atof(until) : 1e30;
+        /* DHD_VU1_PROFILE_FIELDS=first-last: the window in virtual GS fields (as DHD_BENCH), one row
+           per key for the whole window, instead of wall seconds. */
+        /* DHD_VU1_PROFILE_FIELDS=first-last[/step] also writes the rows every step fields. */
+        const char *fields = getenv("DHD_VU1_PROFILE_FIELDS");
+        if (fields && sscanf(fields, "%lf-%lf/%u", &vu_profile_after, &vu_profile_until, &vu_profile_step) >= 2)
+            vu_profile_by_field = 1;
+        fprintf(vu_profile_file, "start,end,frames,overlay,entry,address,mscnt,calls,vu_ms,gif_ms\n");
     }
+}
+
+static inline int vu_profile_enabled(void)
+{
+    if (__builtin_expect(!vu_profile_initialized, 0)) vu_profile_init();
     return vu_profile_file != NULL;
 }
 

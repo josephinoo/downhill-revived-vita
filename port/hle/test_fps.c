@@ -185,6 +185,17 @@ int main(int argc,char **argv)
         return 0;
     }
     assert(port_fps()==n);
+    if (argc>2 && !strcmp(argv[2],"sound")) {   /* DHD_SOUND_WALL: 14 pictures a second, a VBLANK each */
+        host_putenv_s("DHD_SOUND_WALL","1");
+        port_clock_wall(1);
+        double audio=port_vblank_seconds();
+        for (int i=0;i<140;i++) fake_wall+=1.0/14,audio+=port_vblank_seconds();
+        assert(fabs(audio-10)<.05);
+        fake_wall+=2;                            /* a stall: 0.1 s of it at most */
+        assert(fabs(port_vblank_seconds()-.1)<1e-9);
+        puts("sound: real time at 14 pictures a second");
+        return 0;
+    }
     int wall=argc>2 && !strcmp(argv[2],"wall");
     if(n==60 && !wall) {
         assert(!port_delta_clock());

@@ -1,6 +1,10 @@
 /* GS pages contain 32 256-byte blocks. These bit permutations implement the
    layouts in PCSX2 GSLocalMemory / GSTables (GPL-3.0+, PCSX2 Dev Team).
    Pixel addresses are in bits, including the high-byte indexed formats. */
+#include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include "gs.h"
 
 /* Conservative physical 8 KB page coverage, including unaligned base pointers
@@ -180,10 +184,37 @@ static void write_ct32(Gs *g, unsigned bp, unsigned bw, unsigned x0, unsigned y0
         g->pixels_written += n;
         unsigned r = py % 32;
         uint32_t *row = &g->vram[page * 2048 + ((r & 8) << 4 | (r & 16) << 5 | (r & 1) << 1 | (r & 6) << 3)];
-        for (unsigned i = 0; i < n; i++, data += 4) {
-            unsigned c = (px + i) % 64;
-            uint32_t v = (uint32_t)data[0] | (uint32_t)data[1] << 8 | (uint32_t)data[2] << 16 | (uint32_t)data[3] << 24;
-            row[(c & 8) << 3 | (c & 16) << 4 | (c & 32) << 5 | (c & 1) | (c & 6) << 1] = v;
+        static const uint16_t ct32_block[8] = {0, 64, 256, 320, 1024, 1088, 1280, 1344};
+        static const uint16_t ct32_col[64] = {
+            0, 1, 4, 5, 8, 9, 12, 13,  64, 65, 68, 69, 72, 73, 76, 77,
+            256, 257, 260, 261, 264, 265, 268, 269,  320, 321, 324, 325, 328, 329, 332, 333,
+            1024, 1025, 1028, 1029, 1032, 1033, 1036, 1037,  1088, 1089, 1092, 1093, 1096, 1097, 1100, 1101,
+            1280, 1281, 1284, 1285, 1288, 1289, 1292, 1293,  1344, 1345, 1348, 1349, 1352, 1353, 1356, 1357
+        };
+        unsigned c = px & 63, rem = n;
+        while (rem && (c & 7)) {
+            uint32_t v; memcpy(&v, data, 4);
+            row[ct32_col[c++]] = v; data += 4; rem--;
+        }
+        while (rem >= 8) {
+            uint32_t *dst = row + ct32_block[c >> 3];
+#ifdef __ARM_NEON
+            uint8x16_t p0 = vld1q_u8(data), p1 = vld1q_u8(data + 16);
+            vst1_u8((uint8_t *)(dst + 0), vget_low_u8(p0));
+            vst1_u8((uint8_t *)(dst + 4), vget_high_u8(p0));
+            vst1_u8((uint8_t *)(dst + 8), vget_low_u8(p1));
+            vst1_u8((uint8_t *)(dst + 12), vget_high_u8(p1));
+#else
+            memcpy(dst + 0, data + 0, 8);
+            memcpy(dst + 4, data + 8, 8);
+            memcpy(dst + 8, data + 16, 8);
+            memcpy(dst + 12, data + 24, 8);
+#endif
+            data += 32; c += 8; rem -= 8;
+        }
+        while (rem) {
+            uint32_t v; memcpy(&v, data, 4);
+            row[ct32_col[c++]] = v; data += 4; rem--;
         }
         count -= n;
         if ((x += n) == x_end) x = x0, y++;

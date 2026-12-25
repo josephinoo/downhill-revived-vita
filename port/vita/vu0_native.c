@@ -5,6 +5,7 @@
 #define PS2_VU0_NATIVE 1
 #define PS2_VU0_COMPILED 1
 #define PS2_VU0_NO_STICKY 1
+#define PS2_VU0_NO_FINAL_FLAGS 1
 #define ps2_vu1_set_kick_trace vu0n_set_kick_trace
 #define ps2_vu1_code_version vu0n_vu1_code_version
 #define ps2_vu0_code_version vu0n_code_version

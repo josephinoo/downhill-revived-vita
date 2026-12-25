@@ -42,6 +42,7 @@ enum { RING_BYTES = 4096 };
 enum { RING_BYTES = 8 * 1024 * 1024 };
 #endif
 
+enum { UNIT_BY_ADDRESS = 0x100 };   /* the Vita: VIF1's, without its words: they are still at guest address padding */
 typedef struct { uint32_t bytes, unit, words, padding; } Packet;
 static uint8_t *ring;
 static SDL_Thread *worker;
@@ -304,7 +305,11 @@ static int SDLCALL consume(void *unused)
             double start = worker_begin();
 #ifdef __vita__
             extern uint32_t vif_block_source;   /* ../vita/mesh_blocks.inc */
+            extern int vif_block_by_address;
             vif_block_source = packet->padding;
+            vif_block_by_address = packet->unit == UNIT_BY_ADDRESS;
+            if (vif_block_by_address) execute(1, GUEST(packet->padding), packet->words);
+            else
 #endif
             execute(packet->unit, (const uint32_t *)(packet + 1), packet->words);
             worker_end(start);
@@ -401,13 +406,35 @@ void graphics_feed(int unit, uint32_t guest_words, uint32_t count)
     feed_words(unit, words, unit == 1 ? guest_words : 0, count);
 }
 
+#ifdef __vita__
+#include <arm_neon.h>
+/* The console's memcpy waits for memory on every line of a picture's geometry: 18 % of the game thread. */
+static void copy_words(uint32_t *to, const uint32_t *from, uint32_t count)
+{
+    for (; count >= 16; count -= 16, to += 16, from += 16) {
+        __builtin_prefetch(from + 64); __builtin_prefetch(from + 72);   /* the A9 has lines of 32 bytes */
+        const uint32x4_t a = vld1q_u32(from), b = vld1q_u32(from + 4), c = vld1q_u32(from + 8), d = vld1q_u32(from + 12);
+        vst1q_u32(to, a); vst1q_u32(to + 4, b); vst1q_u32(to + 8, c); vst1q_u32(to + 12, d);
+    }
+    while (count--) *to++ = *from++;
+}
+#else
+static void copy_words(uint32_t *to, const uint32_t *from, uint32_t count) { memcpy(to, from, count * 4); }
+#endif
+
 static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uint32_t count)
 {
     if (!initialized) initialize();
     if (!worker) { execute((unsigned)unit, words, count); return; }
+#ifdef __vita__
+    extern int vita_block_steady(uint32_t at, uint32_t words);   /* ../vita/mesh_blocks.inc: no copy of those */
+    const int by_address = unit == 1 && guest_addr && count >= 64 && vita_block_steady(guest_addr, count);
+#else
+    enum { by_address = 0 };
+#endif
     while (count) {
-        unsigned take = count > RING_BYTES / 16 ? RING_BYTES / 16 : count;
-        unsigned bytes = (sizeof(Packet) + take * 4 + 15) & ~15u;
+        unsigned take = !by_address && count > RING_BYTES / 16 ? RING_BYTES / 16 : count;
+        unsigned bytes = by_address ? sizeof(Packet) : (sizeof(Packet) + take * 4 + 15) & ~15u;
         uint32_t at = relaxed(&written);
         unsigned tail = RING_BYTES - (at & (RING_BYTES - 1));
         unsigned wrap = bytes > tail ? tail : 0;
@@ -429,8 +456,14 @@ static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uin
             at += wrap;
         }
         Packet *packet = (Packet *)(ring + (at & (RING_BYTES - 1)));
-        *packet = (Packet){bytes, (unsigned)unit, take, guest_addr};
-        memcpy(packet + 1, words, take * 4);
+        *packet = (Packet){bytes, by_address ? UNIT_BY_ADDRESS : (unsigned)unit, take, guest_addr};
+        if (by_address) {
+        } else if (take <= 4) {
+            uint32_t *dst = (uint32_t *)(packet + 1);
+            for (unsigned i = 0; i < take; i++) dst[i] = words[i];
+        } else {
+            copy_words((uint32_t *)(packet + 1), words, take);
+        }
         publish(&written, at + bytes);
         wake(&sleeping, available);
         words += take;

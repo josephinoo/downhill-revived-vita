@@ -271,11 +271,11 @@ static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q1
     static struct { GsMeshHeader h; GsMeshObject o; } item;
     MeshInput in = {.vf = vu1.vf, .memory = vu1.vu0_mem, .base = base, .object = mesh.object, .count = &counts};
     if (prog->colour == MESH_COLOUR_SCALED) {
-        const float32x4_t t = vld1q_f32(vu1.vf[31].f);
-        const uint32x4_t ok = vcgeq_f32(t, vdupq_n_f32(0.0f));
-        const uint32x2_t all = vand_u32(vget_low_u32(ok), vget_high_u32(ok));
-        if (!(vget_lane_u32(all, 0) & vget_lane_u32(all, 1))) return 0;
-        vst1q_f32(item.o.tint, t);
+        /* Integer IEEE >= 0.0f check (avoids GCC's scalar VFP lowering of vcgeq_f32 on ARMv7). */
+        const uint32_t *tw = vu1.vf[31].w;
+        for (unsigned i = 0; i < 4; i++)
+            if (tw[i] > 0x7F800000u && tw[i] != 0x80000000u) return 0;
+        memcpy(item.o.tint, tw, 16);
     }
     if (!mesh_header(&in, prog, &item.h)) return 0;
     const MeshPose *pose = prog->colour >= MESH_COLOUR_LIT_D5 ? mesh_posed : NULL;

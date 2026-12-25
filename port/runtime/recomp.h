@@ -51,6 +51,28 @@ PS2_INLINE uintptr_t rc_load_address(uintptr_t address)
    through its generated code). The compiler then keeps registers in wasm locals across guest
    stores, which it otherwise has to assume may write ps2. */
 typedef union { float f; int32_t w; } rc_fpr; /* an FPU register: value and bits */
+typedef int16_t rc_i16x8 __attribute__((vector_size(16), aligned(8)));
+#if defined(PS2_VITA_ARM) && !defined(PS2_VITA_EXACT)
+/* Vita ARM keeps recompiled GPR/FPR/ACC writes in locals and flushes to ps2 only at calls,
+   returns, PS2X and direct ps2.gpr reads (eliminates store-through stalls and unlocks jump tables). */
+#define RC_W_GPR(n)
+#define RC_W_FPR(n)
+#define RC_W_FPRW(n)
+#define RC_W_ACC
+#define RC_FLUSH(x) x
+/* What a call leaves alone by the EE ABI stays in the locals (recomp.py kept_registers). RC_KNOWN: a register
+   whose value there is always the same (KNOWN_GPRS), so the compiler knows its addresses. */
+#define RC_RELOAD_KEPT(x)
+#define RC_KNOWN(n, v) rg##n = v;
+#else
+#define RC_W_GPR(n) ps2.gpr[n].d[0] =
+#define RC_W_FPR(n) ps2.fpr[n] =
+#define RC_W_FPRW(n) *(int32_t *)&ps2.fpr[n] =
+#define RC_W_ACC ps2.fpu_acc =
+#define RC_FLUSH(x)
+#define RC_RELOAD_KEPT(x) x
+#define RC_KNOWN(n, v)
+#endif
 #define RADDR(base, off) ((uintptr_t)(uint32_t)((uint32_t)(base) + (int32_t)(off)))
 /* An integer moved into the FPU (mtc1) is opaque to the optimizer: the EE rounds toward zero at
    run time, and an operation the compiler folded on two constants would round to nearest. */
@@ -186,6 +208,26 @@ uint64_t ps2_ldr(uint64_t rt, uintptr_t addr);
 uint64_t ps2_lwl(uint64_t rt, uintptr_t addr);
 uint64_t ps2_lwr(uint64_t rt, uintptr_t addr);
 #endif
+PS2_INLINE uint64_t rc_load64_unaligned(uintptr_t addr)
+{
+#ifdef PS2_VITA_ARM
+    if (__builtin_expect((addr & 0x3fffffu) > 0x3ffff8u, 0))
+        return ps2_ldr(ps2_ldl(0, addr + 7), addr);
+#endif
+    uint64_t v;
+    __builtin_memcpy(&v, (const void *)ps2_ram_canonical(addr), 8);
+    return v;
+}
+PS2_INLINE uint32_t rc_load32_unaligned(uintptr_t addr)
+{
+#ifdef PS2_VITA_ARM
+    if (__builtin_expect((addr & 0x3fffffu) > 0x3ffffcu, 0))
+        return (uint32_t)ps2_lwr(ps2_lwl(0, addr + 3), addr);
+#endif
+    uint32_t v;
+    __builtin_memcpy(&v, (const void *)ps2_ram_canonical(addr), 4);
+    return v;
+}
 
 /* Unaligned stores (sdl/sdr, swl/swr). */
 void ps2_sdl(uint64_t rt, uintptr_t addr);

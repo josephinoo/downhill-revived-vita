@@ -85,41 +85,75 @@ static unsigned native_pose_640(Vu *u)
     return pairs;
 }
 
-/* Up to the program's end: the caller ends it at 1CB0. Written out row by row (FOUR): with a loop's index into them
-   v[] and c[] stay in memory, all 32 registers of both loaded (NATIVE_LOAD_FILE's note). */
-static unsigned native_setup_1ae0(Vu *u)
+/* Up to the program's end: the caller ends it at 1CB0. Specialized on sticky_complete (eliminates 52 runtime
+   branches when both sticky Z and S are already set) and streams stores directly to cpu.vf so live Q registers
+   stay within ARMv7's 16-register file without spilling. */
+static inline __attribute__((always_inline)) unsigned native_setup_1ae0_impl(Vu *u, int sticky_complete)
 {
-    PASS_BEGIN(0);
-#define FOUR(DO) DO(0) DO(1) DO(2) DO(3)
-#define ROW(to, a, by) do { \
-        acc = NMUL(c[a], lane4(c[by], 0), 15); acc = NMADD(acc, c[(a) + 1], lane4(c[by], 1), 15); \
-        acc = NMADD(acc, c[(a) + 2], lane4(c[by], 2), 15); NATIVE_FULL(to, NMADD(acc, c[(a) + 3], lane4(c[by], 3), 15)); } while (0)
-#define DO(i) NATIVE_RAW(17 + i, LOAD(i)); NATIVE_RAW(9 + i, LOAD(9 + i)); NATIVE_RAW(25 + i, LOAD(13 + i));
-    FOUR(DO)
-#undef DO
-    ROW(1, 9, 17); ROW(2, 9, 18); ROW(3, 9, 19); ROW(4, 9, 20);                           /* 1B08-1B80 */
-#define DO(i) NATIVE_RAW(9 + i, LOAD(22 + i));
-    FOUR(DO)
-#undef DO
-    ROW(13, 9, 17); ROW(14, 9, 18); ROW(15, 9, 19); ROW(16, 9, 20);                       /* 1B90-1C08 */
-#define DO(i) STORE(27 + i, v[13 + i], 15);
-    FOUR(DO)
-#undef DO
-    ROW(13, 25, 17); ROW(14, 25, 18); ROW(15, 25, 19); ROW(16, 25, 20);                   /* 1C10-1C88 */
-#define DO(i) STORE(176 + i, v[13 + i], 15);
-    FOUR(DO)
-#undef DO
-#undef ROW
-    v[5] = LOAD(21); v[6] = LOAD(4); v[31] = LOAD(5); v[11] = LOAD(20); v[18] = LOAD(21); NATIVE_RAW(19, LOAD(4));
-#define DO(i) NATIVE_SET(1 + i, NMUL(c[1 + i], lane4(c[19], 2), 2), 2);                   /* 1C90-1CA8 */
-    FOUR(DO)
-#undef DO
-#undef FOUR
-    v[13] = LOAD(996);
+    if ((u->q_ready && u->q_ready > u->cycle) || (u->p_ready && u->p_ready > u->cycle)) return 0;
+    ps2_q128 *memory = cpu.vu0_mem;
+    drain_flags(u); update_q(u);
+    const unsigned entry_status = u->status;
+    NativeFlags flags = {_mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_ps(), 0};
+    flags.sticky_complete = sticky_complete;
+    uint16_t *vi = cpu.vi;
+    __m128 acc;
+#define S_ROW(a0, a1, a2, a3, by, out_r) do { \
+        acc = NMUL(a0, lane4(by, 0), 15); acc = NMADD(acc, a1, lane4(by, 1), 15); \
+        acc = NMADD(acc, a2, lane4(by, 2), 15); out_r = NMADD(acc, a3, lane4(by, 3), 15); } while (0)
+    const __m128 v17 = LOAD(0), v18 = LOAD(1), v19 = LOAD(2), v20 = LOAD(3);
+    _mm_storeu_ps(cpu.vf[17].f, v17); _mm_storeu_ps(cpu.vf[18].f, v18);
+    _mm_storeu_ps(cpu.vf[19].f, v19); _mm_storeu_ps(cpu.vf[20].f, v20);
+    const __m128 c17 = operand4(v17), c18 = operand4(v18), c19 = operand4(v19), c20 = operand4(v20);
+    __m128 v1, v2, v3, v4;
+    {
+        const __m128 a0 = operand4(LOAD(9)), a1 = operand4(LOAD(10)), a2 = operand4(LOAD(11)), a3 = operand4(LOAD(12));
+        S_ROW(a0, a1, a2, a3, c17, v1); S_ROW(a0, a1, a2, a3, c18, v2);
+        S_ROW(a0, a1, a2, a3, c19, v3); S_ROW(a0, a1, a2, a3, c20, v4);
+    }
+    {
+        const __m128 m0 = LOAD(22), m1 = LOAD(23), m2 = LOAD(24), m3 = LOAD(25);
+        _mm_storeu_ps(cpu.vf[9].f, m0); _mm_storeu_ps(cpu.vf[10].f, m1);
+        _mm_storeu_ps(cpu.vf[11].f, m2); _mm_storeu_ps(cpu.vf[12].f, m3);
+        const __m128 a0 = operand4(m0), a1 = operand4(m1), a2 = operand4(m2), a3 = operand4(m3);
+        __m128 t;
+        S_ROW(a0, a1, a2, a3, c17, t); STORE(27, t, 15);
+        S_ROW(a0, a1, a2, a3, c18, t); STORE(28, t, 15);
+        S_ROW(a0, a1, a2, a3, c19, t); STORE(29, t, 15);
+        S_ROW(a0, a1, a2, a3, c20, t); STORE(30, t, 15);
+    }
+    {
+        const __m128 p0 = LOAD(13), p1 = LOAD(14), p2 = LOAD(15), p3 = LOAD(16);
+        _mm_storeu_ps(cpu.vf[25].f, p0); _mm_storeu_ps(cpu.vf[26].f, p1);
+        _mm_storeu_ps(cpu.vf[27].f, p2); _mm_storeu_ps(cpu.vf[28].f, p3);
+        const __m128 a0 = operand4(p0), a1 = operand4(p1), a2 = operand4(p2), a3 = operand4(p3);
+        __m128 t;
+        S_ROW(a0, a1, a2, a3, c17, t); STORE(176, t, 15);
+        S_ROW(a0, a1, a2, a3, c18, t); STORE(177, t, 15); _mm_storeu_ps(cpu.vf[14].f, t);
+        S_ROW(a0, a1, a2, a3, c19, t); STORE(178, t, 15); _mm_storeu_ps(cpu.vf[15].f, t);
+        S_ROW(a0, a1, a2, a3, c20, t); STORE(179, t, 15); _mm_storeu_ps(cpu.vf[16].f, t);
+    }
+#undef S_ROW
+    const __m128 d21 = LOAD(21), d4 = LOAD(4);
+    _mm_storeu_ps(cpu.vf[5].f, d21); _mm_storeu_ps(cpu.vf[6].f, d4);
+    _mm_storeu_ps(cpu.vf[31].f, LOAD(5)); _mm_storeu_ps(cpu.vf[11].f, LOAD(20));
+    _mm_storeu_ps(cpu.vf[18].f, d21); _mm_storeu_ps(cpu.vf[19].f, d4);
+    const __m128 s19z = lane4(operand4(d4), 2);
+    _mm_storeu_ps(cpu.vf[1].f, native_merge(v1, NMUL(v1, s19z, 2), 2));
+    _mm_storeu_ps(cpu.vf[2].f, native_merge(v2, NMUL(v2, s19z, 2), 2));
+    _mm_storeu_ps(cpu.vf[3].f, native_merge(v3, NMUL(v3, s19z, 2), 2));
+    _mm_storeu_ps(cpu.vf[4].f, native_merge(v4, NMUL(v4, s19z, 2), 2));
+    _mm_storeu_ps(cpu.vf[13].f, LOAD(996));
     cpu.i = 0.0078125f;
     vi[4] = 0x7FFF; vi[2] = vi[14] = 0x238;
-    PASS_END(0x7Eu | 0xFFFu << 9 | 0xFu << 25 | 1u << 31);
+    _mm_storeu_ps(cpu.vacc, acc);
+    native_pass_flags(u, &flags, entry_status);
     return 58;
+}
+static unsigned native_setup_1ae0(Vu *u)
+{
+    if ((u->status & 0xc0) == 0xc0) return native_setup_1ae0_impl(u, 1);
+    return native_setup_1ae0_impl(u, 0);
 }
 
 #if defined(__ARM_NEON) && defined(__clang__)

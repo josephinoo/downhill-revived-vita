@@ -67,7 +67,7 @@ def main():
              "rule cc", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out", "  depfile = $out.d", "  deps = gcc",
              # the core's recompiled functions give way to the ones compiled straight to ARM (build_arm.py)
              "rule chunk", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out && $objcopy --weaken $out", "  depfile = $out.d", "  deps = gcc",
-             "rule link", "  command = $cc -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,-Map=$out.map @$out.rsp -o $out",
+             "rule link", "  command = $cc -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,--wrap=memcmp,-Map=$out.map @$out.rsp -o $out",
              "  rspfile = $out.rsp", "  rspfile_content = $in $libs"]
     objects = []
     for source, opt in sources:

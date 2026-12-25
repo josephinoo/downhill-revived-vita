@@ -83,8 +83,9 @@ static void transfer_out(Channel *c, int unit)
 {
     int guard;
     if ((c->chcr & CHCR_MODE) != CHCR_MODE_CHAIN) {
-        feed(unit, dma_ptr(c->madr), (c->qwc & 0xFFFF) * 4);
-        c->madr += (c->qwc & 0xFFFF) * 16;
+        uint32_t qwc = c->qwc & 0xFFFF;
+        if (qwc) feed(unit, dma_ptr(c->madr), qwc * 4);
+        c->madr += qwc * 16;
         c->qwc = 0;
         return;
     }
@@ -93,10 +94,19 @@ static void transfer_out(Channel *c, int unit)
         uint32_t qwc = tag[0] & 0xFFFF, id = tag[0] >> 28 & 7, addr = tag[1], sp = (c->chcr & CHCR_ASP) >> 4;
         int end = 0;
         c->chcr = (c->chcr & 0xFFFF) | (tag[0] & 0xFFFF0000);  /* the tag's upper bits show in CHCR */
-        if (unit != 2 && (c->chcr & CHCR_TTE))
-            feed(unit,tag+2,2);
-        c->madr = id == TAG_REFE || id == TAG_REF || id == TAG_REFS ? addr : c->tadr + 16;
-        feed(unit, dma_ptr(c->madr), qwc * 4);
+        int is_ref = (id == TAG_REFE || id == TAG_REF || id == TAG_REFS);
+        c->madr = is_ref ? addr : c->tadr + 16;
+        if (unit != 2 && (c->chcr & CHCR_TTE)) {
+            if (!is_ref) {
+                /* tag+2 (2 words) and tadr+16 (qwc*4 words) are contiguous in guest RAM: one bridge call */
+                feed(unit, tag + 2, 2 + qwc * 4);
+            } else {
+                feed(unit, tag + 2, 2);
+                if (qwc) feed(unit, dma_ptr(c->madr), qwc * 4);
+            }
+        } else if (qwc) {
+            feed(unit, dma_ptr(c->madr), qwc * 4);
+        }
         c->madr += qwc * 16;
         switch (id) {
         case TAG_REFE: case TAG_END: end = 1; break;
@@ -124,29 +134,35 @@ static void transfer_out(Channel *c, int unit)
     c->qwc = 0;
 }
 
+static uint16_t dma_dropped;
+static int dma_active;
+
+static void dma_run_channel(int ch, Channel *c)
+{
+    if (ch == DMA_FROM_SPR || ch == DMA_TO_SPR)
+        scratchpad_copy(ch, c);
+    else if (ch == DMA_VIF0 || ch == DMA_VIF1 || ch == DMA_GIF)
+        transfer_out(c, ch);
+    else if (!(dma_dropped & 1 << ch)) {
+        dma_dropped |= (uint16_t)(1 << ch);
+        hle_log("dma %s: transfers dropped (no renderer yet)\n", channel_name[ch]);
+    }
+    c->chcr &= ~CHCR_STR;
+    kernel_dmac_interrupt(ch);
+}
+
 void dma_poll(void)
 {
-    static uint16_t dropped;
-    static int active;
-    if (active) return;
-    active = 1;
+    if (dma_active) return;
+    dma_active = 1;
     uint8_t *const dma_base = (uint8_t *)(uintptr_t)0x10008000u;
     for (int ch = 0; ch < DMA_CHANNELS; ch++) {
         Channel *c = (Channel *)(dma_base + channel_offset[ch]);
         if (!(c->chcr & CHCR_STR))
             continue;
-        if (ch == DMA_FROM_SPR || ch == DMA_TO_SPR)
-            scratchpad_copy(ch, c);
-        else if (ch == DMA_VIF0 || ch == DMA_VIF1 || ch == DMA_GIF)
-            transfer_out(c, ch);
-        else if (!(dropped & 1 << ch)) {
-            dropped |= (uint16_t)(1 << ch);
-            hle_log("dma %s: transfers dropped (no renderer yet)\n", channel_name[ch]);
-        }
-        c->chcr &= ~CHCR_STR;
-        kernel_dmac_interrupt(ch);
+        dma_run_channel(ch, c);
     }
-    active = 0;
+    dma_active = 0;
 }
 
 /* sceGsSyncPath: waits for the drawing paths (VIF1, GIF, VU1) to go idle; here they finish at
@@ -199,11 +215,30 @@ void dma_mmio_write(uintptr_t address, uint64_t value, unsigned size)
         host_service_graphics_feed(1, (uint32_t)address, size / 4);
         return;
     }
-    for (unsigned ch = 0; ch < DMA_CHANNELS; ch++)
-        if (address == channel_base[ch] && (value & CHCR_STR)) {
-            dma_poll();
+    if (value & CHCR_STR) {
+        int ch = -1;
+        switch ((uint32_t)address) {
+        case 0x10008000u: ch = 0; break;
+        case 0x10009000u: ch = 1; break;
+        case 0x1000A000u: ch = 2; break;
+        case 0x1000B000u: ch = 3; break;
+        case 0x1000B400u: ch = 4; break;
+        case 0x1000C000u: ch = 5; break;
+        case 0x1000C400u: ch = 6; break;
+        case 0x1000C800u: ch = 7; break;
+        case 0x1000D000u: ch = 8; break;
+        case 0x1000D400u: ch = 9; break;
+        default: break;
+        }
+        if (ch >= 0) {
+            if (!dma_active) {
+                dma_active = 1;
+                dma_run_channel(ch, (Channel *)address);
+                dma_active = 0;
+            }
             return;
         }
+    }
     if (address >= 0x12000000 && address < 0x12001100 && !(address & 15)) {
         host_service_graphics_wait();
         host_service_gs_priv_write((unsigned)address, value);

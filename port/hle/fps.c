@@ -159,10 +159,21 @@ static void clock_rest(void)
    clock's own cap: below 30 frames a second sound and game slow down together). A hitch is
    caught up (the device played on from its cushion meanwhile), but only by 0.1 s: a longer
    stall already played as a gap, and more would only overfill the output queue, which skips it
-   (port/host/sound_out_sdl.c). Unpaced, it is the virtual field, 1/N s. */
+   (port/host/sound_out_sdl.c). Unpaced, it is the virtual field, 1/N s.
+   DHD_SOUND_WALL=1 (the Vita, which stays below 30 frames a second in a race): one VBLANK may take
+   the whole debt, so the sound keeps real time while the game runs slower. */
+static double sound_most(void)
+{
+    static double most;
+    if (!most) {
+        const char *s=host_getenv("DHD_SOUND_WALL");
+        most=s && atoi(s)==1 ? 0.1 : MOST_FIELDS/60;
+    }
+    return most;
+}
 double port_vblank_seconds(void)
 {
-    const double nominal=1.0/port_fps(), most=MOST_FIELDS/60;
+    const double nominal=1.0/port_fps(), most=sound_most();
     if (!wall_mode) return nominal;
     double now=host_wall_seconds();
     if (vblank_wall && now>=vblank_wall && isfinite(now-vblank_wall)) vblank_debt+=now-vblank_wall;

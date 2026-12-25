@@ -1,5 +1,6 @@
 /* The Vita's half of host_api.h: what host_posix.c is on the other POSIX hosts (finding 299). No page
    protection and no access-fault guard: both report that they are not there. */
+#include <arm_neon.h>
 #include <errno.h>
 #include <psp2/power.h>
 #include <psp2/kernel/threadmgr.h>
@@ -34,6 +35,35 @@ static void callers(const char *what, int value)
     line[n++] = '\n';
     SceUID f = sceIoOpen(DATA "/exit.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
     if (f >= 0) { sceIoWrite(f, line, n); sceIoClose(f); }
+}
+
+/* Fast NEON memcmp replacing newlib's 4B/10-insn Thumb loop (4.6% of Core 2 + 1.2% of Core 1). */
+int __wrap_memcmp(const void *a, const void *b, size_t n)
+{
+    const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+    while (n >= 32) {
+        uint8x16_t d0 = veorq_u8(vld1q_u8(pa), vld1q_u8(pb));
+        uint8x16_t d1 = veorq_u8(vld1q_u8(pa + 16), vld1q_u8(pb + 16));
+        uint64x2_t d = vreinterpretq_u64_u8(vorrq_u8(d0, d1));
+        if (vget_lane_u64(vorr_u64(vget_low_u64(d), vget_high_u64(d)), 0)) break;
+        pa += 32; pb += 32; n -= 32;
+    }
+    while (n >= 16) {
+        uint64x2_t d = vreinterpretq_u64_u8(veorq_u8(vld1q_u8(pa), vld1q_u8(pb)));
+        if (vget_lane_u64(vorr_u64(vget_low_u64(d), vget_high_u64(d)), 0)) break;
+        pa += 16; pb += 16; n -= 16;
+    }
+    while (n >= 4) {
+        uint32_t wa, wb;
+        memcpy(&wa, pa, 4); memcpy(&wb, pb, 4);
+        if (wa != wb) break;
+        pa += 4; pb += 4; n -= 4;
+    }
+    while (n--) {
+        int diff = (int)*pa++ - (int)*pb++;
+        if (diff) return diff;
+    }
+    return 0;
 }
 
 /* newlib's gives the heap back while the other threads still run on it. */
