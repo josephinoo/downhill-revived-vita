@@ -1,0 +1,8 @@
+/* Opaque meshes (no alpha test): no discard so PowerVR SGX543 keeps hardware HSR / early-Z. */
+float4 main(float2 vTexcoord : TEXCOORD0, float vFog : TEXCOORD1, float4 vColor : TEXCOORD2, uniform sampler2D tex,
+            uniform float4 fogColor)
+{
+    float4 c = tex2D(tex, vTexcoord) * vColor;
+    c.rgb = lerp(fogColor.rgb, c.rgb, vFog);
+    return c;
+}

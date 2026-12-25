@@ -42,6 +42,9 @@
 
 #include <math.h>
 #include <limits.h>
+#ifdef __vita__
+#include <arm_neon.h>
+#endif
 #include "native_thread.h"  /* locks, the render thread, sleeps (SDL3; none in the browser) */
 #include "../host/host_end.h"  /* the render thread stops at the end of the process (finding 210) */
 #include "texpack.h"
@@ -282,6 +285,8 @@ typedef struct Native {
     uint8_t page_hash_valid[512];
     NativeTexture textures[NATIVE_TEXTURES];
     unsigned texture_count;
+    /* Same-field direct-mapped memo for plain decoded textures when GS memory and CLUT did not change. */
+    struct { uint64_t tex0, texa, owner_state, clut_writes, field; int icon_style; NativeTexture *texture; } tex_memo[64];
     /* The decoded textures' bytes and what they may take before the oldest are freed
        (native_texture_trim, finding 281): set from the device's memory (native_init), 0 none. */
     uint64_t texture_bytes, texture_budget;
@@ -1000,11 +1005,24 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
             return;
         }
     }
+    const int indexed = psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H || psm == GS_PSMT4HL || psm == GS_PSMT4HH;
+    const uint64_t texa = (indexed || psm == GS_PSMCT24 || psm_wide(psm)) ? g->reg[GS_TEXA] : 0;
+    const int icon_style = psm == GS_PSMT4HL ? font_sharp_icon_style_latch() : 0;
+    const uint64_t owner_state = native_owner_state(n, g);
+    const unsigned memo_slot = ((uint32_t)tex0 ^ (uint32_t)(tex0 >> 20) ^ (uint32_t)(tex0 >> 40)) & 63;
+    if (owner < 0 && n->tex_memo[memo_slot].texture && n->tex_memo[memo_slot].field == n->field &&
+        n->tex_memo[memo_slot].tex0 == tex0 && n->tex_memo[memo_slot].owner_state == owner_state &&
+        (!indexed || n->tex_memo[memo_slot].clut_writes == g->clut_writes) &&
+        n->tex_memo[memo_slot].texa == texa && n->tex_memo[memo_slot].icon_style == icon_style) {
+        c->texture = n->tex_memo[memo_slot].texture;
+        n->stats.cache_hits++;
+        return;
+    }
     uint32_t pages[16] = {0};
     gs_mark_pages(pages, psm, tbp, tbw ? tbw : 1, 0, 0, w - 1, h - 1);
     uint64_t key = native_mix(native_mix(tex0 & 0x7FFFFFFFFFFull, (uint64_t)w << 32 | h), psm == GS_PSMCT24 || psm_wide(psm) ? g->reg[GS_TEXA] : 0);
     /* the menus' font: its copy has the button icons chosen now (button_icons.c) */
-    if (psm == GS_PSMT4HL) key = native_mix(key, (uint64_t)font_sharp_icon_style_latch());
+    if (psm == GS_PSMT4HL) key = native_mix(key, (uint64_t)icon_style);
     unsigned gpu_pages = 0, gpu_page = 0;
     /* Visit set pages in the same ascending order as the key's original scan.
        Most textures touch only a handful of the 512 GS pages. */
@@ -1014,7 +1032,7 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
             key = native_mix(key, native_page_hash(n, g, p));
             if (native_owner(n, g, p) >= 0 && !gpu_pages++) gpu_page = p;
         }
-    if (psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H || psm == GS_PSMT4HL || psm == GS_PSMT4HH) {
+    if (indexed) {
         /* the digest of the 16 or 256 converted entries (native_palette, finding 148) */
         key = native_mix(key, native_palette_digest(n, g, tex0, psm == GS_PSMT8 || psm == GS_PSMT8H));
     }
@@ -1046,6 +1064,15 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
     }
     c->texture = native_decode(n, g, ctxt, tex0, w, h, key);
     if (c->texture && (n->texpack || c->texture->sharp)) native_replace(n, g, ctxt, c);
+    if (!gpu_pages && owner < 0 && c->texture && !c->replacement) {
+        n->tex_memo[memo_slot].tex0 = tex0;
+        n->tex_memo[memo_slot].texa = texa;
+        n->tex_memo[memo_slot].owner_state = owner_state;
+        n->tex_memo[memo_slot].clut_writes = g->clut_writes;
+        n->tex_memo[memo_slot].field = n->field;
+        n->tex_memo[memo_slot].icon_style = icon_style;
+        n->tex_memo[memo_slot].texture = c->texture;
+    }
     if (!c->texture) {
         k->flags &= ~1u;
         if (n->texlog)
@@ -2426,7 +2453,11 @@ _Static_assert(sizeof(GsMeshVertex) == sizeof(NativeVertex), "a mesh vertex is s
 
 static void native_mesh_constants(NativeConstants *k, const GsMeshHeader *h, const float offset[2], const Native *n)
 {
-    k->flags |= NATIVE_MESH | (h->flags & GS_MESH_TWO_SIDED ? NATIVE_MESH_TWO_SIDED : 0);
+    k->flags = (k->flags & ~(NATIVE_MESH | NATIVE_MESH_TWO_SIDED
+#ifdef __vita__
+                             | NATIVE_STATIC
+#endif
+                             )) | NATIVE_MESH | (h->flags & GS_MESH_TWO_SIDED ? NATIVE_MESH_TWO_SIDED : 0);
     k->mesh_offset[0] = offset[0]; k->mesh_offset[1] = offset[1];
     k->mesh_offset[2] = (float)n->zmax; k->mesh_offset[3] = n->zscale;
     memcpy(k->mesh_clip, h->clip, sizeof k->mesh_clip);
@@ -2459,9 +2490,10 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
     uint64_t xy = native_offset(g, ctxt);
     const float offset[2] = {(float)(xy & 65535), (float)(xy >> 32 & 65535)};
     const NativeConstants *k = &n->current.constants;
-    int same = n->current_valid && n->mesh_open && n->state_version == g->state_version && n->state_ctxt == ctxt &&
-               n->state_prim == prim && !((prim & 16) && n->written != g->pixels_written) &&
-               k->mesh_offset[0] == offset[0] && k->mesh_offset[1] == offset[1] &&
+    const int gs_same = n->current_valid && n->mesh_open && n->state_version == g->state_version &&
+                        n->state_ctxt == ctxt && n->state_prim == prim &&
+                        !((prim & 16) && n->written != g->pixels_written) && n->current.convert < 0;
+    int same = gs_same && k->mesh_offset[0] == offset[0] && k->mesh_offset[1] == offset[1] &&
                !(k->flags & NATIVE_MESH_TWO_SIDED) == !(h->flags & GS_MESH_TWO_SIDED) &&
                !memcmp(k->mesh_clip, h->clip, sizeof k->mesh_clip) && !memcmp(k->mesh_fog, h->fog, sizeof k->mesh_fog);
 #ifdef __vita__
@@ -2470,11 +2502,13 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
 #endif
     if (!same) {
         native_close(n, g);
-        native_state(n, g, prim, ctxt);
-        n->state_version = g->state_version; n->state_ctxt = ctxt; n->state_prim = prim;
-        n->written = g->pixels_written;
-        n->mesh_open = 1;
-        if (n->skip) return;
+        if (!gs_same) {
+            native_state(n, g, prim, ctxt);
+            n->state_version = g->state_version; n->state_ctxt = ctxt; n->state_prim = prim;
+            n->written = g->pixels_written;
+            n->mesh_open = 1;
+            if (n->skip) return;
+        }
         native_mesh_constants(&n->current.constants, h, offset, n);
         if (n->passes) native_mesh_constants(&n->second.constants, h, offset, n);
         native_open(n);
@@ -2489,7 +2523,11 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
         const GsMeshObject *object = (const GsMeshObject *)(h + 1);
         const uint16_t *from = vita_static_indices + object->index;
         uint32_t *to = f->indices + f->index_count;
-        for (unsigned i = 0; i < h->indices; i++) to[i] = object->vertex + from[i];
+        const uint32x4_t base_v = vdupq_n_u32(object->vertex);
+        unsigned i = 0;
+        for (; i + 4 <= h->indices; i += 4)
+            vst1q_u32(to + i, vaddq_u32(vmovl_u16(vld1_u16(from + i)), base_v));
+        for (; i < h->indices; i++) to[i] = object->vertex + from[i];
         f->index_count += h->indices;
         f->path1 += h->indices / 3;
         n->stats.primitives += h->indices / 3;

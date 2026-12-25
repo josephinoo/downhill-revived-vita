@@ -47,11 +47,86 @@ typedef struct Corner { float x, y, z, w, u, v, r, g, b, a; } Corner;
 static GLuint program, white, spare_name, spare_frame;
 static uint32_t spare_w, spare_h;
 static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog, u_fog_colour, u_fog_near, u_fog_far;
-/* The meshes' own programs (shaders/mesh_*.cg; skin_v.cg for a posed or lit object) and their uniforms. */
-static struct MeshShader { GLuint name; GLint wvp, box, texmat, place, fog, by, add, look, cut, test, fog_colour, object, tint, shift, light, lamp, base, shine, bones; } mesh, skin;
+/* The meshes' own programs (shaders/mesh_*.cg; skin_v.cg for a posed or lit object; mesh_opaque_f.cg without
+   discard so SGX543 keeps TBDR HSR) and their cached uniforms. */
+struct MeshShader {
+    GLuint name;
+    GLint wvp, box, texmat, place, fog, by, add, look, cut, test, fog_colour, object, tint, shift, light, lamp, base, shine, bones;
+    uint32_t wvp_gen;
+    int valid, opaque;
+    float c_box[4], c_texmat[4], c_place[4], c_fog[4], c_by[4], c_add[4], c_look[2], c_fog_colour[4], c_tint[4], c_shift[2], c_test, c_cut;
+    const GsMeshSkin *last_skin;
+};
+static struct MeshShader mesh, mesh_opaque, skin, skin_opaque;
 static int emulated = 1;       /* until test_read says otherwise: Vita3K, which shows the CPU nothing of what its GPU drew */
 static float projection[16];   /* the target's, as project left it */
+static uint32_t projection_gen, program_wvp_gen;
+static struct {
+    GLuint program, tex, vbo, ebo, attrib_vbo;
+    uint32_t attrib_base;
+    int attrib_layout, attrib_high;   /* 0 ring/none, 1 plain mesh, 2 skin mesh */
+    int depth_test, depth_mask, blend, color_mask, cull;
+    GLenum depth_func, blend_op, blend_src, blend_dst;
+} gls;
+static int gl_timers = -1;
 static struct { uint32_t draws, conversions, zreads, alpha, meshes, gpu, bound_self, highlight, no_room; } counts;
+
+static void gl_state_reset(void)
+{
+    gls.program = gls.tex = gls.vbo = gls.ebo = gls.attrib_vbo = 0;
+    gls.attrib_base = ~0u;
+    gls.attrib_layout = 0;
+    gls.attrib_high = -1;
+    gls.depth_test = gls.depth_mask = gls.blend = gls.color_mask = gls.cull = -1;
+    gls.depth_func = gls.blend_op = gls.blend_src = gls.blend_dst = 0;
+    mesh.valid = mesh_opaque.valid = skin.valid = skin_opaque.valid = 0;
+    mesh.last_skin = mesh_opaque.last_skin = skin.last_skin = skin_opaque.last_skin = NULL;
+}
+static void use_program(GLuint p)
+{
+    if (gls.program != p) { glUseProgram(p); gls.program = p; }
+    if (p == program && program_wvp_gen != projection_gen) {
+        glUniform4fv(u_wvp, 4, projection);
+        program_wvp_gen = projection_gen;
+    }
+}
+static void bind_tex(GLuint name) { if (gls.tex != name) { glBindTexture(GL_TEXTURE_2D, name); gls.tex = name; } }
+static void bind_vbo(GLuint b) { if (gls.vbo != b) { glBindBuffer(GL_ARRAY_BUFFER, b); gls.vbo = b; } }
+static void bind_ebo(GLuint b) { if (gls.ebo != b) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b); gls.ebo = b; } }
+static void set_attrib_high(int on)
+{
+    if (gls.attrib_high == on) return;
+    if (on) for (GLuint i = 3; i < 6; i++) glEnableVertexAttribArray(i);
+    else for (GLuint i = 3; i < 6; i++) glDisableVertexAttribArray(i);
+    gls.attrib_high = on;
+}
+static void set_depth(int on, GLenum func, int write)
+{
+    if (gls.depth_test != on) { if (on) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST); gls.depth_test = on; }
+    if (on && gls.depth_func != func) { glDepthFunc(func); gls.depth_func = func; }
+    if (gls.depth_mask != write) { glDepthMask(write ? GL_TRUE : GL_FALSE); gls.depth_mask = write; }
+}
+static void set_blend(int on, GLenum op, GLenum src, GLenum dst)
+{
+    if (gls.blend != on) { if (on) glEnable(GL_BLEND); else glDisable(GL_BLEND); gls.blend = on; }
+    if (!on) return;
+    if (gls.blend_op != op) { glBlendEquationSeparate(op, GL_FUNC_ADD); gls.blend_op = op; }
+    if (gls.blend_src != src || gls.blend_dst != dst) {
+        glBlendFuncSeparate(src, dst, GL_ONE, GL_ZERO);
+        gls.blend_src = src; gls.blend_dst = dst;
+    }
+}
+static void set_color_mask(unsigned mask)
+{
+    if (gls.color_mask != (int)mask) {
+        glColorMask(mask & 1, mask >> 1 & 1, mask >> 2 & 1, mask >> 3 & 1);
+        gls.color_mask = (int)mask;
+    }
+}
+static void set_cull(int on)
+{
+    if (gls.cull != on) { if (on) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE); gls.cull = on; }
+}
 
 static void say(const char *format, ...)
 {
@@ -139,11 +214,6 @@ static void timing(void)
                    (vita_block_counts[0] - blocks[0]) / pictures, (vita_block_counts[1] - blocks[1]) / pictures,
                    (vita_block_counts[3] - blocks[3]) / pictures, (vita_block_counts[2] - blocks[2]) / pictures, vita_block_counts[4], vita_block_counts[5]);
     memcpy(blocks, vita_block_counts, sizeof blocks);
-    {   /* DEBUG */
-        extern unsigned vita_block_why[32]; static unsigned was[32]; char line[400]; int at = 0;
-        for (int i = 0; i < 32; i++) { if (vita_block_why[i] != was[i]) at += snprintf(line + at, sizeof line - at, " %d:%u", i, (vita_block_why[i] - was[i]) / pictures); was[i] = vita_block_why[i]; }
-        if (since) say("vita why:%s", at ? line : " none");
-    }
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     since = now;
@@ -242,11 +312,12 @@ static void compile(const char *name, shark_type kind)
     shark_clear_output();
 }
 
-static void make_mesh_program(struct MeshShader *s, const char *vertex, const char *const *attributes)
+static void make_mesh_program(struct MeshShader *s, const char *vertex, const char *fragment, const char *const *attributes, int opaque)
 {
     s->name = glCreateProgram();
+    s->opaque = opaque;
     glAttachShader(s->name, shader(GL_VERTEX_SHADER, vertex));
-    glAttachShader(s->name, shader(GL_FRAGMENT_SHADER, "app0:mesh_f.gxp"));
+    glAttachShader(s->name, shader(GL_FRAGMENT_SHADER, fragment));
     for (GLuint i = 0; attributes[i]; i++) glBindAttribLocation(s->name, i, attributes[i]);
     glLinkProgram(s->name);
     glUseProgram(s->name);
@@ -261,8 +332,13 @@ static void make_mesh_program(struct MeshShader *s, const char *vertex, const ch
 static void make_program(void)
 {
     static const char *const plain[] = {"position", "texcoord", "color", NULL}, *const posed[] = {"position", "texcoord", "color", "bone", "weight", "normal", NULL};
-    make_mesh_program(&mesh, "app0:mesh_v.gxp", plain);
-    make_mesh_program(&skin, "app0:skin_v.gxp", posed);
+    FILE *op = fopen("app0:mesh_opaque_f.gxp", "rb");
+    const char *opaque_f = op ? "app0:mesh_opaque_f.gxp" : "app0:mesh_f.gxp";
+    if (op) fclose(op);
+    make_mesh_program(&mesh, "app0:mesh_v.gxp", "app0:mesh_f.gxp", plain, 0);
+    make_mesh_program(&mesh_opaque, "app0:mesh_v.gxp", opaque_f, plain, op != NULL);
+    make_mesh_program(&skin, "app0:skin_v.gxp", "app0:mesh_f.gxp", posed, 0);
+    make_mesh_program(&skin_opaque, "app0:skin_v.gxp", opaque_f, posed, op != NULL);
     program = glCreateProgram();
     glAttachShader(program, shader(GL_VERTEX_SHADER, "app0:scene_v.gxp"));
     glAttachShader(program, shader(GL_FRAGMENT_SHADER, "app0:scene_f.gxp"));
@@ -278,6 +354,8 @@ static void make_program(void)
     u_fog_near = glGetUniformLocation(program, "fog_near"); u_fog_far = glGetUniformLocation(program, "fog_far");
     glUniform1f(u_fog, 3); glUniform1i(glGetUniformLocation(program, "tex"), 0);
     glEnableVertexAttribArray(at_position); glEnableVertexAttribArray(at_uv); glEnableVertexAttribArray(at_colour);
+    gl_state_reset();
+    gls.program = program;
 }
 
 static void project(uint32_t w, uint32_t h, int screen);
@@ -301,7 +379,7 @@ static void test_draw(void)
 }
 static void test_read(void)
 {
-    glBindTexture(GL_TEXTURE_2D, test_texture);
+    bind_tex(test_texture);
     const volatile uint32_t *pixels = vglGetTexDataPointer(GL_TEXTURE_2D);
     const uint32_t in = pixels ? pixels[TEST_SIZE * 32 + 16] : 0, out = pixels ? pixels[TEST_SIZE * 32 + 48] : 0;
     emulated = !(in == 0xFFFFFFFF && out == 0);
@@ -309,12 +387,14 @@ static void test_read(void)
         emulated ? "an emulator" : "a console");
     glDeleteFramebuffers(1, &test_frame);
     glDeleteTextures(1, &test_texture);
+    gls.tex = 0;
 }
 
 /* On the render thread, before its first GL call: GXM belongs to the thread that made it. */
 static void start(void)
 {
     if (program) return;
+    if (gl_timers < 0) gl_timers = getenv("DHD_VITA_GL_TIMERS") != NULL;
     __asm__ volatile("vmsr fpscr, %0" :: "r"(3u << 24));   /* NEON's own mode, as the other graphics threads (graphics_queue.c) */
     /* what stays free for the rest of the game (threads, sound) of the memory vitaGL would take */
     memory("before");
@@ -324,13 +404,15 @@ static void start(void)
     if (!vglInitExtended(0, SCREEN_W, SCREEN_H, 32 << 20, SCE_GXM_MULTISAMPLE_NONE)) say("vita gl: vglInitExtended said no");
     memory("after");
     if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER);
-        compile("mesh_v", SHARK_VERTEX_SHADER); compile("mesh_f", SHARK_FRAGMENT_SHADER); compile("skin_v", SHARK_VERTEX_SHADER); }
+        compile("mesh_v", SHARK_VERTEX_SHADER); compile("mesh_f", SHARK_FRAGMENT_SHADER);
+        compile("mesh_opaque_f", SHARK_FRAGMENT_SHADER); compile("skin_v", SHARK_VERTEX_SHADER); }
     make_program();
     static const uint32_t pixels[64] = {[0 ... 63] = 0xFFFFFFFF};
     glGenTextures(1, &white);
-    glBindTexture(GL_TEXTURE_2D, white);
+    bind_tex(white);
     upload(pixels, 8, 8);
-    glDisable(GL_CULL_FACE);
+    glCullFace(GL_FRONT);
+    set_cull(0);
     test_draw();
     say("vita gl: %s, error %x, free RAM %u KiB VRAM %u KiB", glGetString(GL_VERSION), glGetError(),
         (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10), (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10));
@@ -410,6 +492,7 @@ static void bury(void)
     View *v = dead;
     dead = NULL;
     pthread_mutex_unlock(&dead_lock);
+    if (v) gls.tex = 0;
     while (v) { View *next = v->next; glDeleteTextures(1, &v->name); free(v); v = next; }
 }
 
@@ -427,11 +510,11 @@ static void bind_view(DhdrTexture *t, const View *want)
     View *v = t->views;
     while (v && !(v->x == want->x && v->y == want->y && v->w == want->w && v->h == want->h && v->look == want->look)) v = v->next;
     if (!v) {
-        if (!(v = malloc(sizeof *v))) { glBindTexture(GL_TEXTURE_2D, white); return; }
+        if (!(v = malloc(sizeof *v))) { bind_tex(white); return; }
         *v = *want;
         v->wrap_u = 255;
         glGenTextures(1, &v->name);
-        glBindTexture(GL_TEXTURE_2D, v->name);
+        bind_tex(v->name);
         const void *pixels = t->pixels;
         uint32_t *made = NULL;
         const size_t size = t->indexed ? 1024 + (size_t)v->w * v->h : (size_t)v->w * v->h * 4;
@@ -439,8 +522,9 @@ static void bind_view(DhdrTexture *t, const View *want)
             if (!(made = malloc(size))) {
                 dhdr_memory_report("texture view", size);
                 glDeleteTextures(1, &v->name);
+                gls.tex = 0;
                 free(v);
-                glBindTexture(GL_TEXTURE_2D, white);
+                bind_tex(white);
                 return;
             } else {
                 const uint32_t each = t->indexed ? 1 : 4;
@@ -461,7 +545,7 @@ static void bind_view(DhdrTexture *t, const View *want)
         free(made);
         v->next = t->views;
         t->views = v;
-    } else glBindTexture(GL_TEXTURE_2D, v->name);
+    } else bind_tex(v->name);
     if (v->wrap_u != want->wrap_u || v->wrap_v != want->wrap_v || v->linear != want->linear) {
         sampler(want->wrap_u, want->wrap_v, want->linear);
         v->wrap_u = want->wrap_u; v->wrap_v = want->wrap_v; v->linear = want->linear;
@@ -509,6 +593,8 @@ static void *mapped(GLenum target, GLuint *name, uint32_t size)
 {
     glGenBuffers(1, name);
     glBindBuffer(target, *name);
+    if (target == GL_ARRAY_BUFFER) gls.vbo = *name;
+    else if (target == GL_ELEMENT_ARRAY_BUFFER) gls.ebo = *name;
     glBufferData(target, size, NULL, GL_DYNAMIC_DRAW);
     void *at = glMapBuffer(target, GL_WRITE_ONLY);
     glUnmapBuffer(target);
@@ -529,15 +615,19 @@ static Corner *room(uint32_t count)
 /* count indices from place first of this picture's, counted from c. */
 static void draw_corners(const Corner *c, uint32_t first, uint32_t count)
 {
-    const uint64_t began = now_us();
+    const uint64_t began = gl_timers ? now_us() : 0;
     const char *at = (const char *)((c - ring_memory[ring_now]) * sizeof *c);
-    glBindBuffer(GL_ARRAY_BUFFER, ring[ring_now]);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring_index[ring_now]);
+    use_program(program);
+    set_cull(0);
+    set_attrib_high(0);
+    bind_vbo(ring[ring_now]);
+    bind_ebo(ring_index[ring_now]);
+    gls.attrib_layout = 0;
     glVertexAttribPointer(at_position, 4, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, x));
     glVertexAttribPointer(at_uv, 2, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, u));
     glVertexAttribPointer(at_colour, 4, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, r));
     glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, (const void *)(uintptr_t)(first * 2));
-    spent[5] += now_us() - began;
+    if (gl_timers) spent[5] += now_us() - began;
 }
 static void draw_quad(const Corner q[6])
 {
@@ -555,13 +645,15 @@ static void project(uint32_t w, uint32_t h, int screen)
 {
     float sy = screen ? -2.0f / h : 2.0f / h, ty = screen ? 1 : -1;
     const float m[16] = {2.0f / w, 0, 0, -1, 0, sy, 0, ty, 0, 0, 2, -1, 0, 0, 0, 1};
-    matrix(u_wvp, m);
     memcpy(projection, m, sizeof projection);
+    projection_gen++;
+    if (gls.program == program) { matrix(u_wvp, m); program_wvp_gen = projection_gen; }
     glViewport(0, 0, w, h);
 }
 static void texture_matrix(float su, float sv, float tu, float tv)
 {
     const float m[16] = {su, 0, 0, tu, 0, sv, 0, tv, 0, 0, 1, 0, 0, 0, 0, 1};
+    use_program(program);
     matrix(u_texmat, m);
 }
 
@@ -571,9 +663,9 @@ static void copy_quad(float x0, float y0, float x1, float y1, float u0, float v0
     const Corner q[6] = {{x0, y0, 0, 1, u0, v0, 1, 1, 1, 1}, {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1},
                          {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1}, {x1, y1, 0, 1, u1, v1, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1}};
     texture_matrix(1, 1, 0, 0);
-    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    glColorMask(1, 1, 1, 1);
+    set_blend(0, 0, 0, 0);
+    set_depth(0, 0, 0);
+    set_color_mask(15);
     glUniform1f(u_test, 7); glUniform1f(u_env, 4);
     draw_quad(q);
 }
@@ -586,11 +678,11 @@ static void fill(uint32_t w, uint32_t h, float grey, float alpha, int depth)
                          {0, h, 0, 1, 0, 0, grey, grey, grey, alpha}, {w, 0, 0, 1, 0, 0, grey, grey, grey, alpha},
                          {w, h, 0, 1, 0, 0, grey, grey, grey, alpha}, {0, h, 0, 1, 0, 0, grey, grey, grey, alpha}};
     texture_matrix(1, 1, 0, 0);
-    glBindTexture(GL_TEXTURE_2D, white);
-    glDisable(GL_BLEND);
-    glColorMask(1, 1, 1, 1);
-    if (depth) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_ALWAYS); glDepthMask(GL_TRUE); }
-    else { glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); }
+    bind_tex(white);
+    set_blend(0, 0, 0, 0);
+    set_color_mask(15);
+    if (depth) set_depth(1, GL_ALWAYS, 1);
+    else set_depth(0, 0, 0);
     glUniform1f(u_test, 7); glUniform1f(u_env, 0);
     draw_quad(q);
 }
@@ -610,7 +702,7 @@ static GLuint blank(uint32_t w, uint32_t h)
 {
     GLuint name;
     glGenTextures(1, &name);
-    glBindTexture(GL_TEXTURE_2D, name);
+    bind_tex(name);
     upload(NULL, w, h);
     sampler(1, 1, 0);
     return name;
@@ -633,12 +725,13 @@ int dhdr_native_surface(DhdrNative *n, uint32_t index, uint32_t scale, uint32_t 
     s->frame = frame_of(s->texture, s->w, s->h, depth != 0);
     if (old.texture) {
         if (!depth) {
-            glBindTexture(GL_TEXTURE_2D, old.texture);
+            bind_tex(old.texture);
             project(s->w, s->h, 0);
             copy_quad(0, 0, old.w, old.h, 0, 0, 1, 1);
         }
         glDeleteFramebuffers(1, &old.frame);
         glDeleteTextures(1, &old.texture);
+        gls.tex = 0;
         for (int i = 0; i < SURFACES; i++) n->surface[i].colour = 0;   /* a name may come back */
     }
     say("vita gl: surface %u %s %ux%u, error %x", (unsigned)index, depth ? "Z" : "colour", (unsigned)s->w, (unsigned)s->h, glGetError());
@@ -779,57 +872,82 @@ static void raw_upload(const DhdrPicture *p, const uint32_t *indices, uint32_t i
 }
 
 /* A mesh command drawn by the mesh program: box is what it may touch (left, top, right, bottom), uv is the texture's scale and move, by and add the colour's (over its
-   bytes), test the alpha test's. Leaves the scene's program in use. */
+   bytes), test the alpha test's. */
 static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], const float uv[4], const float by[4], const float add[4], int alpha_colour, const float test[2])
 {
-    const uint64_t began = now_us();
+    const uint64_t began = gl_timers ? now_us() : 0;
     const DhdrNativeConstants *k = &c->constants;
     const int fogs = (k->flags & F_FOG) != 0;
     const float place[4] = {0.5f - k->mesh_offset[0] * 0.0625f, 0.5f - k->mesh_offset[1] * 0.0625f, k->mesh_offset[2], k->mesh_offset[3]};
     const float fog[4] = {fogs ? k->mesh_fog[0] / 255 : 1, fogs ? k->mesh_fog[1] / 255 : 0, fogs ? k->mesh_fog[2] / 255 : 1,
                           k->flags & F_STATIC ? -fabsf(k->mesh_clip[3]) - k->mesh_clip[2] : 0};   /* the near bound: mesh_static_seen's */
     const float fog_colour[4] = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 1};
+    const float look[2] = {(float)alpha_colour, (float)((k->flags & F_TEXTURED) != 0)};
     float scale[4];
     for (int i = 0; i < 4; i++) scale[i] = by[i] * 255;
     const GsMeshSkin *posed = skin_of(k);
-    const struct MeshShader *s = posed ? &skin : &mesh;
-    glUseProgram(s->name);
-    glUniform4fv(s->wvp, 4, projection); glUniform4fv(s->box, 1, box);
-    glUniform4fv(s->texmat, 1, uv); glUniform4fv(s->place, 1, place); glUniform4fv(s->fog, 1, fog);
-    glUniform4fv(s->by, 1, scale); glUniform4fv(s->add, 1, add);
-    glUniform2f(s->look, alpha_colour, (k->flags & F_TEXTURED) != 0);
-    glUniform1f(s->test, test[0]); glUniform1f(s->cut, test[1]);
-    glUniform4fv(s->fog_colour, 1, fog_colour);
+    const int opaque = test[0] >= 6.5f;
+    struct MeshShader *s = posed ? (opaque ? &skin_opaque : &skin) : (opaque ? &mesh_opaque : &mesh);
+    use_program(s->name);
+    if (s->wvp_gen != projection_gen) { glUniform4fv(s->wvp, 4, projection); s->wvp_gen = projection_gen; }
+#define U4(loc, cache, val) do { if (!s->valid || memcmp(s->cache, (val), 16)) { glUniform4fv(s->loc, 1, (val)); memcpy(s->cache, (val), 16); } } while (0)
+#define U2(loc, cache, val) do { if (!s->valid || memcmp(s->cache, (val), 8)) { glUniform2fv(s->loc, 1, (val)); memcpy(s->cache, (val), 8); } } while (0)
+    U4(box, c_box, box);
+    U4(texmat, c_texmat, uv);
+    U4(place, c_place, place);
+    U4(fog, c_fog, fog);
+    U4(by, c_by, scale);
+    U4(add, c_add, add);
+    U2(look, c_look, look);
+    U4(fog_colour, c_fog_colour, fog_colour);
+    if (!s->opaque) {
+        if (!s->valid || s->c_test != test[0]) { glUniform1f(s->test, test[0]); s->c_test = test[0]; }
+        if (!s->valid || s->c_cut != test[1]) { glUniform1f(s->cut, test[1]); s->c_cut = test[1]; }
+    }
     static const float as_they_are[22] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
     const float *object = k->flags & F_STATIC ? k->object : as_they_are;
-    glUniform4fv(s->object, 4, object); glUniform4fv(s->tint, 1, posed ? posed->tint : object + 16); glUniform2fv(s->shift, 1, object + 20);
-    if (!(k->flags & F_TWO_SIDED)) { glEnable(GL_CULL_FACE); glCullFace(GL_FRONT); }
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, raw_index[ring_now]);
+    glUniform4fv(s->object, 4, object);
+    const float *tint = posed ? posed->tint : object + 16;
+    U4(tint, c_tint, tint);
+    U2(shift, c_shift, object + 20);
+#undef U4
+#undef U2
+    s->valid = 1;
+    set_cull(!(k->flags & F_TWO_SIDED));
+    bind_ebo(raw_index[ring_now]);
 #define FROM(vertex, field) sizeof(vertex), (const void *)(base * sizeof(vertex) + offsetof(vertex, field))
     if (posed) {
-        glUniform4fv(s->light, 3, posed->light[0]); glUniform4fv(s->lamp, 3, posed->lamp[0]);
-        glUniform4fv(s->base, 1, posed->base); glUniform4fv(s->shine, 1, posed->shine);
-        glUniform4fv(s->bones, posed->rows, posed->bones[0]);
-        glBindBuffer(GL_ARRAY_BUFFER, static_buffer);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, x));
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, u));
-        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, FROM(GsMeshSkinVertex, rgba));
-        glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, FROM(GsMeshSkinVertex, bone));
-        glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, weight));
-        glVertexAttribPointer(5, 4, GL_SHORT, GL_FALSE, FROM(GsMeshSkinVertex, normal));
-        for (GLuint i = 3; i < 6; i++) glEnableVertexAttribArray(i);
+        if (s->last_skin != posed) {
+            glUniform4fv(s->light, 3, posed->light[0]); glUniform4fv(s->lamp, 3, posed->lamp[0]);
+            glUniform4fv(s->base, 1, posed->base); glUniform4fv(s->shine, 1, posed->shine);
+            glUniform4fv(s->bones, posed->rows, posed->bones[0]);
+            s->last_skin = posed;
+        }
+        bind_vbo(static_buffer);
+        set_attrib_high(1);
+        if (gls.attrib_layout != 2 || gls.attrib_vbo != static_buffer || gls.attrib_base != base) {
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, x));
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, u));
+            glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, FROM(GsMeshSkinVertex, rgba));
+            glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_FALSE, FROM(GsMeshSkinVertex, bone));
+            glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, FROM(GsMeshSkinVertex, weight));
+            glVertexAttribPointer(5, 4, GL_SHORT, GL_FALSE, FROM(GsMeshSkinVertex, normal));
+            gls.attrib_layout = 2; gls.attrib_vbo = static_buffer; gls.attrib_base = base;
+        }
     } else {
-        glBindBuffer(GL_ARRAY_BUFFER, k->flags & F_STATIC && !emulated ? static_buffer : raw[ring_now]);
-        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, FROM(DhdrVertex, x));
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, FROM(DhdrVertex, t));
-        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, FROM(DhdrVertex, rgba));
+        const GLuint vbo = k->flags & F_STATIC && !emulated ? static_buffer : raw[ring_now];
+        bind_vbo(vbo);
+        set_attrib_high(0);
+        if (gls.attrib_layout != 1 || gls.attrib_vbo != vbo || gls.attrib_base != base) {
+            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, FROM(DhdrVertex, x));
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, FROM(DhdrVertex, t));
+            glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, FROM(DhdrVertex, rgba));
+            gls.attrib_layout = 1; gls.attrib_vbo = vbo; gls.attrib_base = base;
+        }
     }
 #undef FROM
     glDrawElements(GL_TRIANGLES, c->count, GL_UNSIGNED_INT, (const void *)(uintptr_t)(c->first * 4));
-    if (!(k->flags & F_TWO_SIDED)) glDisable(GL_CULL_FACE);
-    if (posed) for (GLuint i = 3; i < 6; i++) glDisableVertexAttribArray(i);
-    glUseProgram(program);
-    spent[5] += now_us() - began;
+    if (gl_timers) spent[5] += now_us() - began;
 }
 
 static DhdrNative *drawing;
@@ -854,13 +972,13 @@ static void aim(int target, int depth)
 static GLuint spare_copy(const Surface *s)
 {
     if (spare_w < s->w || spare_h < s->h) {
-        if (spare_name) { glDeleteFramebuffers(1, &spare_frame); glDeleteTextures(1, &spare_name); }
+        if (spare_name) { glDeleteFramebuffers(1, &spare_frame); glDeleteTextures(1, &spare_name); gls.tex = 0; }
         spare_w = s->w; spare_h = s->h;
         spare_name = blank(spare_w, spare_h);
         spare_frame = frame_of(spare_name, spare_w, spare_h, 0);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, spare_frame);
-    glBindTexture(GL_TEXTURE_2D, s->texture);
+    bind_tex(s->texture);
     project(spare_w, spare_h, 0);
     copy_quad(0, 0, s->w, s->h, 0, 0, 1, 1);
     bound_target = bound_depth = -2;
@@ -1077,7 +1195,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (textured && c->texture_surface >= 0) {
         const Surface *from = &drawing->surface[c->texture_surface];
         if (!from->texture || from->depth) { counts.zreads++; return; }
-        glBindTexture(GL_TEXTURE_2D, self ? self : from->texture);
+        bind_tex(self ? self : from->texture);
         sampler(1, 1, (flags & F_LINEAR) != 0);
         float w = self ? spare_w : from->w, h = self ? spare_h : from->h;
         su = k->tex_size[0] / w; sv = k->tex_size[1] / h;
@@ -1093,9 +1211,8 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         if (v.wrap_v) tv = -(float)v.y / v.h;
     } else {
         if (textured) return;   /* a conversion with no decoded texture under it */
-        glBindTexture(GL_TEXTURE_2D, white);
+        bind_tex(white);
     }
-    texture_matrix(su, sv, tu, tv);
 
     float box[4] = {c->scissor[0] > 0 ? c->scissor[0] : 0, c->scissor[1] > 0 ? c->scissor[1] : 0,
                     c->scissor[2] < (int)s->w ? c->scissor[2] : s->w, c->scissor[3] < (int)s->h ? c->scissor[3] : s->h};
@@ -1108,10 +1225,10 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (!ring[ring_now]) room(0);
     if (flags & F_STATIC && !raw_ready) { counts.no_room++; return; }
     const int gpu = raw_ready && indices && flags & F_MESH;   /* its vertices and its scissor are the GPU's from here on */
-    const uint64_t gathering = now_us();
+    const uint64_t gathering = gl_timers && !gpu ? now_us() : 0;
     uint32_t index_first = ring_index_at, triangles = 0, count = gpu ? 0 : gather(p, c, indices, box, &triangles);
-    const uint64_t gathered = now_us();
-    spent[3] += gathered - gathering;
+    const uint64_t gathered = gl_timers && !gpu ? now_us() : 0;
+    if (gl_timers && !gpu) spent[3] += gathered - gathering;
     if (!count && !gpu) return;
     if (gpu) counts.gpu++;
 
@@ -1119,8 +1236,8 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     float unit = by_alpha || flags & F_PREMULTIPLIED ? 128 : 255;
     int alpha_apart = unit == 128 && mask & 8;   /* a colour blended on As leaves with alpha As / 128; the target keeps As / 255 */
     uint32_t extra = flags & F_FOG && !(flags & F_MESH) ? count : 0;
-    Corner *corners = room(count + extra + (alpha_apart ? count : 0)), *apart = corners + count + extra;
-    if (!corners) return;
+    Corner *corners = count ? room(count + extra + (alpha_apart ? count : 0)) : NULL, *apart = corners ? corners + count + extra : NULL;
+    if (count && !corners) return;
     ring_index_at += triangles;
     float rgb = textured ? tfx == 1 ? 0 : 1 / 128.0f : 1 / 255.0f;
     float alpha = !tcc ? 1 / unit : flags & F_TEXA ? k->texa_alpha / 128 / unit : 255 / 128.0f / unit;
@@ -1168,22 +1285,13 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         }
     }
     if (extra) fogged = 1 - vgetq_lane_f32(least_fog, 0);
-    spent[4] += now_us() - gathered;
+    if (gl_timers && !gpu) spent[4] += now_us() - gathered;
 
     int test = c->depth_key & 3, writes = (c->depth_key & 4) != 0;
     static const GLenum compare[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
-    if (c->depth_key) { glEnable(GL_DEPTH_TEST); glDepthFunc(compare[test]); }
-    else glDisable(GL_DEPTH_TEST);
-    glDepthMask(writes);
-    if (key & 1) {
-        glEnable(GL_BLEND);
-        glBlendEquationSeparate(op == 2 ? GL_FUNC_SUBTRACT : op == 3 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
-        glBlendFuncSeparate(factor(src), factor(dst), GL_ONE, GL_ZERO);
-    } else glDisable(GL_BLEND);
-    glColorMask(mask & 1, mask >> 1 & 1, mask >> 2 & 1, alpha_apart ? 0 : mask >> 3 & 1);
-    if (fixed) glUniform1f(u_test, 7);
-    else alpha_test(k, unit);
-    glUniform1f(u_env, 0);
+    set_depth(c->depth_key != 0, compare[test], writes);
+    set_blend((key & 1) != 0, op == 2 ? GL_FUNC_SUBTRACT : op == 3 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, factor(src), factor(dst));
+    set_color_mask(alpha_apart ? mask & 7 : mask);
     const float uv[4] = {su, sv, tu, tv};
     float scale[4], move[4], tests[2] = {7, 0};
     if (gpu) {
@@ -1195,35 +1303,39 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         if (!fixed) alpha_values(k, unit, tests);
         draw_mesh(c, emulated ? raw_base[c - p->commands] : 0, box, uv, scale, move, as_colour, tests);
     } else {
-    if (flags & F_FOG && flags & F_MESH) mesh_fog(p, c, indices);
-    draw_corners(corners, index_first, triangles);
+        texture_matrix(su, sv, tu, tv);
+        if (fixed) glUniform1f(u_test, 7);
+        else alpha_test(k, unit);
+        glUniform1f(u_env, 0);
+        if (flags & F_FOG && flags & F_MESH) mesh_fog(p, c, indices);
+        draw_corners(corners, index_first, triangles);
+        if (flags & F_FOG && flags & F_MESH) glUniform1f(u_fog, 3);
     }
-    if (flags & F_FOG && flags & F_MESH) glUniform1f(u_fog, 3);
     counts.draws++;
     if (!alpha_apart && !(fogged > 1 / 255.0f)) return;
 
     /* The further passes touch the pixels the first one wrote: those whose Z it left there. */
-    if (c->depth_key && writes) glDepthFunc(GL_EQUAL);
-    glDepthMask(GL_FALSE);
+    if (c->depth_key && writes) set_depth(1, GL_EQUAL, 0);
+    else set_depth(c->depth_key != 0, compare[test], 0);
     if (fogged > 1 / 255.0f && mask & 7 && (!(flags & F_ATEST) || writes) && !(key & 1)) {
         /* Cf * (1 - f) + C * f */
-        glBindTexture(GL_TEXTURE_2D, white);
+        use_program(program);
+        bind_tex(white);
         glUniform1f(u_test, 7);
-        glEnable(GL_BLEND);
-        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-        glColorMask(mask & 1, mask >> 1 & 1, mask >> 2 & 1, 0);
+        set_blend(1, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        set_color_mask(mask & 7);
         draw_corners(corners + count, index_first, triangles);
     }
     if (alpha_apart) {
-        glDisable(GL_BLEND);
-        glColorMask(0, 0, 0, 1);
+        set_blend(0, 0, 0, 0);
+        set_color_mask(8);
         if (gpu) {
             scale[3] *= 128 / 255.0f; move[3] *= 128 / 255.0f;
             alpha_values(k, 255, tests);
             draw_mesh(c, emulated ? raw_base[c - p->commands] : 0, box, uv, scale, move, as_colour, tests);
             return;
         }
+        use_program(program);
         alpha_test(k, 255);
         draw_corners(apart, index_first, triangles);
     }
@@ -1237,12 +1349,13 @@ static void copy(const DhdrCommand *c)
     GLuint name = 0;
     if (c->kind == DHDR_CMD_IMPORT) {
         glGenTextures(1, &name);
-        glBindTexture(GL_TEXTURE_2D, name);
+        bind_tex(name);
         upload(c->pixels, c->w, c->h);
         sampler(1, 1, 0);
         aim(c->target, -1);
         copy_quad(c->x, c->y, c->x + w, c->y + h, 0, 0, 1, 1);
         glDeleteTextures(1, &name);
+        gls.tex = 0;
         return;
     }
     if (c->source < 0) return;
@@ -1251,7 +1364,7 @@ static void copy(const DhdrCommand *c)
     float sw = from->w, sh = from->h;
     if (c->source == c->target) { name = spare_copy(from); sw = spare_w; sh = spare_h; }
     aim(c->target, -1);
-    glBindTexture(GL_TEXTURE_2D, name ? name : from->texture);
+    bind_tex(name ? name : from->texture);
     sampler(1, 1, 0);
     copy_quad(c->x, c->y, c->x + w, c->y + h, c->sx / sw, c->sy / sh, (c->sx + w) / sw, (c->sy + h) / sh);
 }
@@ -1268,7 +1381,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     ring_now = (ring_now + 1) % RINGS;
     ring_at = ring_index_at = 0;
     bound_target = bound_depth = -2;
-    glUseProgram(program);
+    gl_state_reset();
     raw_upload(p, indices, index_count);
     const char *pattern = getenv("DHD_VITA_PATTERN");
     for (uint32_t i = 0; i < p->command_count && !(pattern && *pattern == '2'); i++) {
@@ -1279,7 +1392,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     }
     if (p->movie_on) {
         if (!n->movie) glGenTextures(1, &n->movie);
-        glBindTexture(GL_TEXTURE_2D, n->movie);
+        bind_tex(n->movie);
         upload(p->movie, p->movie_width, p->movie_height);
         sampler(1, 1, 1);
         n->movie_w = p->movie_width; n->movie_h = p->movie_height;
@@ -1356,27 +1469,28 @@ int dhdr_native_present(DhdrNative *n, DhdrSurface *s, const DhdrPresentRect *r)
     if (n->display == -1) return 0;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     bound_target = bound_depth = -2;
+    gl_state_reset();
     project(SCREEN_W, SCREEN_H, 1);
     fill(SCREEN_W, SCREEN_H, getenv("DHD_VITA_PATTERN") ? 0.3f : 0, 1, 0);
     float x = r->rect[0], y = r->rect[1], w = r->rect[2], h = r->rect[3], u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-    if (n->display == -3) glBindTexture(GL_TEXTURE_2D, n->movie);
+    if (n->display == -3) bind_tex(n->movie);
     else {
         if (n->display < 0 || !n->surface[n->display].texture || n->surface[n->display].depth) return 1;
         const Surface *from = &n->surface[n->display];
         const uint32_t *d = n->shown;   /* native.wgsl native_scanout: origin 3, 4; size 5, 6; row shift 7 */
         u0 = (float)d[3] / from->w; v0 = (float)d[4] / from->h;
         u1 = u0 + (float)d[5] / from->w; v1 = v0 + (float)(d[6] >> d[7]) / from->h;
-        glBindTexture(GL_TEXTURE_2D, from->texture);
+        bind_tex(from->texture);
         sampler(1, 1, 1);
     }
     copy_quad(x, y, x + w, y + h, u0, v0, u1, v1);
     if (getenv("DHD_VITA_PATTERN")) {   /* PATTERN: each surface small along the top, and white, over grey */
         for (int i = 0; i < SURFACES; i++)
             if (n->surface[i].texture && !n->surface[i].depth) {
-                glBindTexture(GL_TEXTURE_2D, n->surface[i].texture);
+                bind_tex(n->surface[i].texture);
                 copy_quad(10 + i * 110, 10, 110 + i * 110, 90, 0, 0, 1, 1);
             }
-        glBindTexture(GL_TEXTURE_2D, white);
+        bind_tex(white);
         copy_quad(10, 500, 110, 540, 0, 0, 1, 1);
     }
     return 1;

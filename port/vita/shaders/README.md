@@ -1,7 +1,7 @@
 # The Vita renderer's shaders
 
 The `.cg` files are the sources (`scene_*`: vertices worked out on the CPU; `mesh_*`: the meshes', worked out by
-the GPU; `skin_v`: the riders' and bikes', with their bones and light), the `.gxp` files what the package carries, so the
+the GPU, with `mesh_opaque_f` for opaque draws without `discard`; `skin_v`: the riders' and bikes', with their bones and light), the `.gxp` files what the package carries, so the
 game needs no `libshacccg.suprx` on the console (finding 299). To make them again after a change: put the `.cg`
 files in Vita3K's `ux0:data/downhill`, a `libshacccg.suprx` of your own in its `ur0:data`, run the game with
 `DHD_VITA_COMPILE=1`, and copy the `.gxp` files it writes beside them back here.
