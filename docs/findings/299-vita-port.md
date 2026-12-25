@@ -444,6 +444,10 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   times f and adds the fog's part under the same alpha in a further pass (`fog_blended`). Lighter in Vita3K; the
   console has to confirm it, and logs a `vita cloud:` line for a big dense one.
 - Jagged edges: vitaGL gives its frame buffers the display's multisampling, so `DHD_VITA_MSAA` (2 unless said) smooths them.
+- Tiny far objects: `host_vu0_run` calls a scene node outside when its sphere is under `DHD_VITA_TINY` pixels of radius
+  (6; `leave_out_tiny`), so no thread sees its geometry. In Vita3K, the same race: 6 saves 2 % of the draws and 1 % of
+  the geometry words, 16 saves 9 % and 6 % but seems to lose far riders. Most of the picture is big things: two thirds of the
+  nodes in view are over 50 pixels. Not timed on the console yet.
 - One console session froze in a race: the render thread stopped first, inside a draw, then all but the game thread
   slept. Cause unknown.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.

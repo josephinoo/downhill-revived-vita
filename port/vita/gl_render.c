@@ -215,6 +215,10 @@ static void timing(void)
                    (vita_block_counts[3] - blocks[3]) / pictures, (vita_block_counts[2] - blocks[2]) / pictures, vita_block_counts[4], vita_block_counts[5],
                    (vita_block_counts[6] - blocks[6]) / pictures, vita_block_counts[7]);
     memcpy(blocks, vita_block_counts, sizeof blocks);
+    extern unsigned vita_nodes[2];
+    static unsigned nodes[2];
+    if (since) say("vita nodes: %u a picture in view, %u of them left out as tiny", (vita_nodes[0] - nodes[0]) / pictures, (vita_nodes[1] - nodes[1]) / pictures);
+    memcpy(nodes, vita_nodes, sizeof nodes);
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     since = now;

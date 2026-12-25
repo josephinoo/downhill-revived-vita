@@ -30,6 +30,20 @@
 extern void (*ps2_vu1_regs_sync)(void);
 extern ps2_cpu *ps2_vu1_regs;
 
+/* Program 0 is the scene walk's test of a node's sphere against the view (func_0021B8A8 alone starts it; VI2: outside).
+   A sphere of a few pixels is called outside too, which spares every thread its geometry. DHD_VITA_TINY: its radius in
+   pixels of the 960 x 544 screen, 0 leaves nothing out. From about 16 on far riders go too. */
+unsigned vita_nodes[2];   /* in view, left out */
+static void leave_out_tiny(ps2_cpu *cpu)
+{
+    static float limit = -1;
+    if (limit < 0) { const char *v = getenv("DHD_VITA_TINY"); limit = (v ? (float)atof(v) : 6) / 830; }
+    if (cpu->vi[2]) return;
+    const float radius = cpu->vf[5].f[3], depth = -cpu->vf[29].f[2];
+    vita_nodes[0]++;
+    if (radius > 0 && radius < limit * depth) { cpu->vi[2] = 1; vita_nodes[1]++; }
+}
+
 int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
 {
     static uint32_t seen = ~0u, last_at;
@@ -55,6 +69,7 @@ int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
     cpu->vu0_code = cached_code;
     cpu->vu0_mem = cached_mem;
     const int failed = vu0n_run(cpu, addr);
+    if (!addr && !failed) leave_out_tiny(cpu);
     cpu->vu0_code = code; cpu->vu0_mem = memory;
     return failed;
 }
