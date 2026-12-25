@@ -55,6 +55,15 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - [x] 2026-12-25: a race on the console runs at about 12 fps (7.8 to 12.9; 500 and 222 MHz, the profiler on), from 6.6
   to 9.4 before the kept geometry was given to any loop. A picture's CPU time: game thread 62 to 71 ms, VU 59 to 71, GS
   25 to 37, renderer 17 to 24, sound 25 to 35. 30 fps needs every thread under 33.
+- [x] 2026-12-25: four optimization rounds (exporting uniquely-owned `static` core functions to ARM, opaque discard-free
+  fragment shader + GL state/uniform/skin caching, 200-sample local-stack sound mixing + inlined voice/ADSR/stream
+  helpers, 80 MiB Vita texture budget, `-Os` cold ARM units, `-O2` `vu0_native.c`, `!noalias` separating `ps2` from
+  guest RAM in `recomp/`, and PC-profiled Round 4 fixes across `mesh_blocks.inc`, `mesh_static.inc`, `vu1_mesh.inc`,
+  `unpack_neon.inc`, `vif.c`, `graphics_queue.c`/`gs_queue.inc`, `ps2asm.c`, `recomp.h`). Measured on retail PS Vita
+  through Round 3 at stock 444 MHz: **13.4-15.2 fps** (30 s race windows; 14.9-15.4 fps steady in finish section),
+  `game` 66-77 ms (41-43 ms finish), `vu` 55-67 ms, `gs` 26-39 ms, `gl draw` 15-23 ms, `sound` 32-45 ms (14.6-17.8 ms
+  quiet), GL memory steady at 120-125 of 155 MiB (0 `[VMEM-bound]`, `error 0`, `0 changed, 0 wrong`); Round 4 timed in
+  Vita3K and ready for retail Vita measurement.
 - [ ] Page conversions and alpha uploads of the native renderer are not drawn; colours differ in places.
 - [ ] A race in Vita3K, then on the console with times per thread; GO or NO-GO for 30 FPS.
 
@@ -158,6 +167,88 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - The game and the VU thread, the two longest, have a core each to themselves; GS and sound share the other two with the
   renderer. Read for this: celosia (Shadow of the Colossus recompiled for the Vita, GPL-3, no code taken), which found
   its main thread waiting for memory 42 % of the time, prefetches by hand and moves whole subsystems to idle cores.
+- Uniquely owned `static` functions in `dhd.map` are now exported by `arm_pass.cpp` as `w2c_core_*` when their signature
+  matches (`build_arm.py`, `test_arm_pass.py`). Previously `sound_tick` stayed in wasm2c because `sound_tick_job` was
+  static, so `render`, `reverb_sample`, `sound_tick_now`, `handler_*`, `duckers_tick` and `reschedule` all ran in
+  wasm2c (ranks 0 and 4 of `hot_functions.txt`) while their ARM+NEON copies were dead-stripped; moving them to native ARM
+  cut sound time in Vita3K from 1.4-5.2 ms to 0.5-0.7 ms a picture.
+- `mesh_blocks.inc` no longer rejects `0040`/`1510` blocks when `m[180]` was unpacked in a preceding transfer (checking
+  `m[180]` on replay instead; verified with `DHD_VITA_BLOCKS=2`: 0 changed, 0 wrong), and `0030`/`0050` GIF packet kicks
+  below `BLOCK_LOW` no longer force `blocks_settle()` or clear `mesh_posed`. Leftover `dbg_on()` logging in
+  `mesh_static.inc` was removed.
+- The GS thread (`port/gs/native_core.inc`) skips `native_state()`/`native_texture()` in `native_mesh()` when GS
+  registers did not change across consecutive meshes, uses a same-field 64-entry direct-mapped texture memo when GS
+  memory and CLUT are unchanged, and widens static mesh indices with NEON on Vita.
+- `gl_render.c` gates per-draw `sceKernelGetProcessTimeWide()` calls behind `DHD_VITA_GL_TIMERS=1`, caches GL program,
+  projection, pipeline state, textures, VBO/EBO/attributes, mesh uniforms and `GsMeshSkin` bone uploads across draws,
+  skips `program` uniform uploads on GPU mesh draws, and uses a `discard`-free opaque fragment shader
+  (`shaders/mesh_opaque_f.cg` -> `.gxp`, 364 bytes) when alpha test is off so PowerVR SGX543 keeps TBDR HSR/early-Z.
+- Timed on a retail PS Vita at 444 MHz (`DHD_FPS=30`, `DHD_VITA_ZLOAD=0`, `DHD_SCALE=1.5`, `DHD_VITA_PROF=1`):
+  race ran 3,480 pictures / 1.28M draws with `error 0` and `0 changed, 0 wrong` at 10.1-14.7 fps (30 s average 13.9 fps;
+  previous baseline at 500 MHz was 7.2-9.4 fps): `game` 64-93 ms, `vu` 49-76 ms, `gs` 27-62 ms, `gl draw` 15.6-19.3 ms
+  (down from 26-32 ms), `sound` 34-72 ms, VIF1 blocks replaying ~80 % of words (168k-255k of 210k-322k).
+- Profiling that run (`prof.bin`, 126k samples/thread in race) showed four main remaining costs, now addressed:
+  1. `sound` (`w2c_core_render` 36.9 %, `reverb_sample` 5.9 %, `snd_adsr_tick` 4.9 %, `__udivmoddi4` 0.9 %): `render()`
+     now mixes in 200-sample grain blocks (`mix_block` + `reverb_block`) keeping each active voice/stream and reverb FIR
+     ring on the local stack (`own()` in `arm_pass.cpp`, avoiding per-sample `vita_pages` lookups and 64-bit modulo) and
+     inlines `adsr_tick()` (verified bit-exact by `port/hle/test_sound.c`).
+  2. `game` VU0 (`vu0n_run` 5.6 %, `vu0c_run` 2.2 %, `host_vu0_run` / `vita_guest_address` 1.5 %): split `capture()` so
+     `vu0n_run`'s stack frame drops from 3,544 bytes, cached the host pointer for `0x11000000` (`vu0_is_game_code`) and
+     `host_vu0_run`'s `GUEST()` pointers, and checked `fpscr` inline on ARMv7.
+  3. `vu` (`vif_words` 10.4 %, `block_hash` 4.1 %): removed `k % wl` / `k / wl` software divisions from `block_unpack()`
+     with a word-mask fast path for contiguous unmasked unpacks, and replaced 32-bit NEON multiplies in `block_hash()`'s
+     loop with 1-cycle add/xor/shift mixing.
+  4. GL memory hit 154 of 155 MiB (`[VMEM-bound]`) with `DHD_NATIVE_TEXTURE_MB=128`; lowered the Vita default in
+     `port/vita/rust_vita.c` to 80 MiB so LRU trimming keeps ~20 MiB of GL headroom without thrashing.
+  5. Cold ARM units in `build_arm.py` now compile at `-Os` (keeping `-O2` for `port/` and units containing functions in
+     `hot_functions.txt`, an idea from JSRF-Vita `M16-D13`, no code taken), shrinking `game.vpk` from 7.62 MiB to
+     7.2 MiB to reduce Cortex-A9 32 KiB I-cache pressure.
+- A second retail PS Vita run (`DHD_NATIVE_TEXTURE_MB=80`, 3,000 pictures / 1.06M draws, `error 0`, `0 changed, 0 wrong`)
+  kept GL memory at 123-125 of 155 MiB (zero `[VMEM-bound]`, `heap` 108 MiB, `low1%` 3.1 -> 4.4 fps, max frame
+  353.7 -> 233.8 ms, `game` `(system)` 31.7 -> 14.3 %, `reverb_sample` and `__udivmoddi4` gone from `prof.bin`).
+  Its profile exposed three more targets, now fixed:
+  1. `voice_interpolated` (17.8 %), `adsr_tick` (4.2 %) and `stream_interpolated_at` (3.4 %) were exported as
+     non-inlined `w2c_core_*` calls before `dhd-arm`, forcing `vita_pages` lookups on local stack `lv`/`ls`; marked
+     `always_inline` (`SND_INLINE`, along with `gaussian_sample`) so `always-inline` folds them into `w2c_core_render`
+     before `dhd-arm`.
+  2. `port/vita/vu0_native.c` (`vu0n_run` 7.8 %, `vu0c_run` 2.9 %, `vu0c_08D0` 1.7 %) has no VU1 AOT blocks yet was
+     compiled at `-O1` beside `vu0_interp.c`; switched `vu0_native.c` to `-O2` in `build_vita.py`.
+  3. Recompiled MIPS functions (`rc_func_0021B8A8` 8.8 %, `rc_func_00213C08` 4.8 %, `rc_func_0021CC44` 2.4 %,
+     `rc_func_002628A0` 1.5 %, `rc_func_00213658` 1.1 % = 18.6 % of `game`) flushed `ps2.gpr[]`/`ps2.fpr[]` before
+     every guest load/store due to `volatile` in `rc_store32`/`rc_store64` and `ps2`/RAM aliasing; dropped `volatile`
+     on plain RAM stores under `PS2_VITA_ARM` (`recomp.h`) and tagged `ps2` vs guest RAM accesses with disjoint
+     `!alias.scope`/`!noalias` metadata in `recomp/` units (`arm_pass.cpp`, tested in `test_arm_pass.py`; idea from
+     JSRF-Vita `M16-D9`, no code taken). Also kept natural alignment on `alloca` stack accesses in `port/`.
+- A third retail PS Vita run at 444 MHz (3,420 pictures / 1.31M draws, `error 0`, `0 without room`, `0 changed, 0 wrong`)
+  reached 13.4-15.2 fps (30 s windows; 14.9-15.4 fps steady in the quieter finish section where `game` dropped to
+  41-43 ms and `sound` to 14.6-17.8 ms; during active riding `game` dropped to 66-77 ms and `vu` held 55-67 ms at
+  95-99 % Core 1; `voice_interpolated`/`adsr_tick`/`stream_interpolated_at` vanished from `prof.bin` and `vu0n_run`
+  dropped 7.8 -> 6.3 %). PC-level profiling of `prof.bin` against `game.elf` exposed seven exact instruction hotspots,
+  now fixed:
+  1. `block_feed` (7.2 % of `vu`): 35.5 % of the function was two scalar 32-word bitset loops (`owed[i].need &= ~written`,
+     `owed_any |= written`) plus `memcmp` on 8-byte hashes; vectorized both loops with 128-bit NEON, inlined hash and
+     `block_same()` comparisons, replaced `block_apart()`'s bit-by-bit scan with word masks, and used an advancing pointer
+     in `block_hash()`.
+  2. `mesh_static_draw` (3.8 % of `vu`): 49.4 % was Cortex-A9 VFP/NEON pipeline flush stalls inside `mesh_static_seen()`;
+     rewrote `mesh_static_seen()` in pure unrolled NEON and cached `vita_static_vertices != 0` in `mesh_static_send()`
+     to drop a per-batch acquire barrier.
+  3. `run_micro` (7.1 % of `vu`): 13.1 % was `mesh_before()`'s 12-iteration linear scan of `mesh_programs[]` (now an O(1)
+     `switch`), 5.1 % was `mesh_enabled()`'s acquire barrier on `gs_mesh_setting` (now relaxed), and `mesh_before()` no
+     longer calls `host_fp_csr()` on ARM where `set_mode` is constant 0.
+  4. `vif_words` (12.9 %) + `unpack_stream` (2.9 %): fast-skipped VIF `NOP` (`0x00000000`) words before `command()`,
+     replaced per-word `MPG` compare + 64-bit version increment (5.1 % of `vif_words`) with `memcmp`/`memcpy` + single
+     increment, extended `unpack_neon()` to `V2-16` masked with `row`/`col[0]` fills (32.8 % of `unpack_stream`),
+     `S-32`, `V2-16` unmasked and `V4-16` (verified across 400k ASan/UBSan trials in `test_unpack.c`), and throttled
+     `V4-32`/`V3-32` prefetches to every 4 vectors.
+  5. `graphics_queue.c` + `gs_queue.inc` (`feed_words` 3.1 % of `game`, `graphics_gif_feed` 2.9 % + `consume` 1.7 % of
+     `vu`, `gs_consume` 2.4 % of `gs`): replaced `atomic_exchange` (`ldrex`/`strex` monitor contention, 38 % of
+     `feed_words`) with `memory_order_release` store + `memory_order_seq_cst` fence (`publish`), used `relaxed` loads for
+     single-writer self-reads and `wake()`'s fast path after `publish()`, and cached `cached_consumed` in `feed_words()`.
+  6. `vcallms` (`ps2asm.c`, 2.7 % of `game` across `vcallms`/`ps2_vu0_run`/`host_vu0_run`): under `PS2_VITA_ARM`, when no
+     registered test hook exists, `vcallms()` calls `host_vu0_run` directly without the redundant `host_fp_csr()` +
+     `ps2_vu0_run` hop.
+  7. Unaligned MIPS loads (`recomp.h`, ~10 % of `rc_func_00213C08`): inlined `ps2_ldl`/`ps2_ldr`/`ps2_lwl`/`ps2_lwr` under
+     `PS2_VITA_ARM` so recompiled units avoid out-of-line calls and preserve `!noalias` DSE across them.
 
 ## Surprises
 
@@ -214,6 +305,20 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   smaller, the program 1 MB. In a race the game thread's samples were on 693 pages of 4 KiB spread over 16 MB;
   `port/vita/hot_functions.txt` (the console's own profile) now puts the busy functions side by side, an idea from
   NFSCVita (GPL-3, no code taken). Runs in Vita3K; its gain on the console is not measured yet.
+- Build pipeline pitfall for future work: whenever any wasm-core unit changes (`port/hle/sound.c`, `port/runtime/*`),
+  rebuilding the Vita VPK requires all three steps in order: `port/tools/build_wasm.py`, then
+  `port/tools/build_host64.py --target macos-arm64 --out build/host64-macos --num-outputs 8` (omitting `--num-outputs 8`
+  skips chunk regeneration and leaves stale `chunks/core_memory.c`, crashing at boot on `stderr` address mismatch), and
+  then `bash build/vita/build.sh`.
+- Cortex-A9 alignment rule: real Vita hardware traps on unaligned `:128` NEON loads/stores even when Vita3K accepts
+  them. After changing `arm_pass.cpp` or `port/` units compiled to ARM, disassemble the changed `build/vita/arm/*.o`
+  and verify every `:128` instruction accesses only 16-byte-realigned stack (`bfc r4, #0, #4`), PC-relative `.rodata`
+  constants, or 16-byte-aligned `.data.own` globals — never guest RAM.
+- Remaining targets for future rounds (from Round 3 retail `prof.bin`, before Round 4 measurements): on `vu`
+  (Core 1, 95-99 %), `vif_words`, `block_hash`, `native_particles_2e48` (3.8 %), `native_setup_1ae0` (2.8 %),
+  `native_particles_0e10` (1.9 %), and `ps2_vu1_run` / remaining AOT blocks; on `game` (Core 0, 98-99 % in active
+  riding), `rc_func_0021B8A8` (8.7 %), `vu0n_run` (6.3 %), `rc_func_00213C08` (4.5 %), `vu0c_run` (2.8 %), and
+  `rc_func_0021CC44` (2.5 %); plus regenerating `port/vita/hot_functions.txt` from a post-Round-4 retail `prof.bin`.
 
 ## Result
 
