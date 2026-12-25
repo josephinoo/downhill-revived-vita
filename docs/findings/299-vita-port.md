@@ -443,7 +443,10 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - Dark clouds beside the rider: fog was left out of everything blended that is no mesh. `draw()` now draws the colour
   times f and adds the fog's part under the same alpha in a further pass (`fog_blended`). Lighter in Vita3K; the
   console has to confirm it, and logs a `vita cloud:` line for a big dense one.
-- Jagged edges: vitaGL gives its frame buffers the display's multisampling, so `DHD_VITA_MSAA` (2 unless said) smooths them.
+- Jagged edges: 2x multisampling (`DHD_VITA_MSAA`, commit dcc80686) is gone again. On the console the same menus fell from 30
+  to 21 fps (`gl draw` 3 to 28 ms, graphics memory 105 to 133 MiB). In a race the memory was full (150 of 153 MiB) and
+  pictures took over a second each: 2.3 fps. In that run the game thread took 36 ms in the windows before the
+  stalls; 44 to 65 ms in the previous run's (another part of the track, so no clean comparison).
 - Tiny far objects: `host_vu0_run` calls a scene node outside when its sphere is under `DHD_VITA_TINY` pixels of radius
   (6; `leave_out_tiny`), so no thread sees its geometry. In Vita3K, the same race: 6 saves 2 % of the draws and 1 % of
   the geometry words, 16 saves 9 % and 6 % but seems to lose far riders. Most of the picture is big things: two thirds of the
