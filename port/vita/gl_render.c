@@ -1339,11 +1339,24 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (gl_timers && !gpu) spent[3] += gathered - gathering;
     if (!count && !gpu) return;
     if (gpu) counts.gpu++;
+    if (flags & F_FOG && c->texture_surface >= 0 && !gpu) {   /* a big dense cloud, now and then: a dark one was seen on the console only */
+        static uint32_t said_at;
+        const uint16_t *t = &ring_indices[ring_now][index_first];
+        const DhdrVertex *a = &verts[t[0]], *b = &verts[t[1]], *d = &verts[t[2]];
+        const float wide = fmaxf(a->x, fmaxf(b->x, d->x)) - fminf(a->x, fminf(b->x, d->x));
+        if (wide > 60 && a->rgba >> 24 >= 0x30 && counts.draws - said_at > 20000) {
+            said_at = counts.draws;
+            say("vita cloud: %.0f wide at %.0f %.0f, %u vertices of surface %d, rgba %08x, fog %.2f, blend %x, Z %x at %.0f", wide, a->x, a->y,
+                (unsigned)count, c->texture_surface, (unsigned)a->rgba, a->fog, (unsigned)key, (unsigned)c->depth_key, a->z);
+        }
+    }
 
     /* the vertices, in GS units over the shader's (dhd_render.h DhdrVertex; native.wgsl combine) */
     float unit = by_alpha || flags & F_PREMULTIPLIED ? 128 : 255;
     int alpha_apart = unit == 128 && mask & 8;   /* a colour blended on As leaves with alpha As / 128; the target keeps As / 255 */
     uint32_t extra = flags & F_FOG && !(flags & F_MESH) ? count : 0;
+    /* As * (C * f + Cf * (1 - f)): the first pass draws C * f, the further one adds the fog's part */
+    const int fog_blended = extra && key & 1 && op == 1 && src == D3D_SA && !fixed && !(flags & (F_AS_COLOUR | F_PREMULTIPLIED));
     Corner *corners = count ? room(count + extra + (alpha_apart ? count : 0)) : NULL, *apart = corners ? corners + count + extra : NULL;
     if (count && !corners) return;
     ring_index_at += triangles;
@@ -1438,7 +1451,10 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
             least_fog = vminq_f32(least_fog, fog);
             vst1q_f32(&f->x, place);
             vst1_f32(&f->u, uv);
-            vst1q_f32(&f->r, vsetq_lane_f32(vgetq_lane_f32(vsubq_f32(one, fog), 0), fog_colour, 3));
+            if (fog_blended) {
+                vst1q_f32(&o->r, vsetq_lane_f32(vgetq_lane_f32(colour, 3), vmulq_f32(colour, fog), 3));
+                vst1q_f32(&f->r, vsetq_lane_f32(vgetq_lane_f32(colour, 3), vmulq_f32(fog_colour, vsubq_f32(one, fog)), 3));
+            } else vst1q_f32(&f->r, vsetq_lane_f32(vgetq_lane_f32(vsubq_f32(one, fog), 0), fog_colour, 3));
         }
     }
     if (extra) fogged = 1 - vgetq_lane_f32(least_fog, 0);
@@ -1482,6 +1498,13 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         set_blend(1, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         set_color_mask(mask & 7);
         draw_corners(corners + count, index_first, triangles);
+    }
+    if (fog_blended && fogged > 1 / 255.0f && mask & 7) {
+        glUniform1f(u_env, 2);
+        set_blend(1, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE);
+        set_color_mask(mask & 7);
+        draw_corners(corners + count, index_first, triangles);
+        glUniform1f(u_env, 0);
     }
     if (alpha_apart) {
         set_blend(0, 0, 0, 0);

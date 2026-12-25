@@ -438,6 +438,12 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   eight times is no longer copied into the ring; the VU thread hashes the game's own memory. One that changed since is
   left out of that picture and copied from then on (0 to 1 in a 30 s race in Vita3K). More than half of a race's
   geometry words. `DHD_VITA_BY_ADDRESS=0` turns it off.
+- That package on the console: 18.2 to 23.2 fps in 30 s race windows, game thread 39 to 48 ms of CPU a picture (45 to 53
+  before, on other parts of the track: not the same route). All four cores are 73 to 100 % busy.
+- Dark clouds beside the rider: fog was left out of everything blended that is no mesh. `draw()` now draws the colour
+  times f and adds the fog's part under the same alpha in a further pass (`fog_blended`). Lighter in Vita3K; the
+  console has to confirm it, and logs a `vita cloud:` line for a big dense one.
+- Jagged edges: vitaGL gives its frame buffers the display's multisampling, so `DHD_VITA_MSAA` (2 unless said) smooths them.
 - One console session froze in a race: the render thread stopped first, inside a draw, then all but the game thread
   slept. Cause unknown.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.

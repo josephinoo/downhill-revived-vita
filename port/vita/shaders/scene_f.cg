@@ -1,4 +1,4 @@
-/* Texture times colour (texEnv 0), the texture alone (4) or its green as the alpha (8), the alpha test and linear fog. alphaOp: 0 GEQUAL,
+/* Texture times colour (texEnv 0), the colour under both alphas (2), the texture alone (4) or its green as the alpha (8), the alpha test and linear fog. alphaOp: 0 GEQUAL,
    1 GREATER, 2 NOTEQUAL, 3 EQUAL, 4 LEQUAL, 5 LESS, 6 NEVER, 7 ALWAYS (vitaGL's numbers). */
 float4 main(float2 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD2, float4 coords : WPOS, uniform sampler2D tex,
             uniform float alphaCut, uniform float alphaOp, uniform float texEnv, uniform float fog_mode,
@@ -7,6 +7,7 @@ float4 main(float2 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD2, float4 coor
     float4 c = tex2D(tex, vTexcoord);
     if (texEnv < 0.5f) c *= vColor;
     else if (texEnv > 6.f) c.a = c.g;
+    else if (texEnv < 3.f) c = float4(vColor.rgb, c.a * vColor.a);
     if (alphaOp < 6.5f) {
         if (alphaOp < 0.5f) { if (c.a < alphaCut) discard; }
         else if (alphaOp < 1.5f) { if (c.a <= alphaCut) discard; }
