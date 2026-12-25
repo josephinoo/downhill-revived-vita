@@ -42,11 +42,13 @@ struct DhdrTexture { int references, indexed; uint32_t w, h; View *views; uint32
 typedef struct Surface { GLuint texture, frame, colour; uint32_t w, h, scale, depth; } Surface;   /* colour: what a Z surface's frame draws into */
 struct DhdrNative { Surface surface[SURFACES]; int display; uint32_t shown[12]; GLuint movie; uint32_t movie_w, movie_h; };
 struct DhdrSurface { int unused; };
-typedef struct Corner { float x, y, z, w, u, v, r, g, b, a; } Corner;
+typedef struct Corner { float x, y, z, w, u, v, f, r, g, b, a; } Corner;
 
 static GLuint program, white, spare_name, spare_frame;
 static uint32_t spare_w, spare_h;
-static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog, u_fog_colour, u_fog_near, u_fog_far;
+static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog_colour;
+static float scene_fog_colour[4];
+static int scene_fog_valid;
 /* The meshes' own programs (shaders/mesh_*.cg; skin_v.cg for a posed or lit object; mesh_opaque_f.cg without
    discard so SGX543 keeps TBDR HSR) and their cached uniforms. */
 struct MeshShader {
@@ -79,7 +81,7 @@ static void gl_state_reset(void)
     gls.attrib_high = -1;
     gls.depth_test = gls.depth_mask = gls.blend = gls.color_mask = gls.cull = -1;
     gls.depth_func = gls.blend_op = gls.blend_src = gls.blend_dst = 0;
-    mesh.valid = mesh_opaque.valid = skin.valid = skin_opaque.valid = 0;
+    mesh.valid = mesh_opaque.valid = skin.valid = skin_opaque.valid = scene_fog_valid = 0;
     mesh.last_skin = mesh_opaque.last_skin = skin.last_skin = skin_opaque.last_skin = NULL;
 }
 static void use_program(GLuint p)
@@ -187,11 +189,14 @@ static void timing(void)
             (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20), mhz[0], mhz[1], mhz[2], mhz[3]);
     extern uint32_t vita_sound_us;
     extern int vita_idle(uint64_t us[4]);
+    extern int vita_thread_cpu(uint64_t us[5], int cpu[5]);
     static uint32_t sounded;
-    static uint64_t idled[4];
+    static uint64_t idled[4], ran[5];
     const uint32_t sound = __atomic_load_n(&vita_sound_us, __ATOMIC_RELAXED);
-    uint64_t idle[4] = {0};
+    uint64_t idle[4] = {0}, run[5] = {0};
+    int cpu[5] = {-1, -1, -1, -1, -1};
     const int known = vita_idle(idle) && memcmp(idle, idled, sizeof idle);   /* Vita3K's never move */
+    const int cpu_known = vita_thread_cpu(run, cpu) && memcmp(run, ran, sizeof run);
     if (since) {
         double load[4], t[6] = {wall / pictures};
         for (int i = 0; i < 4; i++) load[i] = known ? fmax(0, 100 - (idle[i] - idled[i]) / 10.0 / wall) : -1;
@@ -199,9 +204,15 @@ static void timing(void)
         t[5] = (spent[2] - before[2]) / 1e3 / pictures;
         t[4] = (spent[0] - before[0]) / 1e3 / pictures;
         limit(t, (sound - sounded) / 1e3 / pictures, load, (unsigned)(vglMemFree(VGL_MEM_ALL) >> 20), (unsigned)(mallinfo().uordblks >> 20));
+        if (cpu_known)
+            say("vita cpu: ms a picture: game %.1f (c%d), vu %.1f (c%d), gs %.1f (c%d), native %.1f (c%d), sound %.1f (c%d)",
+                (run[0] - ran[0]) / 1e3 / pictures, cpu[0], (run[1] - ran[1]) / 1e3 / pictures, cpu[1],
+                (run[2] - ran[2]) / 1e3 / pictures, cpu[2], (run[3] - ran[3]) / 1e3 / pictures, cpu[3],
+                (run[4] - ran[4]) / 1e3 / pictures, cpu[4]);
     }
     sounded = sound;
     memcpy(idled, idle, sizeof idled);
+    memcpy(ran, run, sizeof ran);
     extern unsigned vita_static_counts[7];
     static unsigned sent[7];
     if (since) say("vita static: %u batches a picture sent, %u of them unseen; %u kept, emptied %u times; %u riders' passes a picture, %u pools kept, %u given up",
@@ -354,10 +365,11 @@ static void make_program(void)
     at_colour = glGetAttribLocation(program, "color");
     u_wvp = glGetUniformLocation(program, "wvp"); u_texmat = glGetUniformLocation(program, "texmat");
     u_cut = glGetUniformLocation(program, "alphaCut"); u_test = glGetUniformLocation(program, "alphaOp");
-    u_env = glGetUniformLocation(program, "texEnv"); u_fog = glGetUniformLocation(program, "fog_mode");
+    u_env = glGetUniformLocation(program, "texEnv");
     u_fog_colour = glGetUniformLocation(program, "fogColor");
-    u_fog_near = glGetUniformLocation(program, "fog_near"); u_fog_far = glGetUniformLocation(program, "fog_far");
-    glUniform1f(u_fog, 3); glUniform1i(glGetUniformLocation(program, "tex"), 0);
+    static const float zero_fog[4] = {0, 0, 0, 1};
+    glUniform4fv(u_fog_colour, 1, zero_fog);
+    glUniform1i(glGetUniformLocation(program, "tex"), 0);
     glEnableVertexAttribArray(at_position); glEnableVertexAttribArray(at_uv); glEnableVertexAttribArray(at_colour);
     gl_state_reset();
     gls.program = program;
@@ -377,8 +389,8 @@ static void test_draw(void)
 {
     test_texture = blank(TEST_SIZE, TEST_SIZE); test_frame = frame_of(test_texture, TEST_SIZE, TEST_SIZE, 0);
     const float x = TEST_SIZE / 2 * 2, y = TEST_SIZE * 2;
-    const Corner q[6] = {{0, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {x, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {0, y, 0, 2, 0, 0, 1, 1, 1, 1},
-                         {x, 0, 0, 2, 0, 0, 1, 1, 1, 1}, {x, y, 0, 2, 0, 0, 1, 1, 1, 1}, {0, y, 0, 2, 0, 0, 1, 1, 1, 1}};
+    const Corner q[6] = {{0, 0, 0, 2, 0, 0, 1, 1, 1, 1, 1}, {x, 0, 0, 2, 0, 0, 1, 1, 1, 1, 1}, {0, y, 0, 2, 0, 0, 1, 1, 1, 1, 1},
+                         {x, 0, 0, 2, 0, 0, 1, 1, 1, 1, 1}, {x, y, 0, 2, 0, 0, 1, 1, 1, 1, 1}, {0, y, 0, 2, 0, 0, 1, 1, 1, 1, 1}};
     draw_quad(q);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
@@ -648,7 +660,7 @@ static void draw_corners(const Corner *c, uint32_t first, uint32_t count)
     bind_ebo(ring_index[ring_now]);
     gls.attrib_layout = 0;
     glVertexAttribPointer(at_position, 4, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, x));
-    glVertexAttribPointer(at_uv, 2, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, u));
+    glVertexAttribPointer(at_uv, 3, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, u));
     glVertexAttribPointer(at_colour, 4, GL_FLOAT, GL_FALSE, sizeof *c, at + offsetof(Corner, r));
     glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, (const void *)(uintptr_t)(first * 2));
     if (gl_timers) spent[5] += now_us() - began;
@@ -684,8 +696,8 @@ static void texture_matrix(float su, float sv, float tu, float tv)
 /* The bound texture, its part (u0, v0)-(u1, v1) over (x0, y0)-(x1, y1): as it is (env 4), or its green as the alpha (env 8). */
 static void copy_as(float env, int mask, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1)
 {
-    const Corner q[6] = {{x0, y0, 0, 1, u0, v0, 1, 1, 1, 1}, {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1},
-                         {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1}, {x1, y1, 0, 1, u1, v1, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1}};
+    const Corner q[6] = {{x0, y0, 0, 1, u0, v0, 1, 1, 1, 1, 1}, {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1, 1},
+                         {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1, 1}, {x1, y1, 0, 1, u1, v1, 1, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1, 1}};
     texture_matrix(1, 1, 0, 0);
     set_blend(0, 0, 0, 0);
     set_depth(0, 0, 0);
@@ -702,9 +714,9 @@ static void copy_quad(float x0, float y0, float x1, float y1, float u0, float v0
    compiles their shaders on the console, which needs libshacccg.suprx. */
 static void fill(uint32_t w, uint32_t h, float grey, float alpha, int depth)
 {
-    const Corner q[6] = {{0, 0, 0, 1, 0, 0, grey, grey, grey, alpha}, {w, 0, 0, 1, 0, 0, grey, grey, grey, alpha},
-                         {0, h, 0, 1, 0, 0, grey, grey, grey, alpha}, {w, 0, 0, 1, 0, 0, grey, grey, grey, alpha},
-                         {w, h, 0, 1, 0, 0, grey, grey, grey, alpha}, {0, h, 0, 1, 0, 0, grey, grey, grey, alpha}};
+    const Corner q[6] = {{0, 0, 0, 1, 0, 0, 1, grey, grey, grey, alpha}, {w, 0, 0, 1, 0, 0, 1, grey, grey, grey, alpha},
+                         {0, h, 0, 1, 0, 0, 1, grey, grey, grey, alpha}, {w, 0, 0, 1, 0, 0, 1, grey, grey, grey, alpha},
+                         {w, h, 0, 1, 0, 0, 1, grey, grey, grey, alpha}, {0, h, 0, 1, 0, 0, 1, grey, grey, grey, alpha}};
     texture_matrix(1, 1, 0, 0);
     bind_tex(white);
     set_blend(0, 0, 0, 0);
@@ -805,32 +817,14 @@ static void alpha_test(const DhdrNativeConstants *k, float unit)
 
 static float clamp1(float x) { return x > 1 ? 1 : x < 0 ? 0 : x; }
 
-/* A mesh draw's fog, A + B / w (native.wgsl native_mesh_vertex), as the shader's own, which is linear in
-   the depth: so is the mesh's 1 / w. Two of its vertices give the line. */
-static void mesh_fog(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *indices)
+static void scene_fog(const float fog[4])
 {
-    const DhdrNativeConstants *k = &c->constants;
-    float q[2] = {0, 0}, z[2] = {0, 0}, far_z, near_z;
-    for (uint32_t i = 0, step = c->count / 32 + 1; i < c->count; i += step) {
-        const DhdrVertex *v = &p->vertices[indices ? indices[c->first + i] : c->first + i];
-        const float at = 1 / v->s, depth = v->z * at * k->mesh_offset[3];
-        if (!i || at < q[0]) { q[0] = at; z[0] = depth; }
-        if (!i || at > q[1]) { q[1] = at; z[1] = depth; }
+    const float colour[4] = {fog[0] / 255, fog[1] / 255, fog[2] / 255, 1};
+    if (!scene_fog_valid || memcmp(scene_fog_colour, colour, sizeof colour)) {
+        glUniform4fv(u_fog_colour, 1, colour);
+        memcpy(scene_fog_colour, colour, sizeof colour);
+        scene_fog_valid = 1;
     }
-    const float f0 = (k->mesh_fog[0] + k->mesh_fog[1] * q[0]) / 255, f1 = (k->mesh_fog[0] + k->mesh_fog[1] * q[1]) / 255;
-    const float rise = z[1] - z[0] > 1e-7f ? (f1 - f0) / (z[1] - z[0]) : 0;
-    if (fabsf(rise) > 1e-6f) {   /* f = (far - z) / (far - near) */
-        far_z = z[0] - f0 / rise;
-        near_z = far_z + 1 / rise;
-    } else {   /* the same everywhere */
-        const float f = clamp1(f0 < k->mesh_fog[2] / 255 ? f0 : k->mesh_fog[2] / 255);
-        if (f > 0.999f) return;
-        far_z = 1e6f; near_z = far_z - 1e6f / (f > 1e-3f ? f : 1e-3f);
-    }
-    glUniform1f(u_fog, 0);
-    const float colour[4] = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 1};
-    glUniform4fv(u_fog_colour, 1, colour);
-    glUniform1f(u_fog_near, near_z); glUniform1f(u_fog_far, far_z);
 }
 
 /* The GsMeshSkin of a posed or lit object's command, or NULL. */
@@ -1356,16 +1350,14 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     /* the vertices, in GS units over the shader's (dhd_render.h DhdrVertex; native.wgsl combine) */
     float unit = by_alpha || flags & F_PREMULTIPLIED ? 128 : 255;
     int alpha_apart = unit == 128 && mask & 8;   /* a colour blended on As leaves with alpha As / 128; the target keeps As / 255 */
-    uint32_t extra = flags & F_FOG && !(flags & F_MESH) ? count : 0;
-    /* As * (C * f + Cf * (1 - f)): the first pass draws C * f, the further one adds the fog's part */
-    const int fog_blended = extra && key & 1 && op == 1 && src == D3D_SA && !fixed && !(flags & (F_AS_COLOUR | F_PREMULTIPLIED));
-    Corner *corners = count ? room(count + extra + (alpha_apart ? count : 0)) : NULL, *apart = corners ? corners + count + extra : NULL;
+    const int as_colour = (flags & F_AS_COLOUR) != 0;
+    const int fogs = (flags & F_FOG) != 0 && !as_colour;
+    Corner *corners = count ? room(count + (alpha_apart ? count : 0)) : NULL, *apart = corners ? corners + count : NULL;
     if (count && !corners) return;
     ring_index_at += triangles;
     float rgb = textured ? tfx == 1 ? 0 : 1 / 128.0f : 1 / 255.0f;
     float alpha = !tcc ? 1 / unit : flags & F_TEXA ? k->texa_alpha / 128 / unit : 255 / 128.0f / unit;
     float whole = tcc && tfx == 1 ? (flags & F_TEXA ? k->texa_alpha : 255) / unit : 0;   /* the texel's alpha alone */
-    float fogged = 0;
     int perspective = textured, all_q1 = 1;
     for (uint32_t i = 0; i < count; i++) {
         const float qv = verts[i].q;
@@ -1376,12 +1368,9 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     }
     /* a colour is its bytes times by plus add, but for the few forms where all four are its alpha */
     const float set_alpha = fixed ? clamp1(c->blend_fix / 128.0f) : whole;
-    const int as_colour = (flags & F_AS_COLOUR) != 0;
     const float32x4_t by = {rgb, rgb, rgb, set_alpha ? 0 : alpha}, add = {rgb ? 0 : 1, rgb ? 0 : 1, rgb ? 0 : 1, set_alpha};
     const float32x4_t target_alpha = {1, 1, 1, 128 / 255.0f}, one = vdupq_n_f32(1);
-    const float32x4_t fog_colour = {k->fog[0] / 255, k->fog[1] / 255, k->fog[2] / 255, 0};
-    float32x4_t least_fog = one;
-    if (count && !as_colour && !alpha_apart && !extra && (!textured || all_q1)) {
+    if (count && !as_colour && !alpha_apart && (!textured || all_q1)) {
         for (uint32_t i = 0; i < count; i++) {
             const DhdrVertex *v = &verts[i];
             Corner *o = &corners[i];
@@ -1391,9 +1380,10 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
             const float32x4_t colour = vmlaq_f32(add, vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes)))), by);
             vst1q_f32(&o->x, place);
             vst1_f32(&o->u, uv);
+            o->f = fogs ? v->fog : 1.0f;
             vst1q_f32(&o->r, colour);
         }
-    } else if (count && !as_colour && !alpha_apart && !extra && perspective) {
+    } else if (count && !as_colour && !alpha_apart && perspective) {
         uint32_t i = 0;
         for (; i + 4 <= count; i += 4) {
             const float qarr[4] = {verts[i].q, verts[i + 1].q, verts[i + 2].q, verts[i + 3].q};
@@ -1410,6 +1400,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
                 const float32x4_t colour = vmlaq_f32(add, vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes)))), by);
                 vst1q_f32(&o->x, place);
                 vst1_f32(&o->u, uv);
+                o->f = fogs ? v->fog : 1.0f;
                 vst1q_f32(&o->r, colour);
             }
         }
@@ -1423,6 +1414,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
             const float32x4_t colour = vmlaq_f32(add, vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes)))), by);
             vst1q_f32(&o->x, place);
             vst1_f32(&o->u, uv);
+            o->f = fogs ? v->fog : 1.0f;
             vst1q_f32(&o->r, colour);
         }
     } else for (uint32_t i = 0; i < count; i++) {
@@ -1441,25 +1433,15 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         } else colour = vmlaq_f32(add, colour, by);
         vst1q_f32(&o->x, place);
         vst1_f32(&o->u, uv);
+        o->f = fogs ? v->fog : 1.0f;
         vst1q_f32(&o->r, colour);
         if (alpha_apart) {
             vst1q_f32(&apart[i].x, place);
             vst1_f32(&apart[i].u, uv);
+            apart[i].f = 1.0f;
             vst1q_f32(&apart[i].r, vmulq_f32(colour, target_alpha));
         }
-        if (extra) {
-            Corner *f = &corners[count + i];
-            const float32x4_t fog = vld1q_dup_f32(&v->fog);
-            least_fog = vminq_f32(least_fog, fog);
-            vst1q_f32(&f->x, place);
-            vst1_f32(&f->u, uv);
-            if (fog_blended) {
-                vst1q_f32(&o->r, vsetq_lane_f32(vgetq_lane_f32(colour, 3), vmulq_f32(colour, fog), 3));
-                vst1q_f32(&f->r, vsetq_lane_f32(vgetq_lane_f32(colour, 3), vmulq_f32(fog_colour, vsubq_f32(one, fog)), 3));
-            } else vst1q_f32(&f->r, vsetq_lane_f32(vgetq_lane_f32(vsubq_f32(one, fog), 0), fog_colour, 3));
-        }
     }
-    if (extra) fogged = 1 - vgetq_lane_f32(least_fog, 0);
     if (gl_timers && !gpu) spent[4] += now_us() - gathered;
 
     int test = c->depth_key & 3, writes = (c->depth_key & 4) != 0;
@@ -1482,45 +1464,26 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         if (fixed) glUniform1f(u_test, 7);
         else alpha_test(k, unit);
         glUniform1f(u_env, 0);
-        if (flags & F_FOG && flags & F_MESH) mesh_fog(p, c, indices);
+        if (fogs) scene_fog(k->fog);
         draw_corners(corners, index_first, triangles);
-        if (flags & F_FOG && flags & F_MESH) glUniform1f(u_fog, 3);
     }
     counts.draws++;
-    if (!alpha_apart && !(fogged > 1 / 255.0f)) return;
+    if (!alpha_apart) return;
 
-    /* The further passes touch the pixels the first one wrote: those whose Z it left there. */
+    /* The further pass touches the pixels the first one wrote: those whose Z it left there. */
     if (c->depth_key && writes) set_depth(1, GL_EQUAL, 0);
     else set_depth(c->depth_key != 0, compare[test], 0);
-    if (fogged > 1 / 255.0f && mask & 7 && (!(flags & F_ATEST) || writes) && !(key & 1)) {
-        /* Cf * (1 - f) + C * f */
-        use_program(program);
-        bind_tex(white);
-        glUniform1f(u_test, 7);
-        set_blend(1, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        set_color_mask(mask & 7);
-        draw_corners(corners + count, index_first, triangles);
+    set_blend(0, 0, 0, 0);
+    set_color_mask(8);
+    if (gpu) {
+        scale[3] *= 128 / 255.0f; move[3] *= 128 / 255.0f;
+        alpha_values(k, 255, tests);
+        draw_mesh(c, emulated ? raw_base[c - p->commands] : 0, box, uv, scale, move, as_colour, tests);
+        return;
     }
-    if (fog_blended && fogged > 1 / 255.0f && mask & 7) {
-        glUniform1f(u_env, 2);
-        set_blend(1, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE);
-        set_color_mask(mask & 7);
-        draw_corners(corners + count, index_first, triangles);
-        glUniform1f(u_env, 0);
-    }
-    if (alpha_apart) {
-        set_blend(0, 0, 0, 0);
-        set_color_mask(8);
-        if (gpu) {
-            scale[3] *= 128 / 255.0f; move[3] *= 128 / 255.0f;
-            alpha_values(k, 255, tests);
-            draw_mesh(c, emulated ? raw_base[c - p->commands] : 0, box, uv, scale, move, as_colour, tests);
-            return;
-        }
-        use_program(program);
-        alpha_test(k, 255);
-        draw_corners(apart, index_first, triangles);
-    }
+    use_program(program);
+    alpha_test(k, 255);
+    draw_corners(apart, index_first, triangles);
 }
 
 /* A rectangle of a surface into another (or itself), or pixels into one. */

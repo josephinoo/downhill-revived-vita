@@ -202,18 +202,38 @@ int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
    other two with the renderer. Without the CapUnlocker plugin there is no fourth core (the call fails) and the GS
    thread goes wherever there is room. */
 enum { CORE_ANY = 0x70000, CORE_THIRD = 0x40000, CORE_FOURTH = 0x80000 };
+static SceUID watched_threads[5] = {-1, -1, -1, -1, -1};   /* game, vu, gs, native, sound */
 void vita_thread_place(const char *name)
 {
     const int id = sceKernelGetThreadId();
-    const int core = !strcmp(name, "game") ? 0x10000 : !strcmp(name, "vu") ? 0x20000 : !strcmp(name, "native") ? 0x40000 : 0;
+    const int slot = !strcmp(name, "game") ? 0 : !strcmp(name, "vu") ? 1 : !strcmp(name, "gs") ? 2 : !strcmp(name, "native") ? 3 : -1;
+    if (slot >= 0) __atomic_store_n(&watched_threads[slot], id, __ATOMIC_RELAXED);
+    const int core = slot == 0 ? 0x10000 : slot == 1 ? 0x20000 : slot == 3 ? 0x40000 : 0;
     int fourth = 0;
     if (core) sceKernelChangeThreadCpuAffinityMask(id, core);
-    else if (!strcmp(name, "gs")) {
+    else if (slot == 2) {
         fourth = sceKernelChangeThreadCpuAffinityMask(id, CORE_THIRD | CORE_FOURTH) >= 0;
         if (!fourth) sceKernelChangeThreadCpuAffinityMask(id, CORE_ANY);
     } else return;
     fprintf(stderr, "vita: thread %s on cores %x\n", name, (core ? core : fourth ? CORE_THIRD | CORE_FOURTH : CORE_ANY) >> 16);
     prof_thread(name);
+}
+
+/* Real CPU time (us, excluding scheduler waits) and last core of each watched thread. */
+int vita_thread_cpu(uint64_t us[5], int cpu[5])
+{
+    int any = 0;
+    for (int i = 0; i < 5; i++) {
+        us[i] = 0; cpu[i] = -1;
+        SceUID id = __atomic_load_n(&watched_threads[i], __ATOMIC_RELAXED);
+        SceKernelThreadInfo info = {.size = sizeof info};
+        if (id >= 0 && sceKernelGetThreadInfo(id, &info) >= 0) {
+            us[i] = info.runClocks;
+            cpu[i] = info.lastExecutedCpuId;
+            if (us[i]) any = 1;
+        }
+    }
+    return any;
 }
 
 /* us each core has idled, ever; 0 when the system does not say. */
@@ -233,6 +253,7 @@ uint32_t vita_sound_us;     /* us the sound's ticks took, ever; for gl_render.c'
 static int sound_thread(SceSize size, void *unused)
 {
     const int id = sceKernelGetThreadId();
+    __atomic_store_n(&watched_threads[4], id, __ATOMIC_RELAXED);
     if (sceKernelChangeThreadCpuAffinityMask(id, CORE_THIRD | CORE_FOURTH) < 0) sceKernelChangeThreadCpuAffinityMask(id, CORE_THIRD);
     host_fp_mode(HOST_FP_EE);   /* as the game's thread has it */
     prof_thread("sound");

@@ -468,6 +468,16 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - Textures do not look like what holds the frame rate back: the GS packets of one riding field name 8-bit and 4-bit ones,
   mostly 64 x 64 and 64 x 32, and ask for no smaller levels (MXL 0). The countdown's black 3, 2, 1 look like the HUD's LCD digits.
 - `build_vita.py` took the first `build/host64-*` by name, an old one if there was one; now the newest.
+- Single-pass fog on non-mesh draws: `scene_v.cg` now carries per-vertex fog in `texcoord.z` (`vFog : TEXCOORD1`) and
+  `scene_f.cg` applies `lerp(fogColor.rgb, saturate(c.rgb), vFog)` directly, removing `fog_blended`, `mesh_fog()`,
+  `WPOS`, and all extra fog passes in `gl_render.c`. `host_vita.c` also logs per-thread real CPU time (`runClocks`
+  via `sceKernelGetThreadInfo`, `vita cpu:`). Enlarging vitaGL's GXM rings (+5.4 MiB) was tried and reverted: it
+  pushed graphics memory to 152 of 153 MiB mid-race and doubled `gl draw` from 18 to 35+ ms. Without the ring bump,
+  and with `DHD_VITA_ZLOAD=0` removed from `vita.txt` (which had been hiding Z occlusion on the dust clouds): median
+  race at 444 MHz (`DHD_SCALE=1.5`) rose from 19.4 to 22.4 fps (peaks 27.3), `gl draw` dropped from 23.1 to 19.1 ms,
+  `GL` stayed at 121 of 153 MiB, and the blocking cloud disappeared. `vita cpu:` showed real per-picture CPU medians
+  of `game` 37.5 ms (c0), `vu` 31.4 ms (c1), `native` 22.7 ms (c2), `gs` 22.3 ms (c2/c3), and `sound` 19.2 ms (c2/c3) —
+  proving sound mixing is real CPU load saturating cores 2 and 3, not scheduler wait.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
