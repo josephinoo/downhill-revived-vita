@@ -132,19 +132,27 @@ static void report(Prog *p, const char *what, const char *detail)
         fprintf(stderr, "ps2_asm: %s '%s' in \"%s\"\n", what, detail, p->tmpl);
 }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PS2_ASM_INLINE static __forceinline
+#else
+#define PS2_ASM_INLINE static inline __attribute__((always_inline))
+#endif
+
 /* lq/sq/lqc2/sqc2 ignore the low 4 address bits, as on the EE and in recompiled code (recomp.h
    M128), so both sides agree on which quadword an address names. The port build gives local
    aggregates the EE's 16-byte alignment (port_source.py align_aggregate_allocas); DHD_QUAD_CHECK=1
    reports any access still unaligned, with the calling function's return address. */
 static const void *asm_caller; /* return address of the current ps2_asm call */
 
-static uint8_t *quad(Prog *p, uint8_t *at)
+PS2_ASM_INLINE uint8_t *quad(Prog *p, uint8_t *at)
 {
+#ifndef PS2_VITA_ARM
     static int check = -1;
     if (check < 0) { const char *e = getenv("DHD_QUAD_CHECK"); check = e && *e == '1'; }
     if (check && ((uintptr_t)at & 15) && !p->quad_reported++)
         fprintf(stderr, "ps2_asm: unaligned quadword %p from %p in \"%s\"\n", (void *)at, asm_caller,
                 p->tmpl);
+#endif
     return (uint8_t *)((uintptr_t)at & ~(uintptr_t)15);
 }
 
@@ -546,20 +554,20 @@ static float ee_div(float a, float b)
 
 static float ee_sqrt(float a) { return ps2_ee_sqrt(a); }
 
-static uint8_t *address(const Opd *o, ps2_op *ops)
+PS2_ASM_INLINE uint8_t *address(const Opd *o, ps2_op *ops)
 {
     if (o->kind == K_OPMEM)
         return (uint8_t *)ps2_memory_address((uintptr_t)ops[o->reg].p);
     return (uint8_t *)ps2_memory_address((uintptr_t)(ps2.gpr[o->reg].d[0] + (int64_t)o->imm));
 }
 
-static float vcomp(int reg, int c)
+PS2_ASM_INLINE float vcomp(int reg, int c)
 {
     return reg ? ps2.vf[reg].f[c] : (c == 3 ? 1.0f : 0.0f);
 }
 
 /* Raw 128 bits of a vf register (bit-exact: also used for integer data). */
-static ps2_q128 vraw(int reg)
+PS2_ASM_INLINE ps2_q128 vraw(int reg)
 {
     ps2_q128 r;
     if (reg)
@@ -602,7 +610,7 @@ static void set_vu0_control(int reg, uint32_t value)
     }
 }
 
-static void vwrite_raw(int reg, int dest, ps2_q128 v)
+PS2_ASM_INLINE void vwrite_raw(int reg, int dest, ps2_q128 v)
 {
     int c;
     if (!reg)
@@ -612,19 +620,19 @@ static void vwrite_raw(int reg, int dest, ps2_q128 v)
             ps2.vf[reg].w[c] = v.w[c];
 }
 
-static void vread(int reg, float v[4])
+PS2_ASM_INLINE void vread(int reg, float v[4])
 {
     int c;
     for (c = 0; c < 4; c++)
         v[c] = vcomp(reg, c);
 }
 
-static float field(const Opd *o, int c) /* fs/ft component, honoring an explicit field suffix */
+PS2_ASM_INLINE float field(const Opd *o, int c) /* fs/ft component, honoring an explicit field suffix */
 {
     return vcomp(o->reg, o->comp != NO_COMP ? o->comp : c);
 }
 
-static void vwrite(int reg, int dest, const float v[4])
+PS2_ASM_INLINE void vwrite(int reg, int dest, const float v[4])
 {
     int c;
     if (!reg)
@@ -634,13 +642,81 @@ static void vwrite(int reg, int dest, const float v[4])
             ps2.vf[reg].f[c] = v[c];
 }
 
-static void set_gpr32(int reg, uint32_t v) { ps2.gpr[reg].d[0] = (uint64_t)(int64_t)(int32_t)v; }
+PS2_ASM_INLINE void set_gpr32(int reg, uint32_t v) { ps2.gpr[reg].d[0] = (uint64_t)(int64_t)(int32_t)v; }
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#define PS2_ASM_INLINE static __forceinline
+#if defined(PS2_VITA_ARM) && !defined(PS2_VITA_EXACT)
+/* The same instructions as NEON's own, for the generated programs (ps2asm_aot.inc) compiled straight to ARM: whole
+   registers, and the VU's numbers (finite4) before and after; a sum or a product keeps NEON's rounding, to nearest. */
+#define PS2_ASM_NATIVE 1
+/* ps2_float_input4 where the arithmetic itself takes a denormal for its signed zero: exponent 255 becomes the largest
+   finite magnitude of its sign. As unsigned words the negative ones past it are the largest numbers there are, as
+   signed words the positive ones: a minimum each. */
+PS2_ASM_INLINE ps2_f32x4 finite4(ps2_f32x4 v)
+{
+    typedef uint32_t u32x4 __attribute__((vector_size(16), aligned(4)));
+    const u32x4 below = __builtin_elementwise_min((u32x4)v, (u32x4){0xff7fffffu, 0xff7fffffu, 0xff7fffffu, 0xff7fffffu});
+    return (ps2_f32x4)__builtin_elementwise_min((ps2_i32x4)below, (ps2_i32x4){0x7f7fffff, 0x7f7fffff, 0x7f7fffff, 0x7f7fffff});
+}
+PS2_ASM_INLINE ps2_f32x4 lanes(const void *at) { ps2_f32x4 v; memcpy(&v, at, 16); return v; }
+PS2_ASM_INLINE void put_lanes(void *at, int dest, ps2_f32x4 r)
+{
+    if (dest != 15) {
+        const ps2_i32x4 of = {-(dest & 1), -(dest >> 1 & 1), -(dest >> 2 & 1), -(dest >> 3 & 1)};
+        r = (ps2_f32x4)(((ps2_i32x4)r & of) | ((ps2_i32x4)lanes(at) & ~of));
+    }
+    memcpy(at, &r, 16);
+}
+PS2_ASM_INLINE void vu_arith(const Ins *in)
+{
+    const Opd *fd = &in->o[0], *fs = &in->o[1], *ft = &in->o[2];
+    ps2_f32x4 s = fs->kind == K_ACC ? lanes(ps2.vacc) : lanes(&ps2.vf[fs->reg]), t, r;
+    if (in->bc == NO_COMP) t = lanes(&ps2.vf[ft->reg]);
+    else {
+        const float one = in->bc == 4 ? ps2.q : in->bc == 5 ? ps2.i : lanes(&ps2.vf[ft->reg])[in->bc & 3];
+        t = (ps2_f32x4){one, one, one, one};
+    }
+    if (in->op == V_MAX || in->op == V_MINI) {   /* ps2_float_minmax: by the bits */
+        const ps2_i32x4 x = (ps2_i32x4)s, y = (ps2_i32x4)t, take = (x > y) ^ ((x & y) >> 31) ^ (in->op == V_MAX ? 0 : -1);
+        r = (ps2_f32x4)((x & take) | (y & ~take));
+    } else {
+        s = finite4(s); t = finite4(t);
+        switch (in->op) {
+        case V_ADD: case V_ADDA: r = s + t; break;
+        case V_SUB: case V_SUBA: r = s - t; break;
+        case V_MUL: case V_MULA: r = s * t; break;
+        case V_MADD: case V_MADDA: r = finite4(lanes(ps2.vacc)) + s * t; break;
+        default: r = finite4(lanes(ps2.vacc)) - s * t; break;
+        }
+        r = finite4(r);   /* the game's own C never sees an infinity: its FPU makes none */
+    }
+    if (in->op >= V_ADDA) put_lanes(ps2.vacc, in->dest, r);
+    else if (fd->reg) put_lanes(&ps2.vf[fd->reg], in->dest, r);
+}
+/* A quadword operand's address, and one that is stored to: the offsets from one register share its lookup. */
+PS2_ASM_INLINE uintptr_t quad_base(const Opd *o, ps2_op *ops, int32_t *offset)
+{
+    uintptr_t at = o->kind == K_OPMEM ? (uintptr_t)ops[o->reg].p : (uintptr_t)ps2.gpr[o->reg].d[0];
+    *offset = o->kind == K_OPMEM ? 0 : o->imm;
+    if (*offset & 15) { at += (uintptr_t)(intptr_t)*offset; *offset = 0; }
+    return at & ~(uintptr_t)15;
+}
+PS2_ASM_INLINE const uint8_t *quad_from(const Opd *o, ps2_op *ops)
+{
+    int32_t offset;
+    const uintptr_t at = quad_base(o, ops, &offset);
+    return (const uint8_t *)ps2_memory_address(at) + offset;
+}
+PS2_ASM_INLINE void quad_to(const Opd *o, ps2_op *ops, const void *value)
+{
+    int32_t offset;
+    const uintptr_t at = quad_base(o, ops, &offset);
+    if (PS2_VITA_IO(at)) { const ps2_q128 v = *(const ps2_q128 *)value; ps2_store128(at + (uintptr_t)(intptr_t)offset, &v); }
+    else memcpy((uint8_t *)at + offset, value, 16);
+}
 #else
-#define PS2_ASM_INLINE static inline __attribute__((always_inline))
-#endif
+PS2_ASM_INLINE const uint8_t *quad_from_exact(Prog *p, const Opd *o, ps2_op *ops) { return quad(p, address(o, ops)); }
+#define quad_from(o, ops) quad_from_exact(p, o, ops)
+#define quad_to(o, ops, value) ps2_store128((uintptr_t)quad(p, address(o, ops)), value)
 PS2_ASM_INLINE void vu_arith(const Ins *in)
 {
     float s[4], t[4], r[4];
@@ -697,6 +773,7 @@ write:
     } else
         vwrite(fd->reg, in->dest, r);
 }
+#endif
 
 /* One instruction. Always inlined: run() loops over it, and the generated ps2asm_aot.inc (the wasm
    module's build, ps2asm_aot.py) calls it once per instruction of a known program with a constant
@@ -711,18 +788,18 @@ PS2_ASM_INLINE void run_ins(Prog *p, const Ins *in, ps2_op *ops)
         case NOP:
             break;
         case LQ:
-            memcpy(&ps2.gpr[a->reg], quad(p, address(b, ops)), 16);
+            memcpy(&ps2.gpr[a->reg], quad_from(b, ops), 16);
             break;
         case SQ:
-            ps2_store128((uintptr_t)quad(p, address(b, ops)), &ps2.gpr[a->reg]);
+            quad_to(b, ops, &ps2.gpr[a->reg]);
             break;
         case LQC2:
             if (a->reg)
-                memcpy(&ps2.vf[a->reg], quad(p, address(b, ops)), 16);
+                memcpy(&ps2.vf[a->reg], quad_from(b, ops), 16);
             break;
         case SQC2: {
             ps2_q128 r = vraw(a->reg);
-            ps2_store128((uintptr_t)quad(p, address(b, ops)), &r);
+            quad_to(b, ops, &r);
             break;
         }
         case LWC1:
@@ -886,6 +963,15 @@ PS2_ASM_INLINE void run_ins(Prog *p, const Ins *in, ps2_op *ops)
         case V_ADDA: case V_SUBA: case V_MULA: case V_MADDA: case V_MSUBA:
             vu_arith(in);
             break;
+#ifdef PS2_ASM_NATIVE
+        case V_OPMULA: case V_OPMSUB: {   /* as below */
+            const ps2_f32x4 x = finite4(lanes(&ps2.vf[b->reg])), y = finite4(lanes(&ps2.vf[c->reg]));
+            const ps2_f32x4 m = __builtin_shufflevector(x, x, 1, 2, 0, 3) * __builtin_shufflevector(y, y, 2, 0, 1, 3);
+            if (in->op == V_OPMULA) put_lanes(ps2.vacc, 7, finite4(m));
+            else if (a->reg) put_lanes(&ps2.vf[a->reg], in->dest & 7, finite4(finite4(lanes(ps2.vacc)) - m));
+            break;
+        }
+#else
         case V_OPMULA: /* ACC = fs.yzx * ft.zxy */
             vread(b->reg, v);
             vread(c->reg, w);
@@ -918,6 +1004,7 @@ PS2_ASM_INLINE void run_ins(Prog *p, const Ins *in, ps2_op *ops)
             vwrite(a->reg, in->dest & 7, r);
             break;
         }
+#endif
         case V_FTOI: case V_ITOF: {
             float scale = (float)(1 << in->arg);
             ps2_q128 src = vraw(b->reg), dst;
@@ -934,6 +1021,13 @@ PS2_ASM_INLINE void run_ins(Prog *p, const Ins *in, ps2_op *ops)
                         ps2.vf[a->reg].w[i] = dst.w[i];
             break;
         }
+#ifdef PS2_ASM_NATIVE
+        case V_MOVE: case V_MR32: {
+            const ps2_f32x4 x = lanes(&ps2.vf[b->reg]);
+            if (a->reg) put_lanes(&ps2.vf[a->reg], in->dest, in->op == V_MOVE ? x : __builtin_shufflevector(x, x, 1, 2, 3, 0));
+            break;
+        }
+#else
         case V_MOVE:
             vwrite_raw(a->reg, in->dest, vraw(b->reg));
             break;
@@ -943,6 +1037,7 @@ PS2_ASM_INLINE void run_ins(Prog *p, const Ins *in, ps2_op *ops)
             vwrite_raw(a->reg, in->dest, r);
             break;
         }
+#endif
         case V_ABS:
             vread(b->reg, v);
             for (i = 0; i < 4; i++)
@@ -1007,6 +1102,9 @@ PS2_ASM_INLINE void run_ins(Prog *p, const Ins *in, ps2_op *ops)
             }
             break;
         }
+#ifdef PS2_ASM_NATIVE
+        if (a->kind == K_GPR && !a->reg)
+#endif
         memset(&ps2.gpr[0], 0, sizeof ps2.gpr[0]); /* $zero */
     }
 }
@@ -1051,7 +1149,11 @@ PS2_ASM_INLINE void asm_put(void *dst, const void *src, unsigned size, unsigned 
     default: memcpy(dst, src, size);
     }
 }
+#ifdef PS2_ASM_NATIVE
+#define run_fast_program(p, ops) 0   /* the generated programs are as short */
+#endif
 #include "ps2asm_aot.inc"
+#undef run_fast_program
 static void (*select_aot_program(const Prog *p))(struct Prog *, ps2_op *)
 {
     unsigned i;

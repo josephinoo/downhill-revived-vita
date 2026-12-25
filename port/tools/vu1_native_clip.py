@@ -52,7 +52,8 @@ def generate(destination, early_flags=True):
     # below for the directly threaded clipping emitter.
     particle_pairs,particle_where=program(data,0x265c00)
     for name,start,end in [('loop0e10',0xee0,0xfd0),('tail0e10',0xfd0,0x1010),
-                           ('loop2e48',0x2f90,0x30c0),('tail2e48',0x30c0,0x30f8)]:
+                           ('loop2e48',0x2f90,0x30c0),('tail2e48',0x30c0,0x30f8),
+                           ('burst2ae0',0x2ae0,0x2cc0),('burst2dc0',0x2ce8,0x2e20)]:
         words=[w for p in range(start//8,end//8) for w in particle_pairs[p]]
         lines+=[f'AOT_WORDS(native_{name}_words, {len(words)}, '+','.join(f'0x{w:08x}u' for w in words)+')']
         entries+=fills(f'native_{name}_words',data,[particle_where[p] for p in range(start//8,end//8)],words)

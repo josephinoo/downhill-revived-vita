@@ -168,9 +168,10 @@ int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
 
 #include "profile.inc"
 
-/* Each busy thread on a core of its own and the GS thread wherever there is room: the
-   fourth core too where the CapUnlocker plugin opens it (else the call fails and the wider mask stays off). */
-enum { CORE_ANY = 0x70000, CORE_FOURTH = 0x80000 };
+/* The game and the VU thread, the two longest, have a core each to themselves; the GS thread and the sound share the
+   other two with the renderer. Without the CapUnlocker plugin there is no fourth core (the call fails) and the GS
+   thread goes wherever there is room. */
+enum { CORE_ANY = 0x70000, CORE_THIRD = 0x40000, CORE_FOURTH = 0x80000 };
 void vita_thread_place(const char *name)
 {
     const int id = sceKernelGetThreadId();
@@ -178,10 +179,10 @@ void vita_thread_place(const char *name)
     int fourth = 0;
     if (core) sceKernelChangeThreadCpuAffinityMask(id, core);
     else if (!strcmp(name, "gs")) {
-        fourth = sceKernelChangeThreadCpuAffinityMask(id, CORE_ANY | CORE_FOURTH) >= 0;
+        fourth = sceKernelChangeThreadCpuAffinityMask(id, CORE_THIRD | CORE_FOURTH) >= 0;
         if (!fourth) sceKernelChangeThreadCpuAffinityMask(id, CORE_ANY);
     } else return;
-    fprintf(stderr, "vita: thread %s on cores %x\n", name, core ? core >> 16 : (CORE_ANY | (fourth ? CORE_FOURTH : 0)) >> 16);
+    fprintf(stderr, "vita: thread %s on cores %x\n", name, (core ? core : fourth ? CORE_THIRD | CORE_FOURTH : CORE_ANY) >> 16);
     prof_thread(name);
 }
 
@@ -202,7 +203,7 @@ uint32_t vita_sound_us;     /* us the sound's ticks took, ever; for gl_render.c'
 static int sound_thread(SceSize size, void *unused)
 {
     const int id = sceKernelGetThreadId();
-    if (sceKernelChangeThreadCpuAffinityMask(id, 0x40000 | CORE_FOURTH) < 0) sceKernelChangeThreadCpuAffinityMask(id, 0x40000);
+    if (sceKernelChangeThreadCpuAffinityMask(id, CORE_THIRD | CORE_FOURTH) < 0) sceKernelChangeThreadCpuAffinityMask(id, CORE_THIRD);
     host_fp_mode(HOST_FP_EE);   /* as the game's thread has it */
     prof_thread("sound");
     for (;;) {

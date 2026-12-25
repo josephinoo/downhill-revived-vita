@@ -381,13 +381,14 @@ static inline float vu_daz(float x)
 #else
 static inline __attribute__((always_inline)) __m128 operand4(__m128 value)
 {
-#if defined(__aarch64__)
-    /* NEON can clamp the unsigned magnitude with UMIN and retain the sign. */
-    uint32x4_t bits = vreinterpretq_u32_f32(value);
-    const uint32x4_t sign = vdupq_n_u32(0x80000000u);
-    uint32x4_t magnitude = vbicq_u32(bits, sign);
-    value = vreinterpretq_f32_u32(vbslq_u32(sign, bits, vminq_u32(magnitude, vdupq_n_u32(0x7f7fffff))));
+#if defined(__ARM_NEON)
+    /* As unsigned words the negative numbers past the largest finite one are the largest there are, as signed words
+       the positive ones: a minimum each. */
+    const uint32x4_t below = vminq_u32(vreinterpretq_u32_f32(value), vdupq_n_u32(0xff7fffffu));
+    value = vreinterpretq_f32_s32(vminq_s32(vreinterpretq_s32_u32(below), vdupq_n_s32(0x7f7fffff)));
+#ifdef __aarch64__   /* 32-bit NEON has no rounding mode: what the compiler folds is what it would do */
     PS2_OPAQUE_M128(value);
+#endif
     return value;
 #else
     __m128i bits = _mm_castps_si128(value), magnitude = _mm_and_si128(bits, _mm_set1_epi32(0x7fffffff));
@@ -1393,22 +1394,36 @@ static int native_code_matches(const uint8_t *code, unsigned kind, unsigned star
     return matched[at];
 }
 
-/* The passes of vu1_native_pass.h that start at pc: the pairs run, 0 for none; *end: where it goes on. */
-static unsigned native_pass(Vu *u, unsigned pc, unsigned *end)
+/* The passes of vu1_native_pass.h: where each starts, where it goes on (a loop's own start: the blocks run its last
+   turn), and the words from `words` on that must be there. */
+static const struct { unsigned at, end, words_at, size; const uint32_t *words; unsigned (*run)(Vu *); } native_passes[] = {
+    {0x1280, 0x12d0, 0x1280, 0x50, native_light1280_words, native_light_1280},
+    {0x640, 0x6c8, 0x640, 0x88, native_pose640_words, native_pose_640},
+    {0x1ae0, 0x1cb0, 0x1ae0, 0x1d0, native_setup1ae0_words, native_setup_1ae0},
+#if defined(__ARM_NEON) && defined(__clang__)
+    {0x2ae0, 0x2ae0, 0x2ae0, 0x1e0, native_burst2ae0_words, native_burst_2ae0},
+    {0x2dc0, 0x2dc0, 0x2ce8, 0x138, native_burst2dc0_words, native_burst_light_2dc0},
+#endif
+};
+enum { NATIVE_PASSES = sizeof native_passes / sizeof *native_passes };
+/* The pass that starts at pc, or NATIVE_PASSES */
+static inline __attribute__((always_inline)) unsigned native_pass_at(unsigned pc)
 {
-    static uint64_t checked[3];
-    static uint8_t matched[3];
-    static const struct { unsigned start, end; const uint32_t *words; unsigned (*run)(Vu *); } passes[3] = {
-        {0x1280, 0x12d0, native_light1280_words, native_light_1280}, {0x640, 0x6c8, native_pose640_words, native_pose_640},
-        {0x1ae0, 0x1cb0, native_setup1ae0_words, native_setup_1ae0}};
-    const unsigned i = pc == 0x1280 / 8 ? 0 : pc == 0x640 / 8 ? 1 : 2;
+    unsigned i = 0;
+    while (i < NATIVE_PASSES && native_passes[i].at != pc * 8) i++;
+    return i;
+}
+/* The pairs the pass ran, 0 for none */
+static unsigned native_pass(Vu *u, unsigned i)
+{
+    static uint64_t checked[NATIVE_PASSES];
+    static uint8_t matched[NATIVE_PASSES];
     const uint8_t *code = u->c->vu0_code;
     if (GADDR(code) != 0x11008000 || checked[i] != ps2_vu1_code_version + 1) {
-        matched[i] = !memcmp(code + passes[i].start, passes[i].words, passes[i].end - passes[i].start);
+        matched[i] = !memcmp(code + native_passes[i].words_at, native_passes[i].words, native_passes[i].size);
         checked[i] = ps2_vu1_code_version + 1;
     }
-    *end = passes[i].end / 8;
-    return matched[i] ? passes[i].run(u) : 0;
+    return matched[i] ? native_passes[i].run(u) : 0;
 }
 #endif
 
@@ -1706,13 +1721,13 @@ static inline __attribute__((always_inline)) int run(ps2_cpu *cpu, unsigned addr
             pc = native_end / 8;
             continue;
         }
-        if (passes && (pc == 0x1280 / 8 || pc == 0x640 / 8 || pc == 0x1ae0 / 8) && branch < 0 && !ending && steps < MAX_STEPS - 32768) {
-            unsigned end;
-            const unsigned count = native_pass(&u, pc, &end);
+        const unsigned pass = passes && branch < 0 && !ending && steps < MAX_STEPS - 32768 ? native_pass_at(pc) : NATIVE_PASSES;
+        if (pass < NATIVE_PASSES) {
+            const unsigned count = native_pass(&u, pass);
             if (count) {
                 steps += count - 1;
-                pc = end;
-                if (end == 0x1cb0 / 8) break;   /* the setup's E bit */
+                pc = native_passes[pass].end / 8;
+                if (pc == 0x1cb0 / 8) break;   /* the setup's E bit */
                 continue;
             }
         }

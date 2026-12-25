@@ -109,6 +109,13 @@ static int trace_enabled(int unit)
     if (enabled[unit] < 0) enabled[unit] = getenv("DHD_VIF_TRACE") != NULL;
     return enabled[unit];
 }
+/* Whether any diagnostic of the VIF codes is asked for: one question for them all, a race has 19,000 codes a picture. */
+static int codes_watched(void)
+{
+    static int watched = -1;
+    if (watched < 0) watched = getenv("DHD_VIF_TRACE") || getenv("DHD_VU1_LAYOUT") || getenv("DHD_VIF_STATS");
+    return watched;
+}
 
 #if !defined(DHD_VIF0_ONLY)
 double vif_gs_seconds; /* Opt-in profiling total; owned by the graphics worker. */
@@ -570,9 +577,13 @@ static void run_micro(Vif *v, uint32_t addr)
     if (traced || isolate)
         graphics_provenance.overlay = !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x265C10), 32) ? 1 :
                         !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x269C60), 32) ? 2 : 0;
-    capture_micro(addr, v->top, v->itop);
-    capture_representative(addr, v->top, v->itop);
-    capture_sequence(addr, v->top, v->itop);
+    static int captured = -1;
+    if (captured < 0) captured = getenv("DHD_VU_CAPTURE") || getenv("DHD_VU_CAPTURE_REP") || getenv("DHD_VU_SEQ");
+    if (captured) {
+        capture_micro(addr, v->top, v->itop);
+        capture_representative(addr, v->top, v->itop);
+        capture_sequence(addr, v->top, v->itop);
+    }
     /* Capture the input, before VU stores destroy it, only when requested.
        The oracle accepts this same header/register/code/data format. */
     static int watch = -1, capture_failure;
@@ -1013,12 +1024,13 @@ static uint32_t command(Vif *v, uint32_t code)
     uint32_t cmd = code >> 24 & 0x7F, num = code >> 16 & 0xFF, imm = code & 0xFFFF;
     static uint32_t unknown;
     static unsigned traced;
-    if (v->unit && trace_enabled(v->unit) && traced++ < 600)
+    const int watched = v->unit && codes_watched();
+    if (watched && trace_enabled(v->unit) && traced++ < 600)
         hle_log("vif1 command %08X\n", code);
     v->code = code;
     v->have = 0;
 #if !defined(DHD_VIF0_ONLY)
-    if (v->unit && layout.state != 1) layout_command(v, code);
+    if (watched && layout.state != 1) layout_command(v, code);
 #endif
     if ((cmd & 0x60) == 0x60) {  /* UNPACK */
         v->addr = imm & 0x3FF;
@@ -1027,7 +1039,7 @@ static uint32_t command(Vif *v, uint32_t code)
         v->written = 0;
         v->buf_words = 0;
         v->bit = 0;
-        unpack_stats(v, cmd, num ? num : 256);
+        if (watched) unpack_stats(v, cmd, num ? num : 256);
 #if defined(__vita__) && !defined(DHD_VIF0_ONLY)
         block_unpack(v, cmd, num ? num : 256);
 #endif
@@ -1119,14 +1131,17 @@ static void vif_words(Vif *v, const uint32_t *words, uint32_t n)
             static unsigned traced_mpg;
             if (unit && trace_enabled(unit) && traced_mpg++ < 100)
                 hle_log("vif1 MPG %X words %u first %08X from %p\n", v->addr, take, words[i], words + i);
-            for (k = 0; k < take; k++, v->addr += 4)
-                if (memcmp(m + (v->addr % size), &words[i + k], 4)) {
+            for (k = 0; k < take; k++, v->addr += 4) {
+                uint32_t was;
+                memcpy(&was, m + (v->addr % size), 4);
+                if (was != words[i + k]) {
                     memcpy(m + (v->addr % size), &words[i + k], 4);
 #if !defined(DHD_VIF0_ONLY)
                     if (unit) ps2_vu1_code_version++;
 #endif
                     if (!unit) ps2_vu0_code_version++;  /* the native VU0 routines match again (vu0_interp.c) */
                 }
+            }
         } else if ((cmd & 0x60) == 0x60)
             unpack_run(v, words + i, take);
         else if (cmd < DIRECT)

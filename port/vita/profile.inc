@@ -9,7 +9,8 @@ enum { PROF_THREADS = 5, PROF_SAMPLES = 8192 };
 static struct { SceUID id; char name[8]; } prof[PROF_THREADS];
 static int prof_count;
 
-static int prof_spin(SceSize size, void *unused) { (void)size; (void)unused; for (;;) __asm__ volatile("nop"); }
+static volatile int prof_spun;
+static int prof_spin(SceSize size, void *unused) { (void)size; (void)unused; while (!prof_spun) __asm__ volatile("nop"); return 0; }
 /* size, cpsr, r0-r15, 4 more; size, fpscr, s0-s63 (Vita3K's SceKernelThreadCpuRegisterInfo, ...VfpRegisterInfo) */
 static uint32_t prof_cpu[22] = {sizeof prof_cpu}, prof_vfp[66] = {sizeof prof_vfp};
 enum { PROF_LR = 2 + 14, PROF_PC = 2 + 15 };
@@ -34,13 +35,15 @@ static int prof_works(void)
     fprintf(stderr, "vita prof: suspend %x, context %x, resume %x, pc %08x lr %08x, spin at %08x\n", s, g, r, (unsigned)prof_cpu[PROF_PC],
             (unsigned)prof_cpu[PROF_LR], (unsigned)(uintptr_t)prof_spin);
     const int near = prof_look(id, at) && at[0] - ((uint32_t)(uintptr_t)prof_spin & ~1u) < 64;
-    sceKernelChangeThreadPriority(id, 191);   /* it goes on spinning, below everything */
+    prof_spun = 1;   /* else no core would ever idle, nor the log say how busy each is */
     return s >= 0 && g >= 0 && r >= 0 && near;
 }
 extern int perf_log_riding(void);   /* perf_log.c */
 static int prof_run(SceSize size, void *unused)
 {
     (void)size; (void)unused;
+    /* away from the game's and the VU thread's cores: it wakes 500 times a second */
+    if (sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x80000) < 0) sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x40000);
     static uint32_t samples[PROF_SAMPLES][3];
     while (__atomic_load_n(&prof_count, __ATOMIC_ACQUIRE) < PROF_THREADS) sceKernelDelayThread(100000);
     sceKernelDelayThread(12000000);   /* the game's start is not disturbed */

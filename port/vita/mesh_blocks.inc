@@ -33,7 +33,7 @@ static void block_hash(const uint32_t *words, uint32_t n, uint32_t out[2])
     uint32x4_t a = {n, 1, 2, 3}, b = {4, 5, 6, 7}, c = {8, 9, 10, 11}, d = {12, 13, 14, 15};
     uint32_t i = 0, tail = 0;
     for (; i + 16 <= n; i += 16) {
-        __builtin_prefetch(words + i + 48);
+        __builtin_prefetch(words + i + 64); __builtin_prefetch(words + i + 72);   /* the A9 has lines of 32 bytes */
         a = vmlaq_u32(vld1q_u32(words + i), a, by); b = vmlaq_u32(vld1q_u32(words + i + 4), b, by);
         c = vmlaq_u32(vld1q_u32(words + i + 8), c, by); d = vmlaq_u32(vld1q_u32(words + i + 12), d, by);
     }

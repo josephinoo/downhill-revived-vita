@@ -85,31 +85,162 @@ static unsigned native_pose_640(Vu *u)
     return pairs;
 }
 
-/* Up to the program's end: the caller ends it at 1CB0. */
+/* Up to the program's end: the caller ends it at 1CB0. Written out row by row (FOUR): with a loop's index into them
+   v[] and c[] stay in memory, all 32 registers of both loaded (NATIVE_LOAD_FILE's note). */
 static unsigned native_setup_1ae0(Vu *u)
 {
     PASS_BEGIN(0);
+#define FOUR(DO) DO(0) DO(1) DO(2) DO(3)
 #define ROW(to, a, by) do { \
         acc = NMUL(c[a], lane4(c[by], 0), 15); acc = NMADD(acc, c[(a) + 1], lane4(c[by], 1), 15); \
         acc = NMADD(acc, c[(a) + 2], lane4(c[by], 2), 15); NATIVE_FULL(to, NMADD(acc, c[(a) + 3], lane4(c[by], 3), 15)); } while (0)
-    for (unsigned i = 0; i < 4; i++) {
-        NATIVE_RAW(17 + i, LOAD(i)); NATIVE_RAW(9 + i, LOAD(9 + i)); NATIVE_RAW(25 + i, LOAD(13 + i));
-    }
+#define DO(i) NATIVE_RAW(17 + i, LOAD(i)); NATIVE_RAW(9 + i, LOAD(9 + i)); NATIVE_RAW(25 + i, LOAD(13 + i));
+    FOUR(DO)
+#undef DO
     ROW(1, 9, 17); ROW(2, 9, 18); ROW(3, 9, 19); ROW(4, 9, 20);                           /* 1B08-1B80 */
-    for (unsigned i = 0; i < 4; i++) NATIVE_RAW(9 + i, LOAD(22 + i));
+#define DO(i) NATIVE_RAW(9 + i, LOAD(22 + i));
+    FOUR(DO)
+#undef DO
     ROW(13, 9, 17); ROW(14, 9, 18); ROW(15, 9, 19); ROW(16, 9, 20);                       /* 1B90-1C08 */
-    for (unsigned i = 0; i < 4; i++) STORE(27 + i, v[13 + i], 15);
+#define DO(i) STORE(27 + i, v[13 + i], 15);
+    FOUR(DO)
+#undef DO
     ROW(13, 25, 17); ROW(14, 25, 18); ROW(15, 25, 19); ROW(16, 25, 20);                   /* 1C10-1C88 */
-    for (unsigned i = 0; i < 4; i++) STORE(176 + i, v[13 + i], 15);
+#define DO(i) STORE(176 + i, v[13 + i], 15);
+    FOUR(DO)
+#undef DO
 #undef ROW
     v[5] = LOAD(21); v[6] = LOAD(4); v[31] = LOAD(5); v[11] = LOAD(20); v[18] = LOAD(21); NATIVE_RAW(19, LOAD(4));
-    for (unsigned i = 1; i < 5; i++) NATIVE_SET(i, NMUL(c[i], lane4(c[19], 2), 2), 2);    /* 1C90-1CA8 */
+#define DO(i) NATIVE_SET(1 + i, NMUL(c[1 + i], lane4(c[19], 2), 2), 2);                   /* 1C90-1CA8 */
+    FOUR(DO)
+#undef DO
+#undef FOUR
     v[13] = LOAD(996);
     cpu.i = 0.0078125f;
     vi[4] = 0x7FFF; vi[2] = vi[14] = 0x238;
     PASS_END(0x7Eu | 0xFFFu << 9 | 0xFu << 25 | 1u << 31);
     return 58;
 }
+
+#if defined(__ARM_NEON) && defined(__clang__)
+/* Overlay A's burst of particles (program 29C0) in NEON's own words: groups of four that fly from one point along a
+   direction and its turns, each a sprite of five qwords at VI5 (2AE0-2CB8), and the loop of its continuation that lights
+   the sprites (2DC0-2E18). A turn of either loop reads little of the turn before, and the translated blocks run the last
+   one: they leave the registers and flags, and these need to keep only that little. The sticky status flags of the turns
+   before are left out: no program of the game's reads them (its FSANDs ask for 0x23 at most). */
+static unsigned native_burst_2ae0(Vu *u)
+{
+    uint16_t *vi = cpu.vi;
+    /* the packet is full from VI5 = 0x3FC on, looked at before each particle: a whole group is left for the blocks */
+    if ((int16_t)vi[4] <= 4 || vi[5] >= 0x3FC - 35 || u->q_ready > u->cycle || u->p_ready > u->cycle) return 0;
+    drain_flags(u); update_q(u);
+    ps2_q128 *memory = cpu.vu0_mem;
+#define REG(r) operand4(_mm_loadu_ps(cpu.vf[r].f))
+#define ALL(v, lane) vdupq_lane_f32((lane) < 2 ? vget_low_f32(v) : vget_high_f32(v), (lane) & 1)
+#define FRACTION(v) vsubq_f32((v), vcvtq_f32_s32(vcvtq_s32_f32(v)))
+    const float32x4_t zero = vdupq_n_f32(0.0f), one = vdupq_n_f32(1.0f), half = vdupq_n_f32(0.5f), far = vdupq_n_f32(128.0f);
+    const float32x4_t ax = REG(1), ay = REG(2), az = REG(3), grow = REG(20), head = REG(15);
+    const float32x4_t rise = vaddq_f32(REG(22), zero), rate = REG(23), size0 = vaddq_f32(one, ALL(grow, 0)), age0 = ALL(grow, 3);
+    const float32x4x2_t t02 = vzipq_f32(REG(4), REG(6)), t13 = vzipq_f32(REG(5), REG(7));   /* a corner of the screen each */
+    const float32x4x2_t txy = vzipq_f32(t02.val[0], t13.val[0]);
+    const float32x4_t tz = vzipq_f32(t02.val[1], t13.val[1]).val[0];
+    const uint32x4_t tag = vreinterpretq_u32_s32(vcvtq_s32_f32(head));
+    const uint32x2_t tail0 = {cpu.vf[18].w[2], 0}, tail1 = {cpu.vf[19].w[2], 0};   /* Z, and 2B18's zero */
+    float32x4_t seed = REG(13), way = REG(21);
+    unsigned at = vi[5], sprites = vi[3], left = vi[4], groups = 0;
+    do {
+        const float32x4_t square = vmulq_f32(way, way);
+        float32x2_t length = vpadd_f32(vget_low_f32(square), vget_low_f32(square));
+        length = vadd_f32(length, vmul_lane_f32(vget_high_f32(square), vget_low_f32(head), 0));
+        const float squared = vget_lane_f32(length, 0);
+        if (!(squared >= FLT_MIN && squared <= FLT_MAX)) break;   /* the blocks know what the divider makes of it */
+        const float32x4_t age = FRACTION(vaddq_f32(age0, ALL(seed, 3)));
+        seed = FRACTION(vaddq_f32(rise, vmulq_f32(seed, rate)));
+        seed = vextq_f32(seed, seed, 1);
+        const float32x4_t to = vmulq_n_f32(way, 1.0f / __builtin_sqrtf(squared)), from = vsubq_f32(zero, to);
+        way = vsubq_f32(seed, half);
+        /* the direction, and three times (x, y, z) -> (-y, z, x) */
+        const float32x4_t dx = __builtin_shufflevector(to, from, 0, 5, 6, 4), dy = __builtin_shufflevector(to, from, 1, 2, 0, 5),
+                          dz = __builtin_shufflevector(to, from, 2, 0, 5, 6);
+        const float32x4_t px = vmulq_f32(dx, age), py = vmulq_f32(dy, age), pz = vmulq_f32(dz, age);
+#define ALONG(lane, start) vaddq_f32(vaddq_f32(vaddq_f32(vmulq_f32(ALL(ax, lane), px), vmulq_f32(ALL(ay, lane), py)), \
+                                               vmulq_f32(ALL(az, lane), pz)), (start))
+        const float32x4_t x = ALONG(0, txy.val[0]), y = ALONG(1, txy.val[1]), z = ALONG(2, tz);
+        const float32x4_t size = vaddq_f32(size0, vmulq_f32(age, ALL(grow, 1)));
+        const float32x4_t light = vmulq_f32(vminq_f32(vsubq_f32(one, age), age), vminq_f32(z, far));
+        const int32x4x2_t from_xy = vzipq_s32(vcvtq_n_s32_f32(vsubq_f32(x, size), 4), vcvtq_n_s32_f32(vsubq_f32(y, size), 4));
+        const int32x4x2_t to_xy = vzipq_s32(vcvtq_n_s32_f32(vaddq_f32(x, size), 4), vcvtq_n_s32_f32(vaddq_f32(y, size), 4));
+        const float32x4x2_t way_xy = vzipq_f32(dx, dy), way_z = vzipq_f32(dz, vdupq_n_f32(cpu.vf[12].f[3]));
+        const uint32x4x2_t lit = vzipq_u32(vdupq_lane_u32(vget_high_u32(tag), 0), vreinterpretq_u32_s32(vcvtq_s32_f32(light)));
+        int32_t bright[4]; uint32_t pick[4];
+        vst1q_s32(bright, vreinterpretq_s32_f32(light)); vst1q_u32(pick, vreinterpretq_u32_f32(seed));
+#define HALF(pairs, i) ((i) & 1 ? vget_high_u32(vreinterpretq_u32_f32((pairs).val[(i) >> 1])) : vget_low_u32(vreinterpretq_u32_f32((pairs).val[(i) >> 1])))
+#define HALF_S(pairs, i) ((i) & 1 ? vreinterpret_u32_s32(vget_high_s32((pairs).val[(i) >> 1])) : vreinterpret_u32_s32(vget_low_s32((pairs).val[(i) >> 1])))
+#define HALF_U(pairs, i) ((i) & 1 ? vget_high_u32((pairs).val[(i) >> 1]) : vget_low_u32((pairs).val[(i) >> 1]))
+#define SPRITE(i) do { \
+        if (bright[i] <= 0) break;   /* 2C50: behind, or before or after its time */ \
+        uint32_t *to_ = memory[at].w; \
+        const uint32x4_t look = vld1q_u32(memory[8 + (pick[i] & 15)].w); \
+        vst1q_u32(to_, vcombine_u32(vget_low_u32(tag), HALF_U(lit, i))); \
+        vst1q_u32(to_ + 4, vcombine_u32(vget_low_u32(look), HALF(way_xy, i))); \
+        if (bright[i] < 0x3f800000) break;   /* 2C78: too dark to see, the next one goes over it */ \
+        vst1q_u32(to_ + 8, vcombine_u32(HALF_S(from_xy, i), tail0)); \
+        vst1q_u32(to_ + 12, vcombine_u32(vget_high_u32(look), HALF(way_z, i))); \
+        vst1q_u32(to_ + 16, vcombine_u32(HALF_S(to_xy, i), tail1)); \
+        at += 5; sprites++; } while (0)
+        SPRITE(0); SPRITE(1); SPRITE(2); SPRITE(3);
+        left -= 4; groups++;
+    } while (left > 4 && at < 0x3FC - 35);
+    if (!groups) return 0;
+    _mm_storeu_ps(cpu.vf[13].f, seed); store_fields(cpu.vf[21].f, _mm_castps_si128(way), 14);
+    vi[3] = (uint16_t)sprites; vi[4] = (uint16_t)left; vi[5] = (uint16_t)at;
+    u->cycle += 64;
+    return groups * 158;
+#undef HALF
+#undef HALF_S
+#undef HALF_U
+#undef SPRITE
+#undef ALONG
+#undef FRACTION
+}
+
+static unsigned native_burst_light_2dc0(Vu *u)
+{
+    uint16_t *vi = cpu.vi;
+    if (vi[5] > 1024 || vi[6] + 10 > vi[5] || (vi[5] - vi[6]) % 5 || u->q_ready > u->cycle || u->p_ready > u->cycle) return 0;
+    drain_flags(u); update_q(u);
+    ps2_q128 *memory = cpu.vu0_mem;
+    const float32x4_t zero = vdupq_n_f32(0.0f), low = vdupq_n_f32(8388609.0f), high = vdupq_n_f32(8388863.0f);
+    const float32x4_t ax = REG(1), ay = REG(2), az = REG(3), r = REG(4), g = REG(5), b = REG(6), w = REG(7), base = REG(8);
+    const float fade = vgetq_lane_f32(REG(16), 1);
+    /* a sprite's normal lies in the words its texture coordinates leave, its opacity in the colour's */
+#define OPACITY(i) vcvtq_f32_s32(vdupq_n_s32((int32_t)memory[(i) & 1023].w[3]))
+#define LIGHTS(i) vaddq_f32(vaddq_f32(vmulq_n_f32(ax, memory[((i) + 1) & 1023].f[2]), vmulq_n_f32(ay, memory[((i) + 1) & 1023].f[3])), \
+                            vmulq_n_f32(az, memory[((i) + 3) & 1023].f[2]))
+#define START(i) vaddq_f32(vsetq_lane_f32(vgetq_lane_f32(vmulq_n_f32(OPACITY(i), fade), 0), base, 3), low)
+    unsigned at = vi[6], sprites = 0;
+    float32x4_t l = REG(10);   /* the first sprite's comes from registers, not from memory */
+    for (; at != vi[5] - 5u; at += 5, sprites++) {
+        const float32x2_t xy = vget_low_f32(l), zw = vget_high_f32(l);
+        float32x4_t c = vaddq_f32(START(at), vsetq_lane_f32(0.0f, vmulq_lane_f32(r, xy, 0), 3));
+        c = vaddq_f32(c, vsetq_lane_f32(0.0f, vmulq_lane_f32(g, xy, 1), 3));
+        c = vaddq_f32(c, vsetq_lane_f32(0.0f, vmulq_lane_f32(b, zw, 0), 3));
+        vst1q_f32(memory[at].f, vminq_f32(vaddq_f32(c, vmulq_lane_f32(w, zw, 1)), high));
+        l = vmaxq_f32(LIGHTS(at + 5), zero);
+    }
+    _mm_storeu_ps(cpu.vacc, START(at)); _mm_storeu_ps(cpu.vf[10].f, l);
+    _mm_storeu_ps(cpu.vf[11].f, LIGHTS(at + 5));
+    cpu.vf[15].f[3] = vgetq_lane_f32(OPACITY(at + 5), 0);
+    vi[6] = (uint16_t)at;
+    u->cycle += 64;
+    return sprites * 12;
+#undef REG
+#undef ALL
+#undef OPACITY
+#undef LIGHTS
+#undef START
+}
+#endif
 #undef cpu
 #undef NMUL
 #undef NMADD

@@ -37,12 +37,18 @@ static inline float ps2_float_result(double value)
     return ps2_float_input((float)value);
 }
 
+#if defined(PS2_VITA_ARM) && !defined(PS2_VITA_EXACT)  /* the console's FPU as it is, as build_arm.py's float_shim */
+static inline float ps2_float_add(float a, float b) { return a + b; }
+static inline float ps2_float_sub(float a, float b) { return a - b; }
+static inline float ps2_float_mul(float a, float b) { return a * b; }
+#else
 static inline float ps2_float_add(float a, float b)
 { return ps2_float_result((double)ps2_float_input(a) + (double)ps2_float_input(b)); }
 static inline float ps2_float_sub(float a, float b)
 { return ps2_float_result((double)ps2_float_input(a) - (double)ps2_float_input(b)); }
 static inline float ps2_float_mul(float a, float b)
 { return ps2_float_result((double)ps2_float_input(a) * (double)ps2_float_input(b)); }
+#endif
 static inline float ps2_float_div(float a, float b)
 {
     a = ps2_float_input(a); b = ps2_float_input(b);
@@ -97,8 +103,13 @@ static inline float ps2_float_nearest(double value)
     return (float)value;
 }
 
+#if defined(PS2_VITA_ARM) && !defined(PS2_VITA_EXACT)
+static inline float ps2_ee_add(float a, float b) { return a + b; }
+static inline float ps2_ee_sub(float a, float b) { return a - b; }
+#else
 static inline float ps2_ee_add(float a, float b) { ps2_ee_align(&a, &b); return ps2_float_add(a, b); }
 static inline float ps2_ee_sub(float a, float b) { ps2_ee_align(&a, &b); return ps2_float_sub(a, b); }
+#endif
 static inline float ps2_ee_div(float a, float b)
 {
     uint32_t y;

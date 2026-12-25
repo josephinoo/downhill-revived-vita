@@ -52,6 +52,9 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   menus with the pad, and a race with its riders and HUD. Not run to a finish line.
 - [x] 2026-12-24: speed, in Vita3K on a Mac in low power mode (so for comparison only): race fly-by 25-44
   fps, starting grid 16. In use: heap 116-125 MiB, GL 209 of 235 MiB.
+- [x] 2026-12-25: a race on the console runs at about 12 fps (7.8 to 12.9; 500 and 222 MHz, the profiler on), from 6.6
+  to 9.4 before the kept geometry was given to any loop. A picture's CPU time: game thread 62 to 71 ms, VU 59 to 71, GS
+  25 to 37, renderer 17 to 24, sound 25 to 35. 30 fps needs every thread under 33.
 - [ ] Page conversions and alpha uploads of the native renderer are not drawn; colours differ in places.
 - [ ] A race in Vita3K, then on the console with times per thread; GO or NO-GO for 30 FPS.
 
@@ -146,6 +149,15 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   and only there, a mesh gets a copy of its own vertices (`raw_apart`; `test_read` tells the emulator).
 - Shadows and the lens flare are off by default. The flare also needs the Z probe's read-back, which
   `gl_render.c` does not have: it was drawn through the hills.
+- The game's inline assembly for the PS2's vector units works on NEON registers in the Vita's build (`PS2_ASM_NATIVE` in
+  `ps2asm.c`) and no longer word by word through memory. `test_ps2asm_native.py` compares its 526 programs with the
+  portable C on random registers: none differs. A quarter of the game thread was in them; not timed on the console yet.
+- The particles' two VU1 loops (29C0, 2CE8) are native too, and the shared set-up (1AE0) keeps its registers in
+  registers: 26, 18 and 12 times as fast on a Mac as the translated blocks, the same results in 3,000 random rounds
+  each (`test_pass.c`, whose inputs owe nothing to the game's own order of calls). Not timed on the console yet.
+- The game and the VU thread, the two longest, have a core each to themselves; GS and sound share the other two with the
+  renderer. Read for this: celosia (Shadow of the Colossus recompiled for the Vita, GPL-3, no code taken), which found
+  its main thread waiting for memory 42 % of the time, prefetches by hand and moves whole subsystems to idle cores.
 
 ## Surprises
 
