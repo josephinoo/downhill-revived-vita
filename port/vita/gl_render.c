@@ -402,7 +402,10 @@ static void start(void)
     vglSetCircularPoolSize(4 << 20);   /* for vertices handed over from the CPU, 32 MiB unless said: all of ours are in buffers */
     const char *triangles = getenv("DHD_VITA_PARAM");   /* MiB for the GPU's list of triangles, 16 unless said */
     if (triangles && atoi(triangles) >= 16 && atoi(triangles) <= 48) vglSetParamBufferSize((uint32_t)atoi(triangles) << 20);
-    if (!vglInitExtended(0, SCREEN_W, SCREEN_H, 32 << 20, SCE_GXM_MULTISAMPLE_NONE)) say("vita gl: vglInitExtended said no");
+    /* The GPU smooths edges inside its tiles; it costs Z memory. vitaGL uses this for every frame buffer. DHD_VITA_MSAA: 0, 2 or 4. */
+    const char *smooth = getenv("DHD_VITA_MSAA");
+    const int samples = smooth ? atoi(smooth) : 2;
+    if (!vglInitExtended(0, SCREEN_W, SCREEN_H, 32 << 20, samples >= 4 ? SCE_GXM_MULTISAMPLE_4X : samples >= 2 ? SCE_GXM_MULTISAMPLE_2X : SCE_GXM_MULTISAMPLE_NONE)) say("vita gl: vglInitExtended said no");
     memory("after");
     if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER);
         compile("mesh_v", SHARK_VERTEX_SHADER); compile("mesh_f", SHARK_FRAGMENT_SHADER);
