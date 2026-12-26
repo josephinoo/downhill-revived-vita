@@ -492,6 +492,26 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `gl_render.c:timing()`'s double `mallinfo()`/`vglMemFree(VGL_MEM_ALL)` calls grew past 3 s on the second track and
   self-retriggered every frame (0.3 fps) because `since` stored entry time, and `sceGsExecStoreImage` still drains VU+GS
   synchronously on Vita (`host_fault_guard_here() == 0`) for the lens flare Z probe (`+10-17 ms` pipeline bubbles).
+- Where the frame rate stands before the build below (console log of 2026-12-26, 107 race windows, 444 and 500 MHz): median 18.1 fps; CPU
+  a picture `game` 43.8 ms, `vu` 40.6, `gs` 27.7, `native` 25.7, `sound` 16.1, 159 ms in all. 30 fps gives each thread 33.3 ms and
+  the four cores 133 ms; 60 fps gives 16.7 and 67. The threads run side by side, so `game` and `vu` set the rate: a renderer on
+  sceGxm instead of vitaGL lowers `native` alone and was not started. Left4Dead2Vita (GPL-3.0-or-later, no code taken) measured 2 to 4 us
+  of vitaGL a draw on a PS Vita; ours takes about 45 us a draw, so most of that is not proven to be vitaGL's.
+- Host units compile with GCC LTO (`DHD_VITA_LTO=0` turns it off); `DHD_VITA_PGO=generate|use` with `pgo.inc` and
+  `gcov_stream_split.py` is there and was never run on a console. `timing()` no longer walks the heap (`DHD_VITA_MEM_STATS=1` does,
+  and only then are the log's MiB real), and the lens flare's Z probe answers 0 without waiting for the VU and GS threads.
+  State trace in Vita3K, 4200 fields with riding: every column the same as the build of 2026-12-25 (a trace keeps the old Z probe path).
+  A race without a trace runs there too. Speed on the console: not measured yet.
+- That build (LTO, no Z probe wait) on the console, 500 MHz: 22.4 fps median in a race; with a like number of draws at 500 MHz 17.6 became
+  20.6. LTO itself changed the cycles a picture of no thread that sets the rate. A second race with the profiler on: 24.5 fps median,
+  slowest thread 36.6 ms (median). The game thread has no single big function: `func_0021B8A8` 9.1 %, VU0 programs 14 %, `func_00213C08` 4.4 %.
+- `block_hash` was 10.7 % of the VU thread: it read all of the blocks sent by address, 800 KB a picture, to find them unchanged.
+  `block_source.inc` now compares a quarter of each in turn (`test_blocks.c`: a changed word is seen within four looks), and the
+  record's VIF codes every time. State trace, 4200 fields: the same. Speed on the console: not measured yet.
+- Jagged edges: the picture is 768 x 672 (`DHD_SCALE=1.5`) stretched to 960 x 544. `smooth_f.cg` softens the scene's
+  edges in the way of FXAA, before the HUD is drawn (the boundary of `hud.rs`): on the whole picture it broke up the letters, which
+  the player saw at once. It takes GPU time only (`DHD_VITA_SMOOTH=0`: off). Seen in Vita3K; its cost on the console is not measured.
+  Mount & Blade: Warband Vita (looked at, no code taken) has no anti-aliasing either: it draws at the screen's own 960 x 544.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

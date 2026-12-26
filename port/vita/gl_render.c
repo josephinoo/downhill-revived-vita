@@ -45,6 +45,8 @@ struct DhdrSurface { int unused; };
 typedef struct Corner { float x, y, z, w, u, v, f, r, g, b, a; } Corner;
 
 static GLuint program, white, spare_name, spare_frame;
+static GLuint smooth;                 /* shaders/smooth_f.cg, the scene's under the HUD; DHD_VITA_SMOOTH=0: none */
+static GLint smooth_wvp, smooth_texel;
 static uint32_t spare_w, spare_h;
 static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog_colour;
 static float scene_fog_colour[4];
@@ -376,6 +378,20 @@ static void make_program(void)
     static const float zero_fog[4] = {0, 0, 0, 1};
     glUniform4fv(u_fog_colour, 1, zero_fog);
     glUniform1i(glGetUniformLocation(program, "tex"), 0);
+    const char *soft = getenv("DHD_VITA_SMOOTH");
+    if (!soft || atoi(soft)) {
+        smooth = glCreateProgram();
+        glAttachShader(smooth, shader(GL_VERTEX_SHADER, "app0:scene_v.gxp"));
+        glAttachShader(smooth, shader(GL_FRAGMENT_SHADER, "app0:smooth_f.gxp"));
+        glBindAttribLocation(smooth, at_position, "position"); glBindAttribLocation(smooth, at_uv, "texcoord"); glBindAttribLocation(smooth, at_colour, "color");
+        glLinkProgram(smooth);
+        glUseProgram(smooth);
+        static const float same[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        glUniform4fv(glGetUniformLocation(smooth, "texmat"), 4, same);
+        smooth_wvp = glGetUniformLocation(smooth, "wvp"); smooth_texel = glGetUniformLocation(smooth, "texel");
+        glUniform1i(glGetUniformLocation(smooth, "tex"), 0);
+        glUseProgram(program);
+    }
     glEnableVertexAttribArray(at_position); glEnableVertexAttribArray(at_uv); glEnableVertexAttribArray(at_colour);
     gl_state_reset();
     gls.program = program;
@@ -429,7 +445,8 @@ static void start(void)
     memory("after");
     if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER);
         compile("mesh_v", SHARK_VERTEX_SHADER); compile("mesh_f", SHARK_FRAGMENT_SHADER);
-        compile("mesh_opaque_f", SHARK_FRAGMENT_SHADER); compile("skin_v", SHARK_VERTEX_SHADER); }
+        compile("mesh_opaque_f", SHARK_FRAGMENT_SHADER); compile("skin_v", SHARK_VERTEX_SHADER);
+        compile("smooth_f", SHARK_FRAGMENT_SHADER); }
     make_program();
     static const uint32_t pixels[64] = {[0 ... 63] = 0xFFFFFFFF};
     glGenTextures(1, &white);
@@ -714,6 +731,23 @@ static void copy_as(float env, int mask, float x0, float y0, float x1, float y1,
 static void copy_quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1)
 {
     copy_as(4, 15, x0, y0, x1, y1, u0, v0, u1, v1);
+}
+
+/* copy_quad with the edges softened: texel is one pixel of the bound picture. */
+static void smooth_quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, const float texel[2])
+{
+    const Corner q[6] = {{x0, y0, 0, 1, u0, v0, 1, 1, 1, 1, 1}, {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1, 1},
+                         {x1, y0, 0, 1, u1, v0, 1, 1, 1, 1, 1}, {x1, y1, 0, 1, u1, v1, 1, 1, 1, 1, 1}, {x0, y1, 0, 1, u0, v1, 1, 1, 1, 1, 1}};
+    const GLuint plain = program;
+    set_blend(0, 0, 0, 0);
+    set_depth(0, 0, 0);
+    set_color_mask(7);   /* the target's alpha is the game's */
+    use_program(smooth);
+    glUniform4fv(smooth_wvp, 4, projection);
+    glUniform2fv(smooth_texel, 1, texel);
+    program = smooth; program_wvp_gen = projection_gen;   /* draw_corners draws with this one; its matrix is set */
+    draw_quad(q);
+    program = plain; program_wvp_gen = projection_gen - 1;
 }
 
 /* The whole target in one colour, and its Z to 0 (depth). glClear and glScissor draw nothing here: vitaGL
@@ -1013,6 +1047,25 @@ static GLuint spare_copy(const Surface *s)
     return spare_name;
 }
 
+/* The scene's edges are softened once a picture, before the HUD goes over it, so that letters stay sharp. The HUD begins at
+   the first draw without a depth test after a tested one, on a surface the screen shows (port/render/src/native/hud.rs). */
+static uint64_t shown_surfaces, scene_begun, scene_softened;   /* a bit a surface */
+static void soften_scene(const DhdrCommand *c)
+{
+    const uint64_t bit = 1ull << c->target;
+    if (!smooth || !(shown_surfaces & bit) || scene_softened & bit) return;
+    if ((c->depth_key & 3) >= 2) { scene_begun |= bit; return; }
+    if (!(scene_begun & bit)) return;
+    scene_softened |= bit;
+    const Surface *s = &drawing->surface[c->target];
+    const GLuint copied = spare_copy(s);
+    const float texel[2] = {1.0f / spare_w, 1.0f / spare_h};
+    aim(c->target, -1);
+    bind_tex(copied);
+    sampler(1, 1, 1);
+    smooth_quad(0, 0, s->w, s->h, 0, 0, (float)s->w / spare_w, (float)s->h / spare_h, texel);
+}
+
 /* ---- the scissor, on the CPU: the GS interpolates every value linearly on the screen, so a cut is exact ---- */
 
 static DhdrVertex *cut;
@@ -1262,6 +1315,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     uint32_t mask = c->color_mask, key = c->blend_key, src = key >> 1 & 31, dst = key >> 6 & 31, op = key >> 11 & 7;
     if (key & 1 && src == D3D_ZERO && dst == D3D_ONE) { key = 0; mask &= 8; }   /* pipelines.rs without_kept_colour */
     if (!mask && !(c->depth_key & 4)) return;
+    if (mask & 7) soften_scene(c);
     if (key & 1 && flags & F_PREMULTIPLIED && src == D3D_ONE) src = D3D_SA;     /* As stops at 1 here */
     /* vitaGL has no blend colour: FIX goes in as the pixel's alpha (the target's alpha is then left alone) */
     int fixed = key & 1 && (src == D3D_F || src == D3D_IF || dst == D3D_F || dst == D3D_IF);
@@ -1533,6 +1587,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     ring_at = ring_index_at = 0;
     bound_target = bound_depth = -2;
     gl_state_reset();
+    scene_begun = scene_softened = 0;
     raw_upload(p, indices, index_count);
     const char *pattern = getenv("DHD_VITA_PATTERN");
     for (uint32_t i = 0; i < p->command_count && !(pattern && *pattern == '2'); i++) {
@@ -1551,6 +1606,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
         out->shown = 1; out->display_width = p->movie_width; out->display_height = p->movie_height;
     } else if (p->display_surface != -1) {
         n->display = p->display_surface;
+        if (n->display >= 0) shown_surfaces |= 1ull << n->display;
         memcpy(n->shown, p->display, sizeof n->shown);
         out->shown = 1; out->display_width = p->display[5]; out->display_height = p->display[6];
     }

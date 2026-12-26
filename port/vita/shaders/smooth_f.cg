@@ -1,0 +1,22 @@
+/* The scene, before the HUD goes over it, with its stair-stepped edges softened, after the idea of FXAA (Timothy Lottes, public
+   domain): where the brightness around a pixel differs, it is averaged along the edge. Flat parts stay as they are.
+   texel: one pixel of the picture, in texture coordinates. */
+float4 main(float2 at : TEXCOORD0, uniform sampler2D tex, uniform float2 texel)
+{
+    const half3 luma = half3(0.299h, 0.587h, 0.114h);
+    half3 m = (half3)tex2D(tex, at).rgb;
+    half nw = dot((half3)tex2D(tex, at + texel * float2(-0.5f, -0.5f)).rgb, luma);
+    half ne = dot((half3)tex2D(tex, at + texel * float2(0.5f, -0.5f)).rgb, luma);
+    half sw = dot((half3)tex2D(tex, at + texel * float2(-0.5f, 0.5f)).rgb, luma);
+    half se = dot((half3)tex2D(tex, at + texel * float2(0.5f, 0.5f)).rgb, luma);
+    half c = dot(m, luma);
+    half low = min(c, min(min(nw, ne), min(sw, se))), high = max(c, max(max(nw, ne), max(sw, se)));
+    half2 along = half2((sw + se) - (nw + ne), (nw + sw) - (ne + se));
+    half small = max((nw + ne + sw + se) * 0.03125h, 0.0078125h);
+    float2 step = clamp(along / (min(abs(along.x), abs(along.y)) + small), -8.h, 8.h) * texel;
+    half3 near = 0.5h * ((half3)tex2D(tex, at - step * 0.16667f).rgb + (half3)tex2D(tex, at + step * 0.16667f).rgb);
+    half3 wide = near * 0.5h + 0.25h * ((half3)tex2D(tex, at - step * 0.5f).rgb + (half3)tex2D(tex, at + step * 0.5f).rgb);
+    half w = dot(wide, luma);
+    half3 soft = (w < low || w > high) ? near : wide;
+    return float4(high - low < max(0.04h, high * 0.125h) ? m : soft, 1.f);
+}
