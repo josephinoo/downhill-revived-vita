@@ -1147,6 +1147,17 @@ static void vif_words(Vif *v, const uint32_t *words, uint32_t n)
                 v->addr = (code & 0x3FF) + (code & 0x8000 ? v->tops : 0);
                 v->have = v->written = v->buf_words = v->bit = 0;
                 if (block_record.on | owed_live) block_unpack(v, unpack, num);
+                if (num <= 4 && v->wl == 1 && !v->mode && (v->addr & 1023) + (num - 1) * v->cl < 1024) {
+                    const uint32_t used = unpack_small((uint32_t *)data_mem(1) + (v->addr & 1023) * 4, v->cl * 4, unpack,
+                                                       code & 0x4000, v->mask, words + i, n - i, num);
+                    if (used) {
+                        v->written = num;
+                        v->addr += num * v->cl;
+                        v->have = used;
+                        i += used;
+                        continue;
+                    }
+                }
                 const uint32_t all = unpack_words(v, unpack, num);
                 if (all && all <= n - i) {
                     unpack_run(v, words + i, all);

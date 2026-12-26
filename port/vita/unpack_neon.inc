@@ -5,6 +5,26 @@
 
 /* vectors of an UNPACK in mode 0 to mem[addr], mem[addr + stride]... (quadwords), all of them in cycle 0; 0, with nothing
    written, for what the code in vif.c has to do. mask: the masked forms' first row; row/col0: VIF row/col[0] for masked fills. */
+/* Six UNPACKs in ten of a race bring one to four vectors: whole ones (0x6C), or a byte each for one column with the others
+   masked (0x72). The words used, or 0: another form, or not all of it here. The caller has the addresses in the memory. */
+static inline uint32_t unpack_small(uint32_t *to, uint32_t step, uint32_t cmd, uint32_t usn, uint32_t mask,
+                                    const uint32_t *words, uint32_t left, uint32_t vectors)
+{
+    if (cmd == 0x6C && vectors * 4 <= left) {
+        for (uint32_t k = 0; k < vectors; k++, to += step) vst1q_u32(to, vld1q_u32(words + k * 4));
+        return vectors * 4;
+    }
+    if (cmd == 0x72 && left) {
+        const uint32_t open = ~mask & 0xFF;   /* 3 at the column that is written */
+        if (open != 3 && open != 0xC && open != 0x30 && open != 0xC0) return 0;
+        to += (uint32_t)__builtin_ctz(open) / 2;
+        for (uint32_t k = 0, four = words[0]; k < vectors; k++, to += step, four >>= 8)
+            *to = usn ? four & 0xFF : (uint32_t)(int32_t)(int8_t)four;
+        return 1;
+    }
+    return 0;
+}
+
 __attribute__((noinline))
 static int unpack_neon(uint32_t *mem, uint32_t qwords, uint32_t addr, uint32_t stride, uint32_t cmd, int usn, uint32_t mask,
                        const uint32_t *row, uint32_t col0, const uint32_t *words, uint32_t vectors)

@@ -7,7 +7,7 @@
 int main(void)
 {
     static uint32_t a[4096], b[4096];
-    unsigned done = 0, of[32] = {0};
+    unsigned done = 0, of[32] = {0}, small[32] = {0};
     for (unsigned t = 0; t < 400000; t++) {
         srand(t);
         static const uint8_t masks[] = {0xF0, 0x50, 0xA0, 0x60, 0x90, 0xFC, 0xF3, 0xCF, 0x3F, 0x00, 0x55};
@@ -39,11 +39,19 @@ int main(void)
                 }
             }
         }
+        if (vectors <= 4 && addr + (vectors - 1) * stride < 1024) {   /* the short way: the same memory, and all the words */
+            static uint32_t c[4096];
+            for (unsigned i = 0; i < 4096; i++) c[i] = i * 77u + t;
+            const uint32_t used = unpack_small(c + addr * 4, stride * 4, cmd | 0x60, usn, mask, words, (uint32_t)(size / 4), vectors);
+            if (used && (used != size / 4 || memcmp(c, b, sizeof c))) { printf("FAIL short, trial %u: command %02X\n", t, cmd); return 1; }
+            if (used) small[cmd]++;
+            if (used && size > 4 && unpack_small(c + addr * 4, stride * 4, cmd | 0x60, usn, mask, words, (uint32_t)(size / 4 - 1), vectors)) { puts("FAIL short: words missing"); return 1; }
+        }
         if (memcmp(a, b, sizeof a)) { printf("FAIL trial %u: command %02X usn %u mask %02X, %u vectors at %u by %u\n", t, cmd, usn, mask, vectors, addr, stride); return 1; }
         free(words);
     }
     printf("unpack_neon: %u commands as the rules say; forms", done);
     for (int i = 0; i < 32; i++) if (of[i]) printf(" %02X:%u", i, of[i]);
-    puts("");
+    printf("; short 0C:%u 12:%u\n", small[0x0C], small[0x12]);
     return 0;
 }

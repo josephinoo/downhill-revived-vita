@@ -571,6 +571,11 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `vu_arith` clamps its operands and no longer its result too: 4 % less code there, the race the same, 4201 fields.
 - Leaving out more small objects (`DHD_VITA_TINY`, 6 now) does not pay: 14 leaves out 35 of 650 nodes and with them the clock's colon and
   the map's marker; 24 leaves out 80, and the clock, the score and a cable car's pulley go. The HUD's parts are nodes of the same walk.
+- Six UNPACKs in ten that reach `vif_words` in a race bring one to four vectors (about 3400 a picture): `unpack_small` stores them without
+  the general way. Simulated: 76 to 39 cycles for one V4-32 vector, 85 to 50 for two masked bytes, about 0.25 ms of the VU thread at 500
+  MHz, not measured on the console. `test_unpack.c` compares it with the rules; the race the same, 4201 fields.
+- Dropped, measured first: leaving out whole groups of nodes. The game does it already (a group node out of view skips its children).
+- `host_wait_wall` on the game thread is 0.7 % of the race; the 8.5 % of the whole console profile is menus and loading.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
