@@ -552,9 +552,13 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   then timed by `llvm-mca -mcpu=cortex-a9` (no cache misses counted). Cycles a call, before the direct way, with it, and without that clamp:
   0x0 264, 237, 225; 0x5E8 525, 506, 349; 0x2E0 608, 559, 473; 0x8D0 881, 839, 733; 0xBD0 260, 179, 151. The registers and memory
   left are the same in the ten programs of the scene walk.
-- Open: the sun's flare shows through mountains. The probe has always answered 0 here, but answering "covered" (all its words
-  0xFFFFFF, in `sceGsExecStoreImage`'s Vita branch) left it on the screen in a race too, so the cause is elsewhere, or that branch is not
-  the one taken.
+- The sun's flare showed through mountains: its Z probe was always answered 0, "nothing before it". Now `vita_depth_answer`
+  (`gl_render.c`) reads the Z buffer that the GPU stored last, a picture or two old, and waits for nobody. The widest Z buffer at the
+  probe's page is the scene's: one of 64 x 64 starts there too. With every probe answered "covered" (`DHD_VITA_SUN=2`) the flare goes.
+  Vita3K does not show the CPU the GPU's depth, so whether the real answer is right is for the console to say (`vita sun:` lines in the log).
+  An earlier note here said that "covered" did not help: that test ran a build without the change (next point).
+- `build_arm.py` built the core's ARM units anew only when `dhd_core.wasm`, `ps2asm*` or `recomp.h` changed. A change under
+  `PS2_VITA_ARM` in any other file leaves the wasm as it was, and was left out without a word. All of the port's sources count now.
 - Those, traced over 4200 fields against the build before: the game's memory, the CPU, the sound column, the GS registers and its memory are
   the same. With `DHD_VITA_BLOCKS=0` every column is the same (900 fields). With blocks on, VU1's memory differs (it is owed), and so do
   the GS packets of a few menu fields: 588 and 591 with either build, 589 and 597 with the new one. There one or two words of a vertex
@@ -576,6 +580,28 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   MHz, not measured on the console. `test_unpack.c` compares it with the rules; the race the same, 4201 fields.
 - Dropped, measured first: leaving out whole groups of nodes. The game does it already (a group node out of view skips its children).
 - `host_wait_wall` on the game thread is 0.7 % of the race; the 8.5 % of the whole console profile is menus and loading.
+- Two more by hand: 0x5E8 (an object's axes by four matrices) 329 to 252 cycles, 0x2E0 (a box against the view) 477 to 398, simulated.
+  The CPU's state is the same after 60 random runs of each.
+- Blocks sent by address: an eighth of each is compared a look, not a quarter. A change of a few words may show up to seven turns late.
+- On the console (2026-12-26, 500 MHz, race medians): with the mipmaps, the sharper `smooth_f`, the profile-guided build and the work above
+  19.5 fps, against 22.5 of the build before all that. CPU a picture at like places of the race: `game` the same (28-35 ms), `vu` some
+  10 % less, `native` 21 to 45 ms. Making the smaller levels took 4.3 ms a texture, up to 10 ms a picture. The mipmaps are off by
+  default again and `smooth_f` is the one of 1450fb3f; which of the two cost the most is not known.
+  Tried there too, and taken back: helper threads kept off the first two cores. Those cores were no freer for it.
+- That build without mipmaps and with the old `smooth_f`, on the console: 22.6 fps, `native` 27 ms, no stall in the race. The flare's probe
+  reads real depths there. The game's thread works 28 to 32 ms a picture in the first minute and waits some 9 ms more; the sound's cost goes
+  from 8 to 23 ms a picture at times, and some of the drops to 17-19 fps come then.
+- `mix_block` mixes four samples of a voice or a stream at once (`gaussian_four`), and its short way takes voices that end, moving envelopes
+  and a voice block's last three samples too. `llvm-mca`: some 50 to 75 cycles a sample before, 20 to 34 now. The same samples as the long
+  way (`test_sound.c` `test_run_envelopes`); the race the same, 4201 fields. The log says how long the game waits for the sound:
+  every sound command waits for all the ticks asked for.
+- On the console, over the same stretch of a race as the build before (25 samples each, one run each): the sound's worst cost 14.3 ms
+  a picture instead of 23.9, its median 9.8 instead of 12.3; two samples under 20 fps instead of seven; the median fps the same
+  (23.6 and 23.2). The game waited some 4 ms a picture for the sound there, 5 to 8 later, up to 16. The race's end, not reached
+  before, runs at 14.5 to 16 fps with some 60 % more geometry.
+- `sif_poll` now puts a sound command off while the sound's thread is mixing (30 ms at most) instead of waiting for it: the game finds
+  the reply at a later poll, as on the PS2. State traces mix on the game's thread, so they do not cover this. Not measured on the
+  console yet.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

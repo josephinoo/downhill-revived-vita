@@ -7,24 +7,24 @@ It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived)
 a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
 hardware replaced by native code. It is not an emulator.
 
-**There is no release yet, and it is not playable on a console yet.** In the Vita3K emulator the port
-starts, shows its menus and enters a race. On a real PS Vita it does too, but far too slowly to play.
+**There is no release yet.** On a real PS Vita the port starts, shows its menus at about 30 fps and runs races at
+about 20 to 26 fps, with drops to 15. The goal, a steady 30 fps in a race, is not reached yet.
 
 ## State
 
-| Area | State (Vita3K, December 2026) |
+| Area | State (December 2026) |
 |---|---|
 | Menus, rider and bike selection | Work with the console's buttons |
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
-| Speed | The goal is a steady 30 fps. Not reached: in Vita3K about 50 to 56 fps in a race's fly-by, 23 to 28 at the starting grid |
-| Real PS Vita | Menus at 6 to 22 fps, a race at 3 to 5: not playable yet. Speed in Vita3K says nothing about the console's |
+| Speed on a PS Vita | Menus about 30 fps; races about 20 to 26, down to 15 in the heaviest places. Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
-| Sound, memory card saves | Not tested |
+| Sound | Works |
+| Memory card saves | Not tested |
 | Movies | Skipped at the start |
 | Online | Not planned for the Vita |
 
-Shadows and the sun's lens flare are off, to save time on the console.
+Shadows are off, to save time on the console.
 
 ## Controls
 
