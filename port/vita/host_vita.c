@@ -67,6 +67,34 @@ __attribute__((used)) int __wrap_memcmp(const void *a, const void *b, size_t n)
 }
 
 /* newlib's gives the heap back while the other threads still run on it. */
+/* newlib's getenv compares the name with every variable, and a picture asks for dozens: 1 % of the game thread. The
+   answers are kept until a variable changes; an entry is never written again, so any thread may read it. */
+typedef struct { const char *value; char name[]; } Asked;
+static Asked *asked[1024];
+char *__real_getenv(const char *name);
+int __real_setenv(const char *name, const char *value, int over);
+int __real_unsetenv(const char *name);
+__attribute__((used)) char *__wrap_getenv(const char *name)
+{
+    uint32_t h = 2166136261u;
+    size_t n = 0;
+    for (; name[n]; n++) h = (h ^ (uint8_t)name[n]) * 16777619u;
+    Asked **at = &asked[(h ^ h >> 16) % 1024], *a = __atomic_load_n(at, __ATOMIC_ACQUIRE);
+    if (a) return strcmp(a->name, name) ? __real_getenv(name) : (char *)a->value;   /* two names in one place: the first has it */
+    char *value = __real_getenv(name);
+    if ((a = malloc(sizeof *a + n + 1))) {
+        a->value = value; memcpy(a->name, name, n + 1);
+        Asked *none = NULL;
+        if (!__atomic_compare_exchange_n(at, &none, a, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) free(a);
+    }
+    return value;
+}
+/* The old entries stay allocated: another thread may be reading one. */
+static void forget_asked(void) { for (unsigned i = 0; i < 1024; i++) __atomic_store_n(&asked[i], NULL, __ATOMIC_RELEASE); }
+__attribute__((used)) int __wrap_setenv(const char *name, const char *value, int over)
+{ const int r = __real_setenv(name, value, over); forget_asked(); return r; }
+__attribute__((used)) int __wrap_unsetenv(const char *name) { const int r = __real_unsetenv(name); forget_asked(); return r; }
+
 __attribute__((used)) void __wrap__exit(int code)
 {
     callers("exit", code);

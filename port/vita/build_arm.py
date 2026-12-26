@@ -15,6 +15,41 @@ ARM = ["--target=thumbv7a-none-eabihf", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloa
        "-ffunction-sections", "-fdata-sections", "-fno-short-enums", "-w",
        "-mllvm", "-trap-unreachable", "-mllvm", "-no-trap-after-noreturn"]   # not on into the next function
 HOT_UNITS = set()
+MERGED = set()   # the units the race runs most, optimised as one (merge)
+PROFILE = ROOT / "port/vita/core.profdata"   # pgo_profile.py made it from a training version's race
+
+
+def profile_flags():
+    """DHD_VITA_PGO: generate counts what runs (pgo.inc), off leaves the profile out."""
+    mode = os.environ.get("DHD_VITA_PGO", "use")
+    names = ["-mllvm", "-static-func-full-module-prefix=false"]
+    if mode == "generate":
+        return ["-fprofile-generate", "-mllvm", "-disable-vp", *names]
+    return [f"-fprofile-use={PROFILE}", *names] if mode == "use" and PROFILE.exists() else []
+
+
+MERGE_RUNS = 20000   # calls in the profile's races
+
+
+def profile_runs():
+    """How often the profile's races called each of the core's functions."""
+    if os.environ.get("DHD_VITA_PGO", "use") != "use" or not PROFILE.exists():
+        return {}
+    text = run([LLVM / "llvm-profdata", "merge", "-text", PROFILE, "-o", "/dev/stdout"], check=True).stdout
+    return {plain(name): int(first) for name, first in
+            re.findall(r"^w2c_core_(\w+)\n# Func Hash:\n\d+\n# Num Counters:\n\d+\n# Counter Values:\n(\d+)$", text, re.M)}
+
+
+def merge(parts):
+    """The hot units as one object: a small function called from another unit goes into its caller."""
+    whole, obj = OUT / "merged.bc", OUT / "merged.o"
+    for step in ([LLVM / "llvm-link", *parts, "-o", whole],
+                 [LLVM / "opt", "-passes=lto<O2>", "-mcpu=cortex-a9", "-mattr=+neon", whole, "-o", whole],
+                 [LLVM / "clang", *ARM, "-O2", "-Xclang", "-disable-llvm-passes", "-x", "ir", "-c", whole, "-o", obj]):
+        p = run(step)
+        if p.returncode:
+            sys.exit("merge: " + p.stderr[-1500:])
+    return obj
 
 
 def run(args, **more):
@@ -74,6 +109,8 @@ def table(prepared):
     hot = {n.removeprefix("w2c_core_") for n in (ROOT / "port/vita/hot_functions.txt").read_text().split()}
     HOT_UNITS.clear()
     HOT_UNITS.update(code_unit[fn] for fn in hot if fn in code_unit)
+    MERGED.clear()
+    MERGED.update(code_unit[fn] for fn, runs in profile_runs().items() if runs >= MERGE_RUNS and fn in code_unit)
     calls = "".join(f"""wasm_rt_function_ptr_t *arm_table_{n}(w2c_core *core, u32 at)
 {{
     if (at >= core->w2c_T{n}.size || !core->w2c_T{n}.data[at].func) {{
@@ -174,8 +211,14 @@ def compile_unit(job):
     if not any(r[0] == "arm" for r in rows):
         obj.unlink(missing_ok=True)
         return unit, None, rows, ""
-    opt = "-O2" if unit.startswith("port/") or unit in HOT_UNITS else "-Os"
-    p = run([LLVM / "clang", *ARM, opt, "-x", "ir", "-c", "-", "-o", obj], input=p.stdout)
+    opt = "-O2" if PROFILE.exists() or unit.startswith("port/") or unit in HOT_UNITS else "-Os"   # the profile says what is cold
+    if unit in MERGED:
+        obj.unlink(missing_ok=True)
+        obj = obj.with_suffix(".bc")
+        opt = ["-O2", "-flto", "-emit-llvm"]
+    else:
+        opt = [opt]
+    p = run([LLVM / "clang", *ARM, *opt, *profile_flags(), "-x", "ir", "-c", "-", "-o", obj], input=p.stdout)
     return (unit, None, rows, "back: " + p.stderr[-400:]) if p.returncode else (unit, obj, rows, "")
 
 
@@ -185,7 +228,7 @@ def main():
     prepared = max((p for p in ROOT.glob("build/host64-*") if (p / "chunks").is_dir()), key=lambda p: (p / "prepared.json").stat().st_mtime)
     TABLE = "\n".join(table(prepared)) + "\n"
     source = pathlib.Path(__file__).with_name("arm_pass.cpp")
-    key = hashlib.sha256(b"".join([pathlib.Path(__file__).read_bytes(), source.read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
+    key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
                                    *(p.read_bytes() for p in sorted((pathlib.Path(wasm.PORT_OUT) / "runtime").glob("ps2asm*.[ch]")) + [pathlib.Path(wasm.PORT_OUT) / "runtime/recomp.h"]
                                      + sorted((WASM / "recomp").glob("*.c")))])).hexdigest()
     if (OUT / "key").exists() and (OUT / "key").read_text() == key:
@@ -199,7 +242,11 @@ def main():
         sys.exit(plugin.stderr[-2000:])
     with ThreadPoolExecutor(int(os.environ.get("DHD_JOBS", "6"))) as pool:
         done = list(pool.map(compile_unit, [j for j in units() if re.search(os.environ.get("DHD_ARM_ONLY", ""), j[0])]))
-    objects = [str(o) for _, o, _, _ in done if o]
+    objects = [str(o) for _, o, _, _ in done if o and o.suffix == ".o"]
+    parts = [o for _, o, _, _ in done if o and o.suffix == ".bc"]
+    if parts:
+        objects.append(str(merge(parts)))
+        print("arm: %d units merged" % len(parts))
     (OUT / "objects.txt").write_text("\n".join(objects) + "\n")
     count, why = collections.Counter(), collections.Counter()
     with open(OUT / "report.txt", "w") as f:
@@ -211,6 +258,8 @@ def main():
                 if kind == "core":
                     why[re.sub(r"(calls|data|signature:) .*", r"\1 ...", reason)] += 1
                 f.write(f"{unit}\t{kind}\t{name}\t{reason}\n")
+    if count["units failed"]:   # they would run from the core, several times slower, without a word
+        sys.exit("arm: units failed: " + "; ".join(f"{u}: {e[-300:]}" for u, _, _, e in done if e))
     print("arm:", dict(count), "| stayed in the core:", why.most_common(8))
     if not os.environ.get("DHD_ARM_ONLY"):
         (OUT / "key").write_text(key)
