@@ -14,7 +14,7 @@ typedef struct {
 } VifState;
 typedef struct { uint32_t written[32]; uint32_t summary; VifState start, end; uint32_t run, runs; } BlockKept;
 typedef struct { uint32_t hash[2], words; uint16_t kept; uint8_t state; } Block;   /* 0 free, 1 seen, 2 kept, 3 not (kept: times seen since) */
-typedef struct { uint32_t at, low; uint16_t base, lows; MeshStatic *batch; MeshPose *pose; uint32_t header[4]; } BlockRun;   /* no batch: a setup, a pass (pose), or the end */
+typedef struct { uint32_t at, code, low; uint16_t base, lows; MeshStatic *batch; MeshPose *pose; uint32_t header[4]; } BlockRun;   /* no batch: a setup, a pass (pose), or the end */
 typedef struct { uint32_t at, w[4]; } BlockLow;
 static Block *blocks;
 static BlockKept *block_kept;
@@ -26,41 +26,14 @@ static uint32_t owed_need[BLOCK_OWED][28] __attribute__((aligned(16)));   /* wor
 static uint32_t owed_summary[BLOCK_OWED];
 static uint16_t owed_live;
 static uint32_t owed_any[32] __attribute__((aligned(16)));   /* every owed[].need together */
-static struct { int on, ok; const uint32_t *words; uint32_t at, run, low, fresh[32]; uint8_t fields[1024]; MeshPose *pose; } block_record;
+static struct { int on, ok; const uint32_t *words; uint32_t n, at, run, low, fresh[32]; uint8_t fields[1024]; MeshPose *pose; } block_record;
 static struct { const uint32_t *words; uint32_t at; VifState start; Vif after; int broken; } block_play;
 uint32_t vif_block_source;              /* graphics_queue.c: the guest address of the words, 0 when not known */
 #include <stdatomic.h>
 int vif_block_by_address;               /* the words are the game's own memory, not a copy in the queue */
 unsigned vita_block_counts[8];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys,
                                            words that came by address, blocks that changed under their address */
-/* Blocks that came the same from the same place BLOCK_STEADY times: the game's thread sends their address and no copy
-   (feed_words). The hash is still taken of every one, here, from the game's memory: one that changed is left out of
-   that picture (its new words may be half written) and is copied from then on. The VU thread writes, the game's reads. */
-enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001 };
-typedef struct { uint32_t at, words, hash[2]; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_* */
-static BlockSource block_sources[BLOCK_SOURCES];
-static inline BlockSource *block_source(uint32_t at, uint32_t words) { return &block_sources[(at >> 4 ^ at >> 17 ^ words * 5) % BLOCK_SOURCES]; }
-int vita_block_steady(uint32_t at, uint32_t words)
-{
-    static int on = -1;
-    if (on < 0) { const char *v = getenv("DHD_VITA_BY_ADDRESS"); on = !v || atoi(v); }
-    if (!on) return 0;
-    BlockSource *s = block_source(at, words);
-    return atomic_load_explicit(&s->state, memory_order_acquire) == SOURCE_READY && s->at == at && s->words == words;
-}
-static void block_source_seen(uint32_t at, uint32_t words, const uint32_t hash[2])
-{
-    BlockSource *s = block_source(at, words);
-    const uint32_t state = atomic_load_explicit(&s->state, memory_order_relaxed);
-    const int own = s->at == at && s->words == words;
-    if (state == SOURCE_READY || (state == SOURCE_COPIED && own)) return;
-    if (own && s->hash[0] == hash[0] && s->hash[1] == hash[1]) {
-        atomic_store_explicit(&s->state, state + 1 >= BLOCK_STEADY ? SOURCE_READY : state + 1, memory_order_release);
-        return;
-    }
-    atomic_store_explicit(&s->state, 0, memory_order_release);
-    s->at = at; s->words = words; s->hash[0] = hash[0]; s->hash[1] = hash[1];
-}
+#include "block_source.inc"
 
 static inline void vif_state_save(VifState *s, const Vif *v)
 {
@@ -84,29 +57,6 @@ static inline void vif_state_make(Vif *v, const VifState *s)
 
 static void vif_words(Vif *v, const uint32_t *words, uint32_t n);
 static void block_refuse(void) { block_record.ok = 0; }   /* a program or GS data in the block */
-
-static void block_hash(const uint32_t *words, uint32_t n, uint32_t out[2])
-{
-    const uint32x4_t by = vdupq_n_u32(0x01000193u);
-    uint32x4_t a = {n, 1, 2, 3}, b = {4, 5, 6, 7}, c = {8, 9, 10, 11}, d = {12, 13, 14, 15};
-    const uint32_t *p = words, *const end = words + (n & ~15u);
-    uint32_t tail = 0;
-    /* Cortex-A9 NEON 32-bit multiply is half-rate; mix with 1-cycle add/xor/shift per quadword. */
-    for (; p < end; p += 16) {
-        __builtin_prefetch(p + 64); __builtin_prefetch(p + 72);   /* the A9 has lines of 32 bytes */
-        a = veorq_u32(vaddq_u32(a, vld1q_u32(p)), vshlq_n_u32(a, 5));
-        b = veorq_u32(vaddq_u32(b, vld1q_u32(p + 4)), vshlq_n_u32(b, 7));
-        c = veorq_u32(vaddq_u32(c, vld1q_u32(p + 8)), vshlq_n_u32(c, 11));
-        d = veorq_u32(vaddq_u32(d, vld1q_u32(p + 12)), vshlq_n_u32(d, 13));
-    }
-    for (const uint32_t *const stop = words + n; p < stop; p++) tail = (tail ^ *p) * 0x01000193u;
-    a = vmlaq_u32(b, a, by); a = vmlaq_u32(c, a, by); a = vmlaq_u32(d, a, by);
-    a = veorq_u32(a, vshrq_n_u32(a, 15));
-    a = vmlaq_u32(vextq_u32(a, a, 1), a, by);
-    out[0] = vgetq_lane_u32(a, 0) ^ vgetq_lane_u32(a, 1) * 31 ^ tail;
-    out[1] = vgetq_lane_u32(a, 2) ^ vgetq_lane_u32(a, 3) * 31 ^ tail * 7;
-    out[0] ^= out[0] >> 16;
-}
 
 /* The unpacks of words[0..n) again, without running the programs between them. */
 static int block_quiet;
@@ -283,7 +233,7 @@ static BlockRun *block_next(uint32_t at)
         block_record.ok = 0; return NULL;
     }
     BlockRun *r = &block_runs[block_run_count + block_record.run++];
-    *r = (BlockRun){.at = at, .low = block_low_count + block_record.low};
+    *r = (BlockRun){.at = at, .code = at < block_record.n ? block_record.words[at] : 0, .low = block_low_count + block_record.low};
     /* fresh only ever sets bits for q < BLOCK_LOW (181, words 0..5) or q >= BLOCK_HIGH (996, word 31). */
     static const uint8_t fresh_words[7] = {0, 1, 2, 3, 4, 5, 31};
     for (unsigned wi = 0; wi < 7; wi++) {
@@ -414,11 +364,12 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
         emptied = vita_static_counts[3];
     }
     uint32_t hash[2];
-    block_hash(words, n, hash);
+    BlockSource *const s = vif_block_by_address ? block_source(vif_block_source, n) : NULL;
+    if (s && on != 2 && s->at == vif_block_source && s->words == n) block_source_hash(s, words, n, hash);
+    else block_hash(words, n, hash);
     const uint32_t plain[2] = {hash[0], hash[1]};
     int changed = 0;
-    if (vif_block_by_address) {
-        BlockSource *s = block_source(vif_block_source, n);
+    if (s) {
         vita_block_counts[6] += n;
         if (s->at == vif_block_source && s->words == n && (s->hash[0] != hash[0] || s->hash[1] != hash[1])) {
             changed = 1;
@@ -432,6 +383,11 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
     for (unsigned i = 0; i < BLOCK_WAYS; i++) {
         if (!set[i].state) { free_slot = &set[i]; break; }
         if (set[i].words == n && set[i].hash[0] == hash[0] && set[i].hash[1] == hash[1]) { b = &set[i]; break; }
+    }
+    if (s && !changed && b && b->state == 2) {   /* another block in its place: its programs are not where the record has them */
+        const BlockRun *r = &block_runs[block_kept[b->kept].run], *const rend = r + block_kept[b->kept].runs;
+        for (; r < rend && r->at < n; r++) changed |= words[r->at] != r->code;
+        if (changed) { vita_block_counts[7]++; atomic_store_explicit(&s->state, SOURCE_COPIED, memory_order_release); }
     }
     if (changed) {   /* the state it would have left is all that is kept of it */
         if (b && b->state == 2 && block_same(v, &block_kept[b->kept].start)) vif_state_apply(v, &block_kept[b->kept].end);
@@ -453,7 +409,7 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
         VifState start;
         vif_state_save(&start, v);
         const unsigned generation = vita_static_counts[3];
-        block_record.on = block_record.ok = 1; block_record.words = words; block_record.run = block_record.low = 0;
+        block_record.on = block_record.ok = 1; block_record.words = words; block_record.n = n; block_record.run = block_record.low = 0;
         block_record.pose = NULL;
         memset(block_record.fresh, 0, sizeof block_record.fresh);
         memset(block_record.fields, 0, sizeof block_record.fields);
