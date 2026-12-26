@@ -563,6 +563,14 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   the scene walk, and only the trace showed it (one bit of an FPU register). It stops the build now.
 - The Vita plays alone (the owner, 2026-12-26): `net.c` offers no rooms there, so the main menu has no ONLINE row, and MULTI-PLAYER
   is grey and skipped (`port_main_multiplayer_off`). Seen in Vita3K.
+- VU0 by hand (`port/vita/vu0_neon.inc`): the two programs called most, 0x0 (about 1000 a picture) and 0x7B8 (about 1200), and a short way
+  in for the programs that touch registers only. Simulated cycles 212 to 123, 99 to 48, and 75 to 51 for 0x808: about 0.35 ms of a picture
+  at 500 MHz, not measured on the console. Registers the same over 980 random runs (denormals and -0 among them, no infinities); the race
+  the same, 4201 fields.
+- The core's vector instructions (`ps2a_`, `ps2x_`, `aot_run_`) are 14.6 % of the game thread over 219 functions, none above 1.2 %.
+  `vu_arith` clamps its operands and no longer its result too: 4 % less code there, the race the same, 4201 fields.
+- Leaving out more small objects (`DHD_VITA_TINY`, 6 now) does not pay: 14 leaves out 35 of 650 nodes and with them the clock's colon and
+  the map's marker; 24 leaves out 80, and the clock, the score and a cable car's pulley go. The HUD's parts are nodes of the same walk.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

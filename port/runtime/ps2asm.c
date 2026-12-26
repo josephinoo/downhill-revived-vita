@@ -657,7 +657,7 @@ PS2_ASM_INLINE void set_gpr32(int reg, uint32_t v) { ps2.gpr[reg].d[0] = (uint64
 
 #if defined(PS2_VITA_ARM) && !defined(PS2_VITA_EXACT)
 /* The same instructions as NEON's own, for the generated programs (ps2asm_aot.inc) compiled straight to ARM: whole
-   registers, and the VU's numbers (finite4) before and after; a sum or a product keeps NEON's rounding, to nearest. */
+   registers, and the VU's numbers (finite4) as operands: only an overflow, which the next use clamps, leaves them; a sum or a product keeps NEON's rounding, to nearest. */
 #define PS2_ASM_NATIVE 1
 /* ps2_float_input4 where the arithmetic itself takes a denormal for its signed zero: exponent 255 becomes the largest
    finite magnitude of its sign. As unsigned words the negative ones past it are the largest numbers there are, as
@@ -698,7 +698,6 @@ PS2_ASM_INLINE void vu_arith(const Ins *in)
         case V_MADD: case V_MADDA: r = finite4(lanes(ps2.vacc)) + s * t; break;
         default: r = finite4(lanes(ps2.vacc)) - s * t; break;
         }
-        r = finite4(r);   /* the game's own C never sees an infinity: its FPU makes none */
     }
     if (in->op >= V_ADDA) put_lanes(ps2.vacc, in->dest, r);
     else if (fd->reg) put_lanes(&ps2.vf[fd->reg], in->dest, r);
@@ -978,8 +977,8 @@ PS2_ASM_INLINE void run_ins(Prog *p, const Ins *in, ps2_op *ops)
         case V_OPMULA: case V_OPMSUB: {   /* as below */
             const ps2_f32x4 x = finite4(lanes(&ps2.vf[b->reg])), y = finite4(lanes(&ps2.vf[c->reg]));
             const ps2_f32x4 m = __builtin_shufflevector(x, x, 1, 2, 0, 3) * __builtin_shufflevector(y, y, 2, 0, 1, 3);
-            if (in->op == V_OPMULA) put_lanes(ps2.vacc, 7, finite4(m));
-            else if (a->reg) put_lanes(&ps2.vf[a->reg], in->dest & 7, finite4(finite4(lanes(ps2.vacc)) - m));
+            if (in->op == V_OPMULA) put_lanes(ps2.vacc, 7, m);
+            else if (a->reg) put_lanes(&ps2.vf[a->reg], in->dest & 7, finite4(lanes(ps2.vacc)) - m);
             break;
         }
 #else
