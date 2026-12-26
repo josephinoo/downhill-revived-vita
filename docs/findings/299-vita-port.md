@@ -497,8 +497,28 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   the four cores 133 ms; 60 fps gives 16.7 and 67. The threads run side by side, so `game` and `vu` set the rate: a renderer on
   sceGxm instead of vitaGL lowers `native` alone and was not started. Left4Dead2Vita (GPL-3.0-or-later, no code taken) measured 2 to 4 us
   of vitaGL a draw on a PS Vita; ours takes about 45 us a draw, so most of that is not proven to be vitaGL's.
-- Host units compile with GCC LTO (`DHD_VITA_LTO=0` turns it off); `DHD_VITA_PGO=generate|use` with `pgo.inc` and
-  `gcov_stream_split.py` is there and was never run on a console. `timing()` no longer walks the heap (`DHD_VITA_MEM_STATS=1` does,
+- Host units compile with GCC LTO (`DHD_VITA_LTO=0` turns it off); GCC's own profile use breaks with it and is gone.
+- The core's units were compiled one by one, without a word on what runs. Now `build_arm.py` uses clang's profile
+  (`port/vita/core.profdata`) and optimises the 416 units the race calls most as one (`merge`). To make the profile: build with
+  `DHD_VITA_PGO=generate`, race (`pgo.inc` writes `pgo.counts` every 10 s), then `pgo_profile.py GAME.ELF PGO.COUNTS... OUT`.
+  The profile is not in the repository (5.6 MB, `check_tree.py`): a build without it is unprofiled.
+  Trained in Vita3K on two tracks. State trace: 4200 of 4200 fields as without it. Speed on the console: not measured yet.
+- The units the graphics threads spend their time in (`HOT_HOST` in `build_vita.py`) go through clang the same way.
+- The HUD waits in `gl_render.c` (`HudDraw`) and is drawn on the screen itself, 960 x 544, after the softened scene: it was drawn
+  at 768 x 672 and stretched, which broke thin strokes and lost a line of the bike computer. No scene more than before. The sharp
+  font (`font_sharp.c`), made and never drawn on the Vita, is drawn now, at twice its size. Seen in Vita3K; not yet on the console.
+  State trace of all this: 4200 fields, the same but for VU1's memory and registers in 4 of them (2319, 2320, 2326, 2377; the same
+  4 in two runs), where the game's memory, the CPU, the sound and the GS packets are the same. Which word differs was not looked for.
+- Smaller texture levels (`mipmaps.inc`, `test_mipmaps.c`): the scene's indexed textures had none, so the ground, rocks and trees
+  glittered. All levels share the picture's palette; colours in between take its unused entries. The picture itself stays exact,
+  which DXT would not give; it costs at most a third more memory. Two levels mixed, 1.5 levels sharper (`DHD_VITA_MIP_BIAS=-12`): with
+  no bias the ground was a smear. Vita3K ignores the texture's bias, so the value was chosen there with `tex2Dbias` in test
+  shaders; the console has not shown it yet. `DHD_VITA_MIPS=0` turns them off.
+- `smooth_f.cg` makes the parts without an edge clearer, from the pixels it read already.
+- `DHD_VITA_HOLD=n` keeps the n-th picture on the screen: the same scene drawn by two settings.
+- `feed_words` hands its packets over 2 KB at a time, at a marker or before a wait, not one by one with two barriers each.
+- Long songs keep their start and a window of 384 KB in memory: a song of 1.5 MB found no memory on the console and was silent.
+- `timing()` no longer walks the heap (`DHD_VITA_MEM_STATS=1` does,
   and only then are the log's MiB real), and the lens flare's Z probe answers 0 without waiting for the VU and GS threads.
   State trace in Vita3K, 4200 fields with riding: every column the same as the build of 2026-12-25 (a trace keeps the old Z probe path).
   A race without a trace runs there too. Speed on the console: not measured yet.
@@ -508,10 +528,41 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - `block_hash` was 10.7 % of the VU thread: it read all of the blocks sent by address, 800 KB a picture, to find them unchanged.
   `block_source.inc` now compares a quarter of each in turn (`test_blocks.c`: a changed word is seen within four looks), and the
   record's VIF codes every time. State trace, 4200 fields: the same. Speed on the console: not measured yet.
-- Jagged edges: the picture is 768 x 672 (`DHD_SCALE=1.5`) stretched to 960 x 544. `smooth_f.cg` softens the scene's
-  edges in the way of FXAA, before the HUD is drawn (the boundary of `hud.rs`): on the whole picture it broke up the letters, which
-  the player saw at once. It takes GPU time only (`DHD_VITA_SMOOTH=0`: off). Seen in Vita3K; its cost on the console is not measured.
+- Jagged edges: the picture is 768 x 672 (`DHD_SCALE=1.5`) stretched to 960 x 544. `smooth_f.cg`, on the last copy to the screen,
+  softens edges in the way of FXAA (`DHD_VITA_SMOOTH=0`: off). Three versions: on the whole picture it was free on the console (`gl draw`
+  19.3 ms, as before) but broke up the letters. Softening the target before the HUD was drawn (commit 1450fb3f) kept them, but took the
+  render thread from 21.8 to 34.3 ms, and the console froze in a race after 2,520 pictures, no error in the log: vitaGL makes a target this
+  big for one scene a picture, and this drew three; that it caused the freeze is likely, not proven. Now the HUD's draws mark their
+  pixels in the target's alpha (`hud_draw`) and the last copy leaves those as they are: no further scene. Not on the console yet.
   Mount & Blade: Warband Vita (looked at, no code taken) has no anti-aliasing either: it draws at the screen's own 960 x 544.
+- Pictures of 0.5 to 1.3 s in a race: the profile has the game thread in one long `read`. `sound.c` read each song whole as it began.
+  It now reads 96 KB, and the rest as it plays (`streams_fill`); `test_sound.c`: the same samples as the file read whole. State
+  trace: 4200 fields the same. That it ends the stalls is not confirmed on the console yet.
+- Shorter ways through the code (2026-12-26), none measured on the console yet:
+  - `host_vu0_run` keeps, for each address, the VU0 program that `ps2_vu0_run` would choose, and calls it (`DHD_VU0_DIRECT` set: the old way).
+  - `recomp.py` `AHEAD`: the scene walk (`func_0021B8A8`) asks for the next node before it tests this one. The profile has its
+    samples at the first load of a node.
+  - `vif_words` does an UNPACK with all its data at hand without `command()`; `block_feed` rests a place whose block is another one
+    each time, some 85 % of the words hashed in vain (counted in Vita3K).
+  - `mix_block` renders a steady voice or stream to the end of its decoded block in one loop (`test_sound.c` `test_runs`: the same samples).
+  - `getenv` keeps its answers (`host_vita.c`): it was close to 1 % of the game thread in a race.
+  - Not done: joining draws. Of 466 neighbours in a race picture 14 have the same state; most change texture or object.
+  - `PS2_VU0_FINITE_ACC`: the VU0 programs no longer clamp an accumulator they have just made (Vita only).
+- The VU0 programs can be timed without the console: the build's own ARM code run in Unicorn on a race's memory dump, its instructions
+  then timed by `llvm-mca -mcpu=cortex-a9` (no cache misses counted). Cycles a call, before the direct way, with it, and without that clamp:
+  0x0 264, 237, 225; 0x5E8 525, 506, 349; 0x2E0 608, 559, 473; 0x8D0 881, 839, 733; 0xBD0 260, 179, 151. The registers and memory
+  left are the same in the ten programs of the scene walk.
+- Open: the sun's flare shows through mountains. The probe has always answered 0 here, but answering "covered" (all its words
+  0xFFFFFF, in `sceGsExecStoreImage`'s Vita branch) left it on the screen in a race too, so the cause is elsewhere, or that branch is not
+  the one taken.
+- Those, traced over 4200 fields against the build before: the game's memory, the CPU, the sound column, the GS registers and its memory are
+  the same. With `DHD_VITA_BLOCKS=0` every column is the same (900 fields). With blocks on, VU1's memory differs (it is owed), and so do
+  the GS packets of a few menu fields: 588 and 591 with either build, 589 and 597 with the new one. There one or two words of a vertex
+  differ (at 597 the bit that leaves a triangle out). None does in the race. A real fault of the block reuse, older than this; cause unknown.
+- A unit that clang refused was left out by `build_arm.py` without a word and ran from the core instead: a missing semicolon did that to
+  the scene walk, and only the trace showed it (one bit of an FPU register). It stops the build now.
+- The Vita plays alone (the owner, 2026-12-26): `net.c` offers no rooms there, so the main menu has no ONLINE row, and MULTI-PLAYER
+  is grey and skipped (`port_main_multiplayer_off`). Seen in Vita3K.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
