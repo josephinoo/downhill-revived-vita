@@ -87,7 +87,7 @@ static int defer_read(uint32_t destination, size_t bytes)
 /* The bytes a store-image packet reads, from the packet itself: one VIF qword ending in DIRECT,
    then a PACKED A+D GIF tag whose registers set BITBLTBUF, TRXREG and TRXDIR (local to host).
    0 for any other shape: the caller takes the waiting path, which reads the GS registers. */
-static size_t store_bytes(uint32_t packet)
+static size_t store_bytes(uint32_t packet, unsigned *psm_out)
 {
     const uint32_t *w = GUEST(packet);
     for (unsigned i = 0; i < 3; i++) {
@@ -111,7 +111,9 @@ static size_t store_bytes(uint32_t packet)
         }
     }
     if (have != 7 || (dir & 3) != 1) return 0;
-    unsigned bits = host_service_gs_bits_per_pixel((unsigned)(blt >> 24) & 63);
+    unsigned psm = (unsigned)(blt >> 24) & 63;
+    if (psm_out) *psm_out = psm;
+    unsigned bits = host_service_gs_bits_per_pixel(psm);
     return (size_t)(size & 4095) * ((size >> 32) & 4095) * bits / 8;
 }
 
@@ -136,7 +138,20 @@ int sceGsExecStoreImage(uint32_t packet, uint32_t destination)
         const char *option = getenv("DHD_QUEUE_READS");
         queue = !option || strcmp(option, "0");
     }
-    size_t queued = defer && queue && host_fault_guard_here() ? store_bytes(packet) : 0;
+#ifdef PS2_VITA_ARM
+    /* shortcut: Vita gl_render has no Z readback so Z probes return 0 without draining VU/GS; remove if native Z-readback lands */
+    static int skip_z = -1;
+    if (skip_z < 0) skip_z = !getenv("DHD_STATE_TRACE") && !getenv("DHD_EXACT_PROBE") && !getenv("DHD_SYNC_STRICT");
+    if (skip_z) {
+        unsigned psm = 0;
+        size_t zbytes = store_bytes(packet, &psm);
+        if ((psm & 0x30) == 0x30 && zbytes > 0 && zbytes <= 256) {
+            memset(GUEST(destination), 0, zbytes);
+            return 0;
+        }
+    }
+#endif
+    size_t queued = defer && queue && host_fault_guard_here() ? store_bytes(packet, NULL) : 0;
     if (queued) {
         if (sync_reads) graphics_settle();
         /* The packet is copied out of PS2 RAM before the destination is guarded: where the OS page

@@ -172,21 +172,27 @@ static void timing(void)
     static uint64_t since, before[6];
     static double waited[3];
     static unsigned pictures;
+    static int mem_stats = -1;
     uint64_t now = now_us();
     pictures++;
     if (since && now - since < 3000000) return;
+    if (mem_stats < 0) mem_stats = getenv("DHD_VITA_MEM_STATS") != NULL;
     double wait[3], wall = (now - since) / 1e3;
     graphics_wait_seconds(wait);
     int mhz[4];
     vita_clocks(mhz);
+    /* mallinfo() and vglMemFree(VGL_MEM_ALL) walk fragmented heap/mspace lists in O(N) (up to 1.5 s each on long sessions). */
+    const unsigned gl_total = (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20);
+    const unsigned gl_free = mem_stats ? (unsigned)(vglMemFree(VGL_MEM_ALL) >> 20) : gl_total;
+    const unsigned gl_used = mem_stats && gl_total >= gl_free ? gl_total - gl_free : 0;
+    const unsigned heap_mb = mem_stats ? (unsigned)(mallinfo().uordblks >> 20) : 0;
     if (since)
         say("vita time: %.1f fps, ms a picture: whole %.1f, game %.1f, vu %.1f, gs %.1f, gl draw %.1f (gather %.1f, vertices %.1f, GL %.1f), present %.1f, swap %.1f; draws %u; MiB in use: heap %u, GL %u of %u; MHz %d %d %d %d",
             pictures * 1e3 / wall, wall / pictures, (wall - (wait[0] - waited[0]) * 1e3) / pictures,
             (wall - (wait[1] - waited[1]) * 1e3) / pictures, (wall - (wait[2] - waited[2]) * 1e3) / pictures,
             (spent[0] - before[0]) / 1e3 / pictures, (spent[3] - before[3]) / 1e3 / pictures,
             (spent[4] - before[4]) / 1e3 / pictures, (spent[5] - before[5]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
-            (unsigned)counts.draws, (unsigned)(mallinfo().uordblks >> 20), (unsigned)((vglMemTotal(VGL_MEM_ALL) - vglMemFree(VGL_MEM_ALL)) >> 20),
-            (unsigned)(vglMemTotal(VGL_MEM_ALL) >> 20), mhz[0], mhz[1], mhz[2], mhz[3]);
+            (unsigned)counts.draws, heap_mb, gl_used, gl_total, mhz[0], mhz[1], mhz[2], mhz[3]);
     extern uint32_t vita_sound_us;
     extern int vita_idle(uint64_t us[4]);
     extern int vita_thread_cpu(uint64_t us[5], int cpu[5]);
@@ -203,7 +209,7 @@ static void timing(void)
         for (int i = 0; i < 3; i++) t[1 + i] = (wall - (wait[i] - waited[i]) * 1e3) / pictures;
         t[5] = (spent[2] - before[2]) / 1e3 / pictures;
         t[4] = (spent[0] - before[0]) / 1e3 / pictures;
-        limit(t, (sound - sounded) / 1e3 / pictures, load, (unsigned)(vglMemFree(VGL_MEM_ALL) >> 20), (unsigned)(mallinfo().uordblks >> 20));
+        limit(t, (sound - sounded) / 1e3 / pictures, load, gl_free, heap_mb);
         if (cpu_known)
             say("vita cpu: ms a picture: game %.1f (c%d), vu %.1f (c%d), gs %.1f (c%d), native %.1f (c%d), sound %.1f (c%d)",
                 (run[0] - ran[0]) / 1e3 / pictures, cpu[0], (run[1] - ran[1]) / 1e3 / pictures, cpu[1],
@@ -232,9 +238,9 @@ static void timing(void)
     memcpy(nodes, vita_nodes, sizeof nodes);
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
-    since = now;
     pictures = 0;
     host_log_drain();
+    since = now_us();   /* after drain, so a slow log flush can never self-retrigger on the next frame */
 }
 
 /* ---- start ---- */
@@ -280,7 +286,7 @@ static int z_was_stored(void *z)
 }
 int __real_sceGxmBeginScene(SceGxmContext *, unsigned, const SceGxmRenderTarget *, const SceGxmValidRegion *, SceGxmSyncObject *,
                             SceGxmSyncObject *, const SceGxmColorSurface *, const SceGxmDepthStencilSurface *);
-int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxmRenderTarget *target, const SceGxmValidRegion *region,
+__attribute__((used)) int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxmRenderTarget *target, const SceGxmValidRegion *region,
                             SceGxmSyncObject *vertex, SceGxmSyncObject *fragment, const SceGxmColorSurface *colour,
                             const SceGxmDepthStencilSurface *depth)
 {
@@ -1610,6 +1616,7 @@ void dhdr_surface_present(DhdrSurface *s)
 int dhdr_native_present(DhdrNative *n, DhdrSurface *s, const DhdrPresentRect *r)
 {
     (void)s;
+    uint64_t began = now_us();
     start();
     if (n->display == -1) return 0;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1620,7 +1627,7 @@ int dhdr_native_present(DhdrNative *n, DhdrSurface *s, const DhdrPresentRect *r)
     float x = r->rect[0], y = r->rect[1], w = r->rect[2], h = r->rect[3], u0 = 0, v0 = 0, u1 = 1, v1 = 1;
     if (n->display == -3) bind_tex(n->movie);
     else {
-        if (n->display < 0 || !n->surface[n->display].texture || n->surface[n->display].depth) return 1;
+        if (n->display < 0 || !n->surface[n->display].texture || n->surface[n->display].depth) { spent[1] += now_us() - began; return 1; }
         const Surface *from = &n->surface[n->display];
         const uint32_t *d = n->shown;   /* native.wgsl native_scanout: origin 3, 4; size 5, 6; row shift 7 */
         u0 = (float)d[3] / from->w; v0 = (float)d[4] / from->h;
@@ -1638,6 +1645,7 @@ int dhdr_native_present(DhdrNative *n, DhdrSurface *s, const DhdrPresentRect *r)
         bind_tex(white);
         copy_quad(10, 500, 110, 540, 0, 0, 1, 1);
     }
+    spent[1] += now_us() - began;
     return 1;
 }
 

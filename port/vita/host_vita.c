@@ -38,7 +38,7 @@ static void callers(const char *what, int value)
 }
 
 /* Fast NEON memcmp replacing newlib's 4B/10-insn Thumb loop (4.6% of Core 2 + 1.2% of Core 1). */
-int __wrap_memcmp(const void *a, const void *b, size_t n)
+__attribute__((used)) int __wrap_memcmp(const void *a, const void *b, size_t n)
 {
     const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
     while (n >= 32) {
@@ -67,7 +67,7 @@ int __wrap_memcmp(const void *a, const void *b, size_t n)
 }
 
 /* newlib's gives the heap back while the other threads still run on it. */
-void __wrap__exit(int code)
+__attribute__((used)) void __wrap__exit(int code)
 {
     callers("exit", code);
     sceKernelExitProcess(code);
@@ -77,7 +77,7 @@ void __wrap__exit(int code)
 /* newlib's lseek reads through a null descriptor when the file is not open: an error here. */
 struct _reent;
 off_t __real__lseek_r(struct _reent *, int, off_t, int);
-off_t __wrap__lseek_r(struct _reent *r, int fd, off_t offset, int whence)
+__attribute__((used)) off_t __wrap__lseek_r(struct _reent *r, int fd, off_t offset, int whence)
 {
     Descriptor *d = fd < 0 ? NULL : __vita_fd_grab(fd);
     if (!d) {
@@ -190,7 +190,7 @@ FILE *host_os_fopen(const char *path, const char *mode) { return fopen(path, mod
 /* vitaGL names its shader cache folder from 12 uninitialised bytes, and Vita3K's answer has no end: a
    folder of garbage, or the emulator's end. build_vita.py links the call through here. */
 int __real_sceAppMgrAppParamGetString(int pid, int param, char *out, int size);
-int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
+__attribute__((used)) int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
 {
     if (param == 12) memset(out, 0, 12);
     return __real_sceAppMgrAppParamGetString(pid, param, out, size);
@@ -202,12 +202,14 @@ int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
    other two with the renderer. Without the CapUnlocker plugin there is no fourth core (the call fails) and the GS
    thread goes wherever there is room. */
 enum { CORE_ANY = 0x70000, CORE_THIRD = 0x40000, CORE_FOURTH = 0x80000 };
+#include "pgo.inc"
 static SceUID watched_threads[5] = {-1, -1, -1, -1, -1};   /* game, vu, gs, native, sound */
 void vita_thread_place(const char *name)
 {
     const int id = sceKernelGetThreadId();
     const int slot = !strcmp(name, "game") ? 0 : !strcmp(name, "vu") ? 1 : !strcmp(name, "gs") ? 2 : !strcmp(name, "native") ? 3 : -1;
     if (slot >= 0) __atomic_store_n(&watched_threads[slot], id, __ATOMIC_RELAXED);
+    if (slot == 0) pgo_start();
     const int core = slot == 0 ? 0x10000 : slot == 1 ? 0x20000 : slot == 3 ? 0x40000 : 0;
     int fourth = 0;
     if (core) sceKernelChangeThreadCpuAffinityMask(id, core);

@@ -54,20 +54,39 @@ def main():
         "port/host64", "port/runtime", "port/include", "port/host", "port/render/include",
         "port/third_party/libmpeg2")), env["SIMDE_DIR"]]
     flags = ("-w -std=gnu17 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fno-strict-aliasing -fwrapv "
-             "-ffp-contract=off -ffunction-sections -fdata-sections -ftrivial-auto-var-init=zero "
+             "-ffp-contract=off -ffunction-sections -fdata-sections "
              "-DWASM_RT_STACK_DEPTH_COUNT=1 -DWASM_RT_MAX_CALL_STACK_DEPTH=512 -DWASM_RT_THREAD_LOCAL= "
              "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1 -DWASM_RT_SKIP_BOUNDS_CHECKS=1 -DWASM_RT_SKIP_SIGNAL_RECOVERY=1 "
              "-DWASM_RT_TRAP_HANDLER=host64_trap -DHOST64_TWO_PARTS=0 -DPS2_VU_AOT "
              + " ".join(f"-I{i}" for i in includes))
+    # GCC LTO (default on when PGO is off) and GCC PGO (DHD_VITA_PGO=generate|use; GCC 15.2 lto1 crashes on PGO+LTO)
+    pgo = os.environ.get("DHD_VITA_PGO", "off")
+    if pgo not in ("off", "generate", "use"):
+        sys.exit(f"bad DHD_VITA_PGO={pgo!r}: use off, generate, or use")
+    lto = pgo == "off" and os.environ.get("DHD_VITA_LTO", "1") != "0"
+    host_opt = "-O2 -fno-math-errno"
+    link_extra = ""
+    if lto:
+        host_opt += " -flto=4"
+        link_extra = " -flto=4 -flto-partition=balanced -ffp-contract=off -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard"
+    elif pgo == "generate":
+        pf = f"-fprofile-generate=profile-data -fno-profile-values -fprofile-update=single -fprofile-info-section=dhd_gcov_info -fprofile-prefix-path={OUT}"
+        host_opt += " " + pf
+        link_extra = " " + pf + " -Wl,-z,nostart-stop-gc"
+    elif pgo == "use":
+        pf = f"-fprofile-use=profile-data -fno-profile-values -fprofile-correction -fprofile-partial-training -fno-lto -Wno-missing-profile -Wno-coverage-mismatch -fprofile-prefix-path={OUT}"
+        host_opt += " " + pf
+        link_extra = " -fprofile-use=profile-data"
     # the call depth is one count for all threads: the sound's and the game's would spoil it, so it is not kept
-    sources = [(p, "-O2 -UWASM_RT_STACK_DEPTH_COUNT -DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1") for p in sorted((prepared / "chunks").glob("*.c"))]
-    sources += [(ROOT / u, "-O2") for u in UNITS] + [(prepared / "imports_gen.c", f"-O2 -include {ROOT}/port/vita/thread_self.h"), (arm / "arm_tables.c", "-O2"), (runtime / "wasm-rt-impl.c", f"-O2 -I{ROOT}/port/vita/include")]
+    sources = [(p, "-O2 -ftrivial-auto-var-init=zero -UWASM_RT_STACK_DEPTH_COUNT -DWASM_RT_NONCONFORMING_UNCHECKED_STACK_EXHAUSTION=1") for p in sorted((prepared / "chunks").glob("*.c"))]
+    sources += [(ROOT / u, host_opt + (" -DDHD_PGO_GENERATE=1" if pgo == "generate" and u == "port/vita/host_vita.c" else "") + (" -fno-lto" if lto and u == "port/host64/fiber_arm32.c" else "")) for u in UNITS]
+    sources += [(prepared / "imports_gen.c", f"-O2 -include {ROOT}/port/vita/thread_self.h"), (arm / "arm_tables.c", "-O2"), (runtime / "wasm-rt-impl.c", f"-O2 -I{ROOT}/port/vita/include")]
     cc = f"{env['VITASDK']}/bin/arm-vita-eabi-gcc"
     lines = [f"cc = {cc}", f"objcopy = {env['VITASDK']}/bin/arm-vita-eabi-objcopy", f"flags = {flags}",
              "rule cc", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out", "  depfile = $out.d", "  deps = gcc",
              # the core's recompiled functions give way to the ones compiled straight to ARM (build_arm.py)
              "rule chunk", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out && $objcopy --weaken $out", "  depfile = $out.d", "  deps = gcc",
-             "rule link", "  command = $cc -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,--wrap=memcmp,-Map=$out.map @$out.rsp -o $out",
+             f"rule link", f"  command = $cc{link_extra} -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,--wrap=memcmp,-Map=$out.map @$out.rsp -o $out",
              "  rspfile = $out.rsp", "  rspfile_content = $in $libs"]
     objects = []
     for source, opt in sources:
@@ -77,7 +96,7 @@ def main():
         if source.name in ("vu0_interp.c", "vu0_native.c", "vu1_native.c"):
             # vu1_aot.inc stays at -O1 in vu0_interp.c (compile time); vu0_native and vu1_native compile at -O2
             opt_level = "-O1 -DPS2_VU1_NATIVE_EXTERNAL" if source.name == "vu0_interp.c" else "-O2"
-            lines += [f"  cc = {env['CLANG']}", f"  opt = {opt_level} --target=armv7a-none-eabihf -fno-short-enums -D__vita__ "
+            lines += [f"  cc = {env['CLANG']}", f"  opt = {opt_level} -fno-math-errno --target=armv7a-none-eabihf -fno-short-enums -D__vita__ "
                       f"-isystem {env['VITASDK']}/arm-vita-eabi/include -idirafter {ROOT}/build/wasm"]   # vu0_aot.inc
     objects += (arm / "objects.txt").read_text().split()
     libs = "-Wl,--start-group " + " ".join("-l" + l for l in LIBS) + \

@@ -97,6 +97,9 @@ HostFiber host_fiber_main(void) {
     fibers[ROOT]=(Fiber){.active=1};
     current=ROOT; return ROOT;
 }
+#ifdef __GNUC__
+__attribute__((used))
+#endif
 void fiber_entry(void *p) {
     Fiber *f=p; f->fn(f->arg);
     /* EE wrappers normally never return. Returning here resumes the root. */
