@@ -18,7 +18,11 @@ enum { SFU_CODE_LENGTH = 6, P2P_CODE_LENGTH = 7 };
 
 /* The rooms offered (host_api.h NET_OFFER_*): every native build, Android and iOS included, offers
    SFU and P2P rooms (finding 237); only the browser offers P2P rooms alone (port/web/www/net.js). */
+#ifdef __vita__
+#define NET_OFFERED 0   /* the PS Vita plays alone: no ONLINE row (finding 299) */
+#else
 #define NET_OFFERED (NET_OFFER_SFU | NET_OFFER_P2P)
+#endif
 
 static NetClient client;
 static WsConn *conn;

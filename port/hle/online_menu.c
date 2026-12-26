@@ -2459,6 +2459,16 @@ int port_main_rows(void)
     return host_service_net_offered() ? 5 : 4;
 }
 
+/* MULTIPLAYER is grey and cannot be chosen where there is one pad and no speed for split screens: the PS Vita. */
+int port_main_multiplayer_off(void)
+{
+#ifdef PS2_VITA_ARM
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 int port_main_choice(int shown)
 {
     return shown >= 3 && !host_service_net_offered() ? shown + 1 : shown;

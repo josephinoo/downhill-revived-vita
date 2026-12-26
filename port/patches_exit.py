@@ -21,6 +21,7 @@ def add(PATCHES):
          'extern int port_disc_notice_due(void);\n'
          'extern void port_disc_notice(void);\n'
          'extern int port_main_rows(void);\n'
+         'extern int port_main_multiplayer_off(void);\n'
          'extern int port_main_choice(int shown);\n'),
         ('text', 'void func_001ED5B8__cED5B8(void) {\n    u8__cED5B8 disabled[4];\n    int index, choice;\n',
          'void func_001ED5B8__cED5B8(void) {\n    u8__cED5B8 disabled[5];\n    int index, choice;\n'
@@ -33,6 +34,7 @@ def add(PATCHES):
          '        return;\n'
          '    }\n'),
         ('text', 'func_001F7420__cED5B8(&D_004C6CA8__cED5B8, 10, 0, 0, 3, port_main_row, disabled, 4);',
+         'disabled[1] = port_main_multiplayer_off();\n    '
          'func_001F7420__cED5B8(&D_004C6CA8__cED5B8, 10, 0, 0, port_main_rows() - 1, port_main_row, disabled,\n'
          '                      port_main_rows());'),
         ('text', '        choice = D_004C6CA8__cED5B8.x10;\n        port_main_row = 0;\n',
