@@ -1016,6 +1016,52 @@ static void test_stream_readiness(void)
     disc_read_burn = 0; snd_test_stream_read_samples(0); snd_test_reset();
 }
 
+/* A disc stream read as it plays sounds as the file read whole: from inside a sector, one file and a left and right pair. */
+static void test_stream_filled_as_it_plays(void)
+{
+    enum { BYTES = 2 * 2048 + 512, N = BYTES / 16 * 28 };
+    static int16_t out[2][(N + 100) * 2];
+    extern int snd_test_whole_files;
+    int pair, run, i, f;
+    for (f = 0; f < 2; f++) {
+        uint8_t *vag = disc + (f ? 4 * 2048 + 700 : 100);
+        make_vag(vag, 48000, 0);
+        vag[14] = BYTES >> 8; vag[15] = BYTES & 255;
+        for (i = 0; i < BYTES; i++) vag[48 + i] = i % 16 == 0 ? 4 : i % 16 == 1 ? 0 : (uint8_t)(i * 37 + i / 16 + f);
+    }
+    for (pair = 0; pair < 2; pair++) {
+        uint32_t args[8] = {0, pair ? 4 : 0, 1024u << 16 | 100, 700, 1, 0, 0, 0};
+        for (run = 0; run < 2; run++) {
+            snd_test_reset(); snd_test_whole_files = run;
+            CHECK(rpc(0x2C, args, sizeof args));
+            snd_test_render(out[run], N + 100);
+        }
+        snd_test_whole_files = 0;
+        CHECK(!memcmp(out[0], out[1], sizeof out[0]));
+        for (i = 0, f = 0; i < 200; i++) f += out[0][(N - 300 + i) * 2] != 0;
+        CHECK(f > 100);   /* the end is heard */
+    }
+    /* a long file keeps only a window of itself, played once and again from its start */
+    enum { LONG = 7 * 2048 - 256, L = LONG / 16 * 28 };
+    static int16_t whole[L * 5], window[L * 5];
+    make_vag(disc + 100, 48000, 0);
+    disc[112] = disc[113] = 0; disc[114] = LONG >> 8; disc[115] = LONG & 255;
+    for (i = 0; i < LONG; i++) disc[148 + i] = i % 16 == 0 ? 4 : i % 16 == 1 ? 0 : (uint8_t)(i * 37 + i / 16);
+    for (pair = 0; pair < 2; pair++) {
+        uint32_t args[8] = {0, 0, 1024u << 16 | 100, 0, 1, 0, 0, pair ? 4 : 0};
+        for (run = 0; run < 2; run++) {
+            snd_test_reset(); snd_test_whole_files = run;
+            CHECK(rpc(0x2C, args, sizeof args));
+            snd_test_render(run ? whole : window, L * 5 / 2);
+        }
+        snd_test_whole_files = 0;
+        CHECK(!memcmp(whole, window, sizeof whole));
+        for (i = 0, f = 0; i < 200; i++) f += window[(L * 2 + i) * 2] != 0;
+        CHECK(pair ? f > 100 : f == 0);
+    }
+    snd_test_reset();
+}
+
 static void test_stream_seek_and_cancel_readiness(void)
 {
     static int16_t captures[2][15000 * 2];
@@ -1171,6 +1217,39 @@ static void test_debug_capture(void)
     debug_env("DHD_SND_GAIN_TRACE", "");
 }
 
+/* mix_block's runs of a steady voice or stream leave the same sound as going sample by sample. */
+static void test_runs(void)
+{
+    extern int snd_test_no_runs;
+    static uint8_t adpcm[16 * 40], vag[48 + 16 * 40];
+    static int16_t out[2][24000 * 2];
+    static const uint16_t pitches[] = {1, 700, 1881, 4096, 4097, 9000, 0x3FFF};
+    unsigned p, i, loud = 0;
+    uint32_t seed = 81257;
+    for (i = 0; i < 40; i++) {
+        uint8_t nib[28];
+        unsigned k;
+        for (k = 0; k < 28; k++) { seed = seed * 1664525u + 1013904223u; nib[k] = seed >> 28; }
+        block(adpcm + i * 16, (uint8_t)(i % 5 << 4 | 3), i == 0 ? 4 : i == 39 ? 3 : 0, nib);   /* 3: back to the 4 */
+    }
+    make_vag(vag, 32000, 1);
+    memcpy(vag + 48, adpcm, 32);
+    for (p = 0; p < sizeof pitches / sizeof *pitches; p++) {
+        int run;
+        for (run = 0; run < 2; run++) {
+            snd_test_reset(); snd_test_no_runs = run;
+            CHECK(snd_test_raw_voice(adpcm, sizeof adpcm, pitches[p]));
+            CHECK(snd_test_raw_voice(adpcm, sizeof adpcm, (uint16_t)(pitches[p] / 2 + 1)));
+            CHECK(snd_test_stream(vag, 48 + 32, 0));
+            snd_test_render(out[run], 24000);
+        }
+        snd_test_no_runs = 0;
+        CHECK(!memcmp(out[0], out[1], sizeof out[0]));
+        for (i = 0; i < 48000; i++) loud += out[0][i] > 1000;
+    }
+    CHECK(loud > 10000);
+}
+
 int main(void)
 {
     snd_test_stream_read_samples(0); /* DSP fixtures explicitly exclude IOP loading */
@@ -1197,10 +1276,12 @@ int main(void)
     test_modulation_and_ducking();
     test_stream_envelope_and_duck_release();
     test_stream_readiness();
+    test_stream_filled_as_it_plays();
     test_stream_seek_and_cancel_readiness();
     test_random_tone_parameters();
     test_static_end_prefetch();
     test_debug_capture();
+    test_runs();
     if (failures) {
         printf("test_sound: %d failure(s)\n", failures);
         return 1;

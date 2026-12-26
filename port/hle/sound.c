@@ -1,9 +1,9 @@
 /* Native 989snd (finding 022): see sound.h. Voices decode PS2 ADPCM and mix in
    integer arithmetic at 48000 Hz stereo. Banks arrive by disc LSN (the EE only
    ever sends the LSN; the real driver reads the disc itself, and so does this
-   one, through cdvd_read). Streams (.VAG/.VPK on the disc) load whole at start
-   and decode as ticks advance them, so a slow host disc can never change what
-   the game observes: every position below is a function of the vsync count. */
+   one, through cdvd_read). Streams (.VAG/.VPK on the disc) load their beginning at
+   start and the rest ahead of the ticks that decode them (streams_fill), so a slow
+   host disc can never change what the game observes: every position below is a function of the vsync count. */
 #include "hle.h"
 #include "sound.h"
 #include "state_trace.h"
@@ -267,6 +267,17 @@ SND_INLINE int32_t adsr_tick(SndAdsr *e)
 }
 
 int32_t snd_adsr_tick(SndAdsr *e) { return adsr_tick(e); }
+/* In a sustain adsr_tick only counts, by *tick, until the counter reaches 0x8000 (a direct one does not even count). */
+SND_INLINE int adsr_steady(const SndAdsr *e, uint32_t *tick)
+{
+    if (e->phase != 2 || e->level <= 0) return 0;
+    *tick = 0;
+    if (e->direct) return 1;
+    if (e->rate.phase != 2) return 0;
+    *tick = e->rate.flags == 1 && e->level > 0x6000 ? e->rate.increment >> 2 : e->rate.increment;
+    if (!*tick) *tick = 1;
+    return 1;
+}
 
 /* ---------------- bank (.BNK, 989snd SBlk) ----------------
    The file attributes describe metadata and sample chunks. Version-1 sound
@@ -487,11 +498,21 @@ typedef struct {
     int16_t grain_choice[4096]; /* deterministic mutable RAND_PLAY/PLAY_CYCLE state */
 } BankSlot;
 
+/* A stream's file: its first `filled` sectors have been read into bytes, the rest follows as it plays (streams_fill).
+   A long one (ring) keeps only its start, for a loop back to it, and the last STREAM_RING sectors read. */
+typedef struct { uint8_t *bytes; uint32_t lsn, sectors, filled; int ring; } StreamFile;
+#ifdef SND_NO_HOST
+enum { STREAM_CHUNK = 1, STREAM_MARGIN = 1, STREAM_AHEAD = 1, STREAM_RING = 4 };   /* the tests' disc is 8 sectors */
+#else
+enum { STREAM_CHUNK = 16, STREAM_MARGIN = 32, STREAM_AHEAD = 128, STREAM_RING = 192 };   /* sectors: 32, 64, 256 and 384 KB */
+#endif
+enum { STREAM_START = STREAM_MARGIN + STREAM_CHUNK };
+
 typedef struct SndStream {
     int used, paused;
     uint32_t group;
     const uint8_t *image[2];
-    uint8_t *owned[2];
+    StreamFile file[2];
     SndStreamInfo info;
     uint32_t block, frac, source_samples;
     uint32_t loop_block;
@@ -659,8 +680,7 @@ SND_INLINE int32_t voice_interpolated(Voice *v)
     return gaussian_sample(window, v->frac >> 8);
 }
 
-SND_NOINLINE uint8_t stream_decode_block(const Stream *s, uint32_t block, int ch,
-                                         SndAdpcm *decoder, int16_t pcm[BLOCK_SAMPLES])
+SND_INLINE uint32_t stream_offset(const Stream *s, uint32_t block, int ch)
 {
     uint32_t at = block * 16, off = s->info.offset;
     if (s->image[1]) off += at;
@@ -671,7 +691,76 @@ SND_NOINLINE uint8_t stream_decode_block(const Stream *s, uint32_t block, int ch
         else
             off += (at / il) * il * s->info.channels + ch * il + at % il;
     }
-    return snd_adpcm_block(decoder, s->image[s->image[1] ? ch : 0] + off, pcm);
+    return off;
+}
+/* Where a sector of the file is in bytes. */
+SND_INLINE uint32_t file_place(const StreamFile *f, uint32_t sector)
+{
+    return !f->ring || sector < STREAM_START ? sector : STREAM_START + (sector - STREAM_START) % STREAM_RING;
+}
+SND_NOINLINE uint8_t stream_decode_block(const Stream *s, uint32_t block, int ch,
+                                         SndAdpcm *decoder, int16_t pcm[BLOCK_SAMPLES])
+{
+    const int k = s->image[1] ? ch : 0;
+    const uint8_t *data = s->image[k] + stream_offset(s, block, ch);
+    const StreamFile *f = &s->file[k];
+    if (f->ring) {
+        uint8_t whole[16];   /* a block may cross into a sector kept elsewhere */
+        for (uint32_t i = 0, at = (uint32_t)(data - f->bytes), n; i < 16; i += n) {
+            n = 2048 - (at + i) % 2048;
+            if (n > 16 - i) n = 16 - i;
+            memcpy(whole + i, f->bytes + file_place(f, (at + i) / 2048) * 2048 + (at + i) % 2048, n);
+        }
+        return snd_adpcm_block(decoder, whole, pcm);
+    }
+    return snd_adpcm_block(decoder, data, pcm);
+}
+
+#ifdef SND_NO_HOST
+int snd_test_whole_files;     /* each file at once, for comparison */
+int snd_test_no_runs;         /* mix_block sample by sample, for comparison */
+#else
+enum { snd_test_whole_files = 0, snd_test_no_runs = 0 };
+#endif
+static int streams_loading;   /* some stream's file is not all here */
+/* Sectors up to `want` of a file. What cannot be read is silence. */
+static void file_fill(StreamFile *f, uint32_t want)
+{
+    if (want > f->sectors) want = f->sectors;
+    while (f->filled < want) {
+        const uint32_t place = file_place(f, f->filled);
+        uint32_t n = want - f->filled;
+        if (f->ring) {
+            const uint32_t end = place < STREAM_START ? STREAM_START : STREAM_START + STREAM_RING;
+            if (n > end - place) n = end - place;
+        }
+        uint8_t *to = f->bytes + (size_t)place * 2048;
+        if (!cdvd_read(f->lsn + f->filled, n, to)) memset(to, 0, (size_t)n * 2048);
+        f->filled += n;
+    }
+}
+/* The rest of the playing streams' files, a chunk at a time: a whole song at once stopped the game for a second on
+   the Vita (finding 299). What the next ticks decode (STREAM_MARGIN) is always read, more only one chunk a call.
+   The caller has waited for the sound's thread. */
+static void streams_fill(void)
+{
+    int spare = 1;
+    streams_loading = 0;
+    for (int i = 0; i < SND_STREAMS; i++) {
+        Stream *s = &streams[i];
+        if (!s->used) continue;
+        for (int k = 0; k < 2; k++) {
+            StreamFile *f = &s->file[k];
+            if (!f->bytes || (f->filled >= f->sectors && !f->ring)) continue;
+            uint32_t last = s->info.channel_bytes / 16 - 1, block = s->block < last ? s->block : last;
+            uint32_t at = ((uint32_t)(s->image[k] - f->bytes) + stream_offset(s, block, s->image[1] ? k : (int)s->info.channels - 1)) / 2048 + 1;
+            if (f->ring && f->filled > at + STREAM_RING) f->filled = STREAM_START;   /* back at its start */
+            if (f->filled < at + STREAM_MARGIN) file_fill(f, at + STREAM_MARGIN + STREAM_CHUNK);
+            else if (spare && f->filled < at + STREAM_AHEAD) { file_fill(f, f->filled + STREAM_CHUNK); spare = 0; }
+            if (f->filled < f->sectors || f->ring) streams_loading = 1;
+        }
+        if (s->queue) streams_loading = 1;   /* its file is next */
+    }
 }
 
 SND_NOINLINE void stream_preview_fill(Stream *s, uint64_t now)
@@ -951,6 +1040,28 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
         held_sustain = lv.env.phase == 2 && lv.env.level > 0 && (lv.env.direct || lv.env.rate.change == 0);
         for (k = 0; k < n; k++) {
             int32_t s, level, left, right;
+            uint32_t tick;
+            /* A steady voice up to the end of its decoded block: nothing changes but its place. The last three samples
+               of a block need the next one's, and what enters the next block takes the long way below. */
+            if (!snd_test_no_runs && !sweep && !lv.finite_endpoint && lv.sample <= BLOCK_SAMPLES - 4 && lv.step && adsr_steady(&lv.env, &tick)) {
+                uint32_t at = (uint32_t)lv.sample << 16 | lv.frac;
+                const uint32_t step = lv.step, last = (BLOCK_SAMPLES - 3) << 16, end = BLOCK_SAMPLES << 16;
+                const int32_t held = lv.env.level, vol_l = lv.vol_l, vol_r = lv.vol_r;
+                int32_t (*const to)[2] = is_dry ? dry : wet[core], (*const too)[2] = is_dry && is_wet ? wet[core] : NULL;
+                const int from = k;
+                uint32_t counter = lv.env.counter;
+                if (held_sustain) { tick = 0; counter = 0; }
+                for (; k < n && at < last && at + step < end && counter + tick < 0x8000; k++, at += step) {
+                    counter += tick;
+                    s = (gaussian_sample(lv.decoded + (at >> 16), at >> 8) * held) >> 15;
+                    left = (s * vol_l) >> 15; right = (s * vol_r) >> 15;
+                    to[k][0] += left; to[k][1] += right;
+                    if (too) { too[k][0] += left; too[k][1] += right; }
+                }
+                lv.sample = (int)(at >> 16); lv.frac = at & 0xFFFF;
+                if (!held_sustain) lv.env.counter = counter;
+                if (k > from) { k--; continue; }
+            }
             if (lv.finite_endpoint &&
                 (int32_t)(lv.prefetch_write - (lv.block * BLOCK_SAMPLES + lv.sample)) <= 12) {
                 lv.prefetch_write += 4;
@@ -1017,6 +1128,26 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
             int ch, level;
             if (!ls.used) break;
             if (g <= ls.play_at) continue;
+            uint32_t tick;
+            if (!snd_test_no_runs && ls.decoded && ls.sample <= BLOCK_SAMPLES - 4 && ls.pitch && adsr_steady(&ls.env, &tick)) {
+                uint32_t at = (uint32_t)ls.sample << 12 | ls.frac;
+                const uint32_t step = ls.pitch, last = (BLOCK_SAMPLES - 3) << 12, end = BLOCK_SAMPLES << 12, was = at >> 12;
+                const int32_t held = ls.env.level;
+                uint32_t counter = ls.env.counter;
+                const int from = k, channels = (int)ls.info.channels;
+                for (; k < n && at < last && at + step < end && counter + tick < 0x8000; k++, at += step) {
+                    counter += tick;
+                    for (ch = 0; ch < channels; ch++) {
+                        const int32_t sample = (gaussian_sample(ls.pcm[ch] + (at >> 12), (at & 4095) >> 4) * held) >> 15;
+                        dry[k][0] += (sample * ls.mix_gain[ch][0]) >> 15;
+                        dry[k][1] += (sample * ls.mix_gain[ch][1]) >> 15;
+                    }
+                }
+                ls.env.counter = counter;
+                ls.sample = (int)(at >> 12); ls.frac = at & 4095;
+                ls.source_samples += (at >> 12) - was;
+                if (k > from) { k--; continue; }
+            }
             level = adsr_tick(&ls.env);
             if (!ls.decoded) {
                 for (ch = 0; ch < (int)ls.info.channels; ch++) {
@@ -1188,6 +1319,8 @@ static void sound_wait(void)
 void sound_tick(void)
 {
     static int alone = -1;
+    static unsigned ticks;
+    if (++ticks % 8 == 0 && streams_loading) { sound_wait(); streams_fill(); }   /* 8 ticks play some 15 KB */
     if (alone < 0 && snd_debug_started)
         alone = snd_report_path || snd_gain || snd_voice_trace || snd_wav || getenv("DHD_STATE_TRACE") || getenv("DHD_BENCH");
     if (!alone && !host_service_movie_playing() &&
@@ -1255,7 +1388,14 @@ void snd_test_reset(void)
     }
 }
 
-void snd_test_render(int16_t *stereo, int samples) { render(stereo, samples); }
+void snd_test_render(int16_t *stereo, int samples)
+{
+    for (int n; samples > 0; samples -= n, stereo += n * 2) {   /* a tick's worth between fills, as in the game */
+        n = samples < 800 ? samples : 800;
+        streams_fill();
+        render(stereo, n);
+    }
+}
 void snd_test_report(void) { snd_debug_start(); snd_debug_report(); }
 void snd_test_stream_read_samples(uint32_t samples)
 {
@@ -1307,17 +1447,17 @@ int snd_test_raw_voice(const uint8_t *adpcm, uint32_t size, uint16_t pitch)
     return handle;
 }
 
-/* The caller owns test images; disc images are retained in owned[] until
+/* The caller owns test images; disc images are retained in file[] until
    completion/stop, then released before reusing the slot. */
 static void stream_clear(Stream *s)
 {
     Stream *node = s->queue;
     while (node) {
         Stream *next = node->queue;
-        sound_free(node->owned[0]); sound_free(node->owned[1]); sound_free(node); node = next;
+        sound_free(node->file[0].bytes); sound_free(node->file[1].bytes); sound_free(node); node = next;
     }
-    sound_free(s->owned[0]);
-    sound_free(s->owned[1]);
+    sound_free(s->file[0].bytes);
+    sound_free(s->file[1].bytes);
     memset(s, 0, sizeof *s);
 }
 
@@ -1371,12 +1511,12 @@ int snd_test_stream(const uint8_t *data, uint32_t size, int stereo)
 
 /* Header sizes are checked before allocation. Reads can start within a
    sector (packed resources); their logical offsets remain byte-relative. */
-static uint8_t *read_stream(uint32_t lsn, uint32_t byte, uint32_t *size)
+static uint8_t *read_stream(uint32_t lsn, uint32_t byte, uint32_t *size, StreamFile *f)
 {
-    uint8_t head[4096], *image;
+    uint8_t head[4096];
     uint64_t length;
+    uint32_t step = 0;   /* how far apart a block's channels are */
     SndStreamInfo info;
-    uint32_t sectors;
     lsn += byte / 2048;
     byte %= 2048;
     if (!cdvd_read(lsn, 2, head))
@@ -1391,24 +1531,25 @@ static uint8_t *read_stream(uint32_t lsn, uint32_t byte, uint32_t *size)
         length = rd32(head + byte + 8) +
                  (uint64_t)((n - 1) / stride) * stride * channels +
                  (uint64_t)(channels - 1) * stride + (n - 1) % stride + 1;
+        step = byte + 0x800 > sizeof head || rd32(head + byte + 0x7FC) ? UINT32_MAX : stride;   /* a loop to its middle needs it all */
     } else {
         return NULL; /* raw movie/packed streams need their separate contract */
     }
     if (length > 64u * 1024 * 1024 || length < 48)
         return NULL;
     *size = (uint32_t)length;
-    sectors = (*size + byte + 2047) / 2048;
-    image = malloc(sectors * 2048);
-    if (!image || !cdvd_read(lsn, sectors, image)) {
-        free(image);
+    *f = (StreamFile){NULL, lsn, (*size + byte + 2047) / 2048, 0, 0};
+    f->ring = !snd_test_whole_files && f->sectors > STREAM_START + STREAM_RING && step <= STREAM_MARGIN / 2 * 2048;
+    f->bytes = malloc((size_t)(f->ring ? STREAM_START + STREAM_RING : f->sectors) * 2048);
+    if (!f->bytes) { hle_log("989snd: no memory for a stream of %u KB\n", f->sectors * 2); return NULL; }
+    file_fill(f, snd_test_whole_files ? f->sectors : STREAM_START);
+    if (!snd_stream_parse(f->bytes + byte, *size, &info)) {
+        free(f->bytes);
+        f->bytes = NULL;
         return NULL;
     }
-    memmove(image, image + byte, *size);
-    if (!snd_stream_parse(image, *size, &info)) {
-        free(image);
-        return NULL;
-    }
-    return image;
+    streams_loading = 1;
+    return f->bytes + byte;
 }
 
 static void stream_volume(Stream *s, int volume)
@@ -1441,7 +1582,7 @@ static int stream_next(Stream *s)
     uint32_t fraction = s->frac;
     if (!node) return 0;
     remaining = node->queue; tail = s->tail;
-    sound_free(s->owned[0]); sound_free(s->owned[1]);
+    sound_free(s->file[0].bytes); sound_free(s->file[1].bytes);
     *s = *node; sound_free(node);
     s->handle = handle; s->group = group; s->paused = paused;
     s->env = envelope; /* queued data continues on the same keyed voices */
@@ -1506,6 +1647,7 @@ static uint32_t play_disc_stream(const uint8_t *p, int len)
 {
     uint32_t size, size_r, lsn, lsn_r, packed, packed_r;
     uint8_t *image, *right = NULL;
+    StreamFile file[2] = {{0}};
     Stream *s, *previous;
     SndStreamInfo ri;
     if (len < 32) return 0;
@@ -1514,12 +1656,12 @@ static uint32_t play_disc_stream(const uint8_t *p, int len)
     if (previous && previous->queued_count >= 32) return 0;
     lsn = rd32(p); lsn_r = rd32(p + 4);
     packed = rd32(p + 8); packed_r = rd32(p + 12);
-    image = read_stream(lsn, packed & 0xFFFF, &size);
+    image = read_stream(lsn, packed & 0xFFFF, &size, &file[0]);
     if (!image) return 0;
     if (lsn_r) {
-        right = read_stream(lsn_r, packed_r & 0xFFFF, &size_r);
+        right = read_stream(lsn_r, packed_r & 0xFFFF, &size_r, &file[1]);
         if (!right || !snd_stream_parse(right, size_r, &ri) || ri.channels != 1) {
-            free(image); free(right); return 0;
+            free(file[0].bytes); free(file[1].bytes); return 0;
         }
     }
     if (previous) {
@@ -1530,9 +1672,9 @@ static uint32_t play_disc_stream(const uint8_t *p, int len)
     if (!s || (right && (s->info.channels != 1 || s->info.rate != ri.rate ||
                          s->info.channel_bytes != ri.channel_bytes))) {
         if (s) { if (previous) free(s); else s->used = 0; }
-        free(image); free(right); return 0;
+        free(file[0].bytes); free(file[1].bytes); return 0;
     }
-    s->owned[0] = image; s->owned[1] = right;
+    s->file[0] = file[0]; s->file[1] = file[1];
     s->image[1] = right;
     if (right) s->info.channels = 2;
     s->paused = (rd32(p + 28) & 1) != 0;
