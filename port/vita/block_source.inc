@@ -2,9 +2,9 @@
 /* Blocks that came the same from the same place BLOCK_STEADY times: the game's thread sends their address and no copy
    (feed_words). Every one is still looked at, here, in the game's memory: one that changed is left out of
    that picture (its new words may be half written) and is copied from then on. The VU thread writes, the game's reads.
-   Hashing all of them was 800 KB a picture, a tenth of the VU thread: each time a quarter is compared, in turn.
-   shortcut: a change of a few words shows up to three turns late; DHD_VITA_BLOCKS=2 hashes everything. */
-enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001, BLOCK_PARTS = 4 };
+   Hashing all of them was 800 KB a picture, a tenth of the VU thread: each time an eighth is compared, in turn.
+   shortcut: a change of a few words shows up to seven turns late; DHD_VITA_BLOCKS=2 hashes everything. */
+enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001, BLOCK_PARTS = 8 };
 typedef struct { uint32_t at, words, hash[2], part[BLOCK_PARTS]; uint8_t known, turn; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_* */
 static BlockSource block_sources[BLOCK_SOURCES];
 static inline BlockSource *block_source(uint32_t at, uint32_t words) { return &block_sources[(at >> 4 ^ at >> 17 ^ words * 5) % BLOCK_SOURCES]; }
@@ -39,7 +39,7 @@ static void block_hash(const uint32_t *words, uint32_t n, uint32_t out[2])
     out[0] ^= out[0] >> 16;
 }
 
-/* One part of BLOCK_PARTS of the words: every fourth group of 16, and what is left after the groups. */
+/* One part of BLOCK_PARTS of the words: every eighth group of 16, and what is left after the groups. */
 static uint32_t block_part(const uint32_t *words, uint32_t n, unsigned part)
 {
     uint32x4_t a = {n, 1, 2, 3}, b = {4, 5, 6, 7}, c = {8, 9, 10, 11}, d = {12, 13, 14, 15};
@@ -47,7 +47,7 @@ static uint32_t block_part(const uint32_t *words, uint32_t n, unsigned part)
     uint32_t tail = part;
     for (uint32_t g = part; g < groups; g += BLOCK_PARTS) {
         const uint32_t *p = words + g * 16;
-        __builtin_prefetch(p + 128); __builtin_prefetch(p + 136);
+        __builtin_prefetch(p + 32 * BLOCK_PARTS); __builtin_prefetch(p + 32 * BLOCK_PARTS + 8);
         a = veorq_u32(vaddq_u32(a, vld1q_u32(p)), vsriq_n_u32(vshlq_n_u32(a, 5), a, 27));
         b = veorq_u32(vaddq_u32(b, vld1q_u32(p + 4)), vsriq_n_u32(vshlq_n_u32(b, 7), b, 25));
         c = veorq_u32(vaddq_u32(c, vld1q_u32(p + 8)), vsriq_n_u32(vshlq_n_u32(c, 11), c, 21));

@@ -60,8 +60,8 @@ static Vu0Program direct_program(ps2_cpu *cpu, uint32_t addr)
     if (vu0_cfg_native) switch (addr) {
 #define NATIVE(at, which, words, f) case at: if (vu0_native_code(cpu, which, at, words, sizeof words)) return f; break
         NATIVE(0, 0, vu0_cull_words, neon0_cull);
-        NATIVE(0x2e0, 1, vu0_bounds_words, native0_bounds);
-        NATIVE(0x5e8, 2, vu0_basis_words, native0_transform_basis);
+        NATIVE(0x2e0, 1, vu0_bounds_words, neon0_bounds);
+        NATIVE(0x5e8, 2, vu0_basis_words, neon0_transform_basis);
         NATIVE(0x7b8, 3, vu0_length_words, neon0_length_squared);
         NATIVE(0x808, 4, vu0_direction_words, native0_transform_direction);
 #undef NATIVE
@@ -106,7 +106,7 @@ int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
         failed = vu0n_run(cpu, addr);
         const Vu0Program found = direct_program(cpu, addr);
         direct[addr / 8 & 511] = found;
-        if (found == neon0_cull || found == neon0_length_squared || found == native0_transform_basis || found == native0_transform_direction)
+        if (found == neon0_cull || found == neon0_length_squared || found == neon0_transform_basis || found == native0_transform_direction)
             alone[addr / 8 & 511] = found;
     }
     if (!addr && !failed) leave_out_tiny(cpu);
