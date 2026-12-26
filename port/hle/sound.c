@@ -61,6 +61,33 @@ SND_INLINE int32_t gaussian_sample(const int16_t samples[4], unsigned phase)
 #endif
 }
 
+/* Four of them at once, the first at `at`, each `step` further, of a source with `bits` bits of fraction. */
+typedef int16_t SndShort4 __attribute__((vector_size(8)));
+typedef int32_t SndInt4 __attribute__((vector_size(16)));
+SND_INLINE SndInt4 gaussian_taps(const int16_t *samples, uint32_t at, int bits)
+{
+    SndShort4 from, by;
+    memcpy(&from, samples + (at >> bits), sizeof from);
+    memcpy(&by, snd_gaussian_table[at >> (bits - 8) & 255], sizeof by);
+    return (__builtin_convertvector(from, SndInt4) * __builtin_convertvector(by, SndInt4)) >> 15;
+}
+SND_INLINE SndInt4 gaussian_four(const int16_t *samples, uint32_t at, uint32_t step, int bits)
+{
+    const SndInt4 a = gaussian_taps(samples, at, bits), b = gaussian_taps(samples, at + step, bits);
+    const SndInt4 c = gaussian_taps(samples, at + 2 * step, bits), d = gaussian_taps(samples, at + 3 * step, bits);
+    const SndInt4 ab = __builtin_shufflevector(a, b, 0, 4, 2, 6) + __builtin_shufflevector(a, b, 1, 5, 3, 7);
+    const SndInt4 cd = __builtin_shufflevector(c, d, 0, 4, 2, 6) + __builtin_shufflevector(c, d, 1, 5, 3, 7);
+    return __builtin_shufflevector(ab, cd, 0, 1, 4, 5) + __builtin_shufflevector(ab, cd, 2, 3, 6, 7);
+}
+/* Four left and right samples added to four pairs. */
+SND_INLINE void add_four(int32_t to[][2], SndInt4 left, SndInt4 right)
+{
+    SndInt4 a, b;
+    memcpy(&a, to, sizeof a); memcpy(&b, to + 2, sizeof b);
+    a += __builtin_shufflevector(left, right, 0, 4, 1, 5); b += __builtin_shufflevector(left, right, 2, 6, 3, 7);
+    memcpy(to, &a, sizeof a); memcpy(to + 2, &b, sizeof b);
+}
+
 int32_t snd_gaussian_sample(const int16_t samples[4], unsigned phase) { return gaussian_sample(samples, phase); }
 
 extern volatile int32_t D_004CD380[]; /* disc-read status (iop.c, finding 020) */
@@ -267,13 +294,14 @@ SND_INLINE int32_t adsr_tick(SndAdsr *e)
 }
 
 int32_t snd_adsr_tick(SndAdsr *e) { return adsr_tick(e); }
-/* In a sustain adsr_tick only counts, by *tick, until the counter reaches 0x8000 (a direct one does not even count). */
+/* adsr_tick only counts, by *tick, until the counter reaches 0x8000, but where a phase ends. A direct one's sustain
+   does not even count; its other phases move at every sample. */
 SND_INLINE int adsr_steady(const SndAdsr *e, uint32_t *tick)
 {
-    if (e->phase != 2 || e->level <= 0) return 0;
     *tick = 0;
-    if (e->direct) return 1;
-    if (e->rate.phase != 2) return 0;
+    if (e->direct) return e->phase == 2 && e->level > 0;
+    if (e->phase >= 4 || e->rate.phase != e->phase) return 0;
+    if (e->phase == 0 ? e->level == 32767 : e->phase == 1 ? e->level <= e->sustain_level : !e->level) return 0;
     *tick = e->rate.flags == 1 && e->level > 0x6000 ? e->rate.increment >> 2 : e->rate.increment;
     if (!*tick) *tick = 1;
     return 1;
@@ -1041,26 +1069,54 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
         for (k = 0; k < n; k++) {
             int32_t s, level, left, right;
             uint32_t tick;
-            /* A steady voice up to the end of its decoded block: nothing changes but its place. The last three samples
-               of a block need the next one's, and what enters the next block takes the long way below. */
-            if (!snd_test_no_runs && !sweep && !lv.finite_endpoint && lv.sample <= BLOCK_SAMPLES - 4 && lv.step && adsr_steady(&lv.env, &tick)) {
+            /* A steady voice up to the end of its decoded block: nothing changes but its place, and how far the SPU2
+               has read ahead (mix_sample). What enters the next block, or may end the voice, takes the long way below. */
+            if (!snd_test_no_runs && !sweep && lv.step && adsr_steady(&lv.env, &tick)) {
+                enum { TAIL = BLOCK_SAMPLES - 3 };   /* from here on the next block's samples count too */
+                int16_t tail[8] = {0};
+                const int late = lv.sample >= TAIL;
+                const int16_t *from = lv.decoded;
                 uint32_t at = (uint32_t)lv.sample << 16 | lv.frac;
-                const uint32_t step = lv.step, last = (BLOCK_SAMPLES - 3) << 16, end = BLOCK_SAMPLES << 16;
+                const uint32_t step = lv.step, last = late ? BLOCK_SAMPLES << 16 : TAIL << 16, end = BLOCK_SAMPLES << 16;
                 const int32_t held = lv.env.level, vol_l = lv.vol_l, vol_r = lv.vol_r;
                 int32_t (*const to)[2] = is_dry ? dry : wet[core], (*const too)[2] = is_dry && is_wet ? wet[core] : NULL;
-                const int from = k;
-                uint32_t counter = lv.env.counter;
+                const int first = k;
+                uint32_t counter = lv.env.counter, ahead = lv.prefetch_write;
+                const uint32_t base = lv.block * BLOCK_SAMPLES;
+                const uint32_t limit = lv.finite_endpoint ? lv.adpcm_len / 16 * BLOCK_SAMPLES : UINT32_MAX;
                 if (held_sustain) { tick = 0; counter = 0; }
-                for (; k < n && at < last && at + step < end && counter + tick < 0x8000; k++, at += step) {
+                if (late) {
+                    if (!lv.preview_ready) voice_preview_fill(&lv);
+                    memcpy(tail, lv.decoded + TAIL, 3 * sizeof *tail); memcpy(tail + 3, lv.preview, 3 * sizeof *tail);
+                    from = tail;
+                    at -= TAIL << 16;
+                }
+                const uint32_t less = late ? TAIL << 16 : 0;
+                #define READ_AHEAD(place) do { if ((int32_t)(ahead - (base + (((place) + less) >> 16))) <= 12) ahead += 4; } while (0)
+                for (; n - k >= 4 && at + 3 * step < last - less && at + 4 * step < end - less && counter + 4 * tick < 0x8000 &&
+                       (!lv.finite_endpoint || ahead + 16 < limit); k += 4, at += 4 * step) {
+                    const SndInt4 four = (gaussian_four(from, at, step, 16) * held) >> 15;
+                    const SndInt4 l = (four * vol_l) >> 15, r = (four * vol_r) >> 15;
+                    counter += 4 * tick;
+                    if (lv.finite_endpoint) { READ_AHEAD(at); READ_AHEAD(at + step); READ_AHEAD(at + 2 * step); READ_AHEAD(at + 3 * step); }
+                    add_four(to + k, l, r);
+                    if (too) add_four(too + k, l, r);
+                }
+                for (; k < n && at < last - less && at + step < end - less && counter + tick < 0x8000 &&
+                       (!lv.finite_endpoint || ahead + 4 < limit); k++, at += step) {
                     counter += tick;
-                    s = (gaussian_sample(lv.decoded + (at >> 16), at >> 8) * held) >> 15;
+                    if (lv.finite_endpoint) READ_AHEAD(at);
+                    s = (gaussian_sample(from + (at >> 16), at >> 8) * held) >> 15;
                     left = (s * vol_l) >> 15; right = (s * vol_r) >> 15;
                     to[k][0] += left; to[k][1] += right;
                     if (too) { too[k][0] += left; too[k][1] += right; }
                 }
+                #undef READ_AHEAD
+                at += less;
                 lv.sample = (int)(at >> 16); lv.frac = at & 0xFFFF;
+                lv.prefetch_write = ahead;
                 if (!held_sustain) lv.env.counter = counter;
-                if (k > from) { k--; continue; }
+                if (k > first) { k--; continue; }
             }
             if (lv.finite_endpoint &&
                 (int32_t)(lv.prefetch_write - (lv.block * BLOCK_SAMPLES + lv.sample)) <= 12) {
@@ -1135,6 +1191,13 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
                 const int32_t held = ls.env.level;
                 uint32_t counter = ls.env.counter;
                 const int from = k, channels = (int)ls.info.channels;
+                for (; n - k >= 4 && at + 3 * step < last && at + 4 * step < end && counter + 4 * tick < 0x8000; k += 4, at += 4 * step) {
+                    counter += 4 * tick;
+                    for (ch = 0; ch < channels; ch++) {
+                        const SndInt4 four = (gaussian_four(ls.pcm[ch], at, step, 12) * held) >> 15;
+                        add_four(dry + k, (four * ls.mix_gain[ch][0]) >> 15, (four * ls.mix_gain[ch][1]) >> 15);
+                    }
+                }
                 for (; k < n && at < last && at + step < end && counter + tick < 0x8000; k++, at += step) {
                     counter += tick;
                     for (ch = 0; ch < channels; ch++) {
@@ -1316,11 +1379,13 @@ static void sound_wait(void)
     host_sound_wait();
     while (sound_dead) { void *p = sound_dead; sound_dead = *(void **)p; free(p); }
 }
+int sound_busy(void) { return host_sound_busy(); }
 void sound_tick(void)
 {
     static int alone = -1;
-    static unsigned ticks;
-    if (++ticks % 8 == 0 && streams_loading) { sound_wait(); streams_fill(); }   /* 8 ticks play some 15 KB */
+    static unsigned ticks, fill;
+    if (++ticks % 8 == 0) fill = streams_loading;   /* 8 ticks play some 15 KB */
+    if (fill && (ticks % 8 >= 4 || !host_sound_busy())) { fill = 0; sound_wait(); streams_fill(); }
     if (alone < 0 && snd_debug_started)
         alone = snd_report_path || snd_gain || snd_voice_trace || snd_wav || getenv("DHD_STATE_TRACE") || getenv("DHD_BENCH");
     if (!alone && !host_service_movie_playing() &&
@@ -1331,6 +1396,7 @@ void sound_tick(void)
 }
 #else
 static void sound_wait(void) {}
+int sound_busy(void) { return 0; }
 void sound_tick(void) { sound_tick_now(); }
 #endif
 
@@ -1445,6 +1511,17 @@ int snd_test_raw_voice(const uint8_t *adpcm, uint32_t size, uint16_t pitch)
     for (i = 0; handle && i < SND_VOICES; i++)
         if (voices[i].handle == (uint32_t)handle) voices[i].step = (uint32_t)pitch << 4;
     return handle;
+}
+
+/* Tests: the voice's envelope as the SPU2's registers have it, and its release. */
+void snd_test_voice_envelope(int handle, uint32_t adsr1, uint32_t adsr2, int release)
+{
+    int i;
+    for (i = 0; i < SND_VOICES; i++)
+        if (voices[i].used && voices[i].handle == (uint32_t)handle) {
+            if (release) { snd_adsr_release(&voices[i].env); voices[i].releasing = 1; }
+            else { snd_adsr_set(&voices[i].env, adsr1, adsr2); snd_adsr_start(&voices[i].env); }
+        }
 }
 
 /* The caller owns test images; disc images are retained in file[] until

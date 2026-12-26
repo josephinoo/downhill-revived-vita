@@ -279,7 +279,7 @@ int vita_idle(uint64_t us[4])
 static SceUID sound_asked = -1, sound_done = -1;
 static void (*sound_run)(void);
 static int sound_pending;   /* the game thread's alone: asked for and not waited for */
-uint32_t vita_sound_us;     /* us the sound's ticks took, ever; for gl_render.c's timing */
+uint32_t vita_sound_us, vita_sound_waited_us;   /* us the sound's ticks took, and the game waited for them, ever; for gl_render.c's timing */
 static int sound_thread(SceSize size, void *unused)
 {
     const int id = sceKernelGetThreadId();
@@ -309,9 +309,17 @@ int vita_sound_start(void (*run)(void))
     sceKernelSignalSema(sound_asked, 1);
     return 1;
 }
+int host_sound_busy(void)
+{
+    if (sound_pending && sceKernelPollSema(sound_done, sound_pending) >= 0) sound_pending = 0;
+    return sound_pending != 0;
+}
 void host_sound_wait(void)
 {
-    if (sound_pending) sceKernelWaitSema(sound_done, sound_pending, NULL);
+    if (!sound_pending) return;
+    const uint64_t from = sceKernelGetProcessTimeWide();
+    sceKernelWaitSema(sound_done, sound_pending, NULL);
+    __atomic_add_fetch(&vita_sound_waited_us, (uint32_t)(sceKernelGetProcessTimeWide() - from), __ATOMIC_RELAXED);
     sound_pending = 0;
 }
 

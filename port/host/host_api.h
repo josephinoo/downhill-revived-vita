@@ -153,6 +153,7 @@ void host_sound_open(void);
    stack: 1, or 0 where the host has no such thread (all but the Vita) and the module runs it itself. */
 int host_callback_sound(uint32_t fn, uint32_t stack);
 void host_sound_wait(void);  /* until every one asked for has run */
+int host_sound_busy(void);   /* 1 while one has not */
 /* Hands over `frames` rendered stereo frames, in game order. Frames that don't fit in the host's
    queue are dropped and counted (the mixer's state has already advanced). */
 void host_sound_write(const int16_t *stereo, int frames);

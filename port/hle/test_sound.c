@@ -1250,6 +1250,52 @@ static void test_runs(void)
     CHECK(loud > 10000);
 }
 
+/* The same with voices that end, moving envelopes, releases and pieces of any length. */
+static void test_run_envelopes(void)
+{
+    extern int snd_test_no_runs;
+    extern void snd_test_voice_envelope(int handle, uint32_t adsr1, uint32_t adsr2, int release);
+    static uint8_t adpcm[6][16 * 24];
+    static int16_t out[2][6000 * 2];
+    uint32_t seed = 4711;
+    unsigned t, i, k, loud = 0;
+#define NEXT() (seed = seed * 1664525u + 1013904223u, seed >> 8)
+    for (t = 0; t < 400; t++) {
+        const uint32_t was = seed + t * 77773u;
+        int run;
+        for (run = 0; run < 2; run++) {
+            int handle[6];
+            unsigned at = 0;
+            seed = was;
+            snd_test_reset(); snd_test_no_runs = run;
+            for (i = 0; i < 6; i++) {
+                const unsigned blocks = 2 + NEXT() % 22, end = NEXT() % 3;
+                for (k = 0; k < blocks; k++) {
+                    uint8_t nib[28];
+                    unsigned j;
+                    for (j = 0; j < 28; j++) nib[j] = NEXT() & 15;
+                    block(adpcm[i] + k * 16, (uint8_t)(NEXT() % 5 << 4 | (2 + NEXT() % 6)), k == 0 ? 4 : k == blocks - 1 ? (end ? 1 : 3) : 0, nib);
+                }
+                handle[i] = snd_test_raw_voice(adpcm[i], blocks * 16, (uint16_t)(1 + NEXT() % 0x3FFF));
+                CHECK(handle[i]);
+                if (NEXT() % 4) { const uint32_t one = NEXT() & 0xFFFF, two = NEXT() & 0xFFFF; snd_test_voice_envelope(handle[i], one, two, 0); }
+            }
+            while (at < 6000) {
+                unsigned n = 1 + NEXT() % 900;
+                if (n > 6000 - at) n = 6000 - at;
+                snd_test_render(out[run] + at * 2, (int)n);
+                at += n;
+                if (NEXT() % 3 == 0) snd_test_voice_envelope(handle[NEXT() % 6], 0, 0, 1);
+            }
+        }
+        snd_test_no_runs = 0;
+        CHECK(!memcmp(out[0], out[1], sizeof out[0]));
+        for (i = 0; i < 12000; i++) loud += out[0][i] > 300;
+    }
+#undef NEXT
+    CHECK(loud > 100000);
+}
+
 int main(void)
 {
     snd_test_stream_read_samples(0); /* DSP fixtures explicitly exclude IOP loading */
@@ -1282,6 +1328,7 @@ int main(void)
     test_static_end_prefetch();
     test_debug_capture();
     test_runs();
+    test_run_envelopes();
     if (failures) {
         printf("test_sound: %d failure(s)\n", failures);
         return 1;

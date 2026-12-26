@@ -4,6 +4,7 @@
    queues a native server and delivers its reply at a later kernel interrupt. The
    libraries' own code (semaphores, callbacks, buffers) stays recompiled MIPS. */
 #include "hle.h"
+#include "sound.h"
 
 #include <string.h>
 
@@ -55,7 +56,7 @@ extern int func_0025A710(int);
 typedef struct {
     SifClient *client;
     uint32_t *packet;          /* 16 words in the HLE window */
-    double due;
+    double due, last;          /* last: not put off past it (sound_busy) */
     int server, fno, ssize, rsize, sema;
     void *send, *recv;
     EndFunction end;
@@ -89,6 +90,12 @@ int sif_poll(void)
     for (unsigned i = 0; i < sizeof pending / sizeof *pending; i++) {
         RpcPending *p = &pending[i];
         if (!p->client || p->due > now) continue;
+        /* The IOP mixed while it took commands. Here one waits for the mixing asked for, so it is put off instead:
+           the game goes on and finds the reply at a later poll, as it did on the PS2. */
+        if ((servers[p->server].fn == rpc_sound || servers[p->server].fn == rpc_sound2) && now < p->last && sound_busy()) {
+            p->due = now + 0.0005;
+            continue;
+        }
         servers[p->server].fn(p->fno, p->send, p->ssize, p->recv, p->rsize);
         if (p->end) p->end(p->param);
         p->packet[4] = 0;
@@ -151,6 +158,7 @@ int sceSifCallRpc(SifClient *cd, int fno, int mode, void *send, int ssize, void 
     p->client = cd;
     pending_count++;
     p->due = host_seconds() + 0.001;  /* synthetic IOP service latency */
+    p->last = p->due + 0.030;
     p->server = s; p->fno = fno; p->ssize = ssize; p->rsize = rsize;
     p->send = send; p->recv = recv; p->end = end; p->param = end_param;
     p->sema = sema;
