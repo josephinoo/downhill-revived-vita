@@ -88,6 +88,17 @@ static void wake(_Atomic uint32_t *flag, SDL_Semaphore *event)
     SDL_SignalSemaphore(event);
 }
 
+/* The producer's own count. Its packets go to the worker SENT_BATCH bytes at a time, at a marker and before any wait of
+   the producer: each publication stops the CPU twice, and a picture has hundreds of small packets. */
+static uint32_t sent;
+enum { SENT_BATCH = 2048, UNIT_MARK = 3 };
+static void flush_sent(void)
+{
+    if (sent == relaxed(&written)) return;
+    publish(&written, sent);
+    wake(&sleeping, available);
+}
+
 #include "graphics_timeline.h"
 
 /* Spin briefly before sleeping until *p moves away from at. *flag announces the sleep;
@@ -192,7 +203,7 @@ static void wait_retired(uint32_t at) { idle_wait(&consumed, at, &waiting, retir
 /* Markers (finding 090 HO1): a VBLANK or a picture queued in order with the packets, run by the
    thread that owns the GS once everything sent before it has run there. Unit 3 in this ring, then
    GS_PATH_MARK in the GS ring. Words: sequence number, kind, payload. */
-enum { UNIT_MARK = 3, MARK_VBLANK = 0, MARK_PRESENT = 1, MARK_STORE = 2, MARK_WORDS = 64 };
+enum { MARK_VBLANK = 0, MARK_PRESENT = 1, MARK_STORE = 2, MARK_WORDS = 64 };
 static uint32_t marks_sent, vblank_mark, present_mark;  /* EE */
 static uint32_t csr_mark;                               /* EE: the last marker that changes the CSR */
 QUEUE_COUNTER(marks_done);                              /* the GS owner: the last marker run */
@@ -322,6 +333,7 @@ static int SDLCALL consume(void *unused)
 void graphics_wait(void)
 {
     if (!worker) return;
+    flush_sent();
     uint32_t target = position(&written);
     int64_t start = tl_begin();
     int pending = (int32_t)(position(&consumed) - target) < 0;
@@ -376,6 +388,7 @@ static void initialize(void)
     written = consumed = 0xFFFFF800u;
 #endif
     cached_consumed = position(&consumed);
+    sent = position(&written);
 #if !defined(GRAPHICS_QUEUE_TEST) || defined(GS_QUEUE_TEST)
     gs_queue_initialize();
 #endif
@@ -435,12 +448,13 @@ static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uin
     while (count) {
         unsigned take = !by_address && count > RING_BYTES / 16 ? RING_BYTES / 16 : count;
         unsigned bytes = by_address ? sizeof(Packet) : (sizeof(Packet) + take * 4 + 15) & ~15u;
-        uint32_t at = relaxed(&written);
+        uint32_t at = sent;
         unsigned tail = RING_BYTES - (at & (RING_BYTES - 1));
         unsigned wrap = bytes > tail ? tail : 0;
         if (RING_BYTES - (at - cached_consumed) < bytes + wrap)
             cached_consumed = position(&consumed);
         if (RING_BYTES - (at - cached_consumed) < bytes + wrap) {
+            flush_sent();
             int64_t full = tl_begin();
             uint32_t observed;
             while (RING_BYTES - (at - (observed = position(&consumed))) < bytes + wrap) {
@@ -464,12 +478,15 @@ static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uin
         } else {
             copy_words((uint32_t *)(packet + 1), words, take);
         }
-        publish(&written, at + bytes);
-        wake(&sleeping, available);
+        sent = at + bytes;
+#ifdef __vita__
+        __builtin_prefetch(ring + ((sent + 32) & (RING_BYTES - 1)), 1);   /* the next packet's start: nothing of the ring stays in the cache */
+#endif
         words += take;
         if (guest_addr) guest_addr += take * 4;
         count -= take;
     }
+    if (unit == UNIT_MARK || sent - relaxed(&written) >= SENT_BATCH) flush_sent();
 }
 
 #if !defined(GRAPHICS_QUEUE_TEST) || defined(GS_QUEUE_TEST)

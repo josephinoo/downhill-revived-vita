@@ -27,11 +27,18 @@ static unsigned native0_sticky(unsigned sticky)
     return sticky << 6;
 #endif
 }
+/* PS2_VU0_FINITE_ACC (the Vita): the accumulator is a sum of products just made of clamped operands, so it passes the
+   largest number only when the game's coordinates do. */
+#ifdef PS2_VU0_FINITE_ACC
+#define VU0_ACC(x) (x)
+#else
+#define VU0_ACC(x) operand4(x)
+#endif
 static __m128 native0_add(__m128 a, __m128 b) { return _mm_add_ps(operand4(a), operand4(b)); }
 static __m128 native0_sub(__m128 a, __m128 b) { return _mm_sub_ps(operand4(a), operand4(b)); }
 static __m128 native0_mul(__m128 a, __m128 b) { return _mm_mul_ps(operand4(a), operand4(b)); }
 static __m128 native0_madd(__m128 a, __m128 b, __m128 acc)
-{ return _mm_add_ps(operand4(acc), native0_mul(a,b)); }
+{ return _mm_add_ps(VU0_ACC(acc), native0_mul(a,b)); }
 static void native0_cull(ps2_cpu *cpu)
 {
     Vu view PS2_NO_AUTO_INIT; view.c=cpu;  /* only c is used */
@@ -116,10 +123,10 @@ NATIVE0_INLINE __m128 native0_transform_rows(__m128 r0, __m128 r1, __m128 r2, __
 {
     __m128 acc=_mm_mul_ps(r0,lane4(ax,0));
     native0_record(acc,mask,sticky,mac);
-    acc=_mm_add_ps(operand4(acc),_mm_mul_ps(r1,lane4(ax,1)));
+    acc=_mm_add_ps(VU0_ACC(acc),_mm_mul_ps(r1,lane4(ax,1)));
     native0_record(acc,mask,sticky,mac);
     if (save_acc) store_fields(save_acc,_mm_castps_si128(acc),mask);
-    __m128 result=_mm_add_ps(operand4(acc),_mm_mul_ps(r2,lane4(ax,2)));
+    __m128 result=_mm_add_ps(VU0_ACC(acc),_mm_mul_ps(r2,lane4(ax,2)));
     native0_record(result,mask,sticky,mac);
     return result;
 }

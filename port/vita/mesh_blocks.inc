@@ -31,7 +31,7 @@ static struct { const uint32_t *words; uint32_t at; VifState start; Vif after; i
 uint32_t vif_block_source;              /* graphics_queue.c: the guest address of the words, 0 when not known */
 #include <stdatomic.h>
 int vif_block_by_address;               /* the words are the game's own memory, not a copy in the queue */
-unsigned vita_block_counts[8];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys,
+unsigned vita_block_counts[10];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys,
                                            words that came by address, blocks that changed under their address */
 #include "block_source.inc"
 
@@ -155,7 +155,7 @@ static inline void block_clear_owed_word(uint32_t word, uint32_t mask)
 }
 
 /* An UNPACK that is really done: into the record, and over what is owed. */
-static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num)
+__attribute__((noinline)) static void block_unpack(const Vif *v, uint32_t cmd, uint32_t num)
 {
     if (block_quiet || (!block_record.on && !owed_live)) return;
     const int masked = cmd >> 4 & 1;
@@ -342,8 +342,28 @@ static int block_same(const Vif *a, const VifState *b)
            a->col[0] == b->col[0] && a->col[1] == b->col[1] && a->col[2] == b->col[2] && a->col[3] == b->col[3];
 }
 
+/* Places whose block is another one each time (the riders'): hashed only now and then, to see whether that has ended.
+   One found again starts from nothing; two places that share an entry only cost hashes or a later start. */
+enum { BLOCK_PLACES = 4096, PLACE_POOR = 8, PLACE_REST = 32 };   /* times in vain until it rests; times it then rests */
+static uint8_t block_places[BLOCK_PLACES];
+static int block_look(Vif *v, const uint32_t *words, uint32_t n);
+
 /* The words of one transfer to VIF1: 1 when they are dealt with. */
 static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
+{
+    if (n < BLOCK_LEAST || v->need || !vif_block_source || vif_block_by_address || block_mode == 2) return block_look(v, words, n);
+    uint8_t *const place = &block_places[(vif_block_source >> 4 ^ vif_block_source >> 16 ^ n * 5) % BLOCK_PLACES];
+    if (*place >= PLACE_POOR && *place < PLACE_POOR + PLACE_REST) {
+        ++*place;
+        vita_block_counts[3] += n; vita_block_counts[9] += n;
+        return 0;
+    }
+    const int done = block_look(v, words, n);
+    if (done) *place = 0;
+    else { vita_block_counts[8] += n; *place = *place >= PLACE_POOR ? PLACE_POOR : *place + 1; }
+    return done;
+}
+static int block_look(Vif *v, const uint32_t *words, uint32_t n)
 {
     static unsigned emptied;
     if (block_mode < 0) { const char *s = getenv("DHD_VITA_BLOCKS"); block_mode = s ? atoi(s) : 1; }

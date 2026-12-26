@@ -590,6 +590,8 @@ def generate(destination, verbose=False):
     lines += ['    case %d: vu0c_%04X(c); return;' % (k, e) for k, e in enumerate(table)]
     lines += ['    }', '}']
     lines.append('enum { VU0C_PROGRAMS = %d };' % len(table))
+    lines += ['#ifdef VU0C_POINTERS   /* the Vita, outside the core (port/vita/vu0_native.c) */',
+              'static void (*const vu0c_code[])(ps2_cpu *) = {%s};' % ', '.join('vu0c_%04X' % e for e in table), '#endif']
     lines += fill_function('vu0c_words', fill_entries)
     text = '\n'.join(lines) + '\n'
     destination.parent.mkdir(parents=True, exist_ok=True)

@@ -293,6 +293,7 @@ struct ArmPass : PassInfoMixin<ArmPass> {
                 if (vector(call)) continue;
                 if (to->getName().starts_with("llvm.wasm.")) return to->getName().str();
                 if (isa<MemIntrinsic>(call) || call->getIntrinsicID() == Intrinsic::lifetime_start || call->getIntrinsicID() == Intrinsic::lifetime_end) continue;
+                if (call->getIntrinsicID() == Intrinsic::prefetch) continue;
                 if (call->getIntrinsicID() == Intrinsic::ptrmask) continue;   /* arithmetic: nothing is read there */
                 for (Value *v : call->args()) if (v->getType()->isPointerTy()) return to->getName().str();
                 continue;
@@ -618,7 +619,7 @@ struct ArmPass : PassInfoMixin<ArmPass> {
                 Function *to = target(call);
                 if (to && to->isIntrinsic()) {
                     if (auto *t = dyn_cast<MemTransferInst>(call)) { translate(m, t, 0); translate(m, t, 1); }
-                    else if (isa<MemIntrinsic>(call)) translate(m, call, 0);
+                    else if (isa<MemIntrinsic>(call) || call->getIntrinsicID() == Intrinsic::prefetch) translate(m, call, 0);
                     continue;
                 }
                 IRBuilder<> at(call);

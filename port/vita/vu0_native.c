@@ -6,6 +6,8 @@
 #define PS2_VU0_COMPILED 1
 #define PS2_VU0_NO_STICKY 1
 #define PS2_VU0_NO_FINAL_FLAGS 1
+#define VU0C_POINTERS 1
+#define PS2_VU0_FINITE_ACC 1
 #define ps2_vu1_set_kick_trace vu0n_set_kick_trace
 #define ps2_vu1_code_version vu0n_vu1_code_version
 #define ps2_vu0_code_version vu0n_code_version
@@ -44,6 +46,28 @@ static void leave_out_tiny(ps2_cpu *cpu)
     if (radius > 0 && radius < limit * depth) { cpu->vi[2] = 1; vita_nodes[1]++; }
 }
 
+/* The program at addr when ps2_vu0_run would do nothing but call it: its choice, made once for each content of micro
+   memory. The steps from the game's instruction to its program took as long as many of the programs. */
+typedef void (*Vu0Program)(ps2_cpu *);
+static Vu0Program direct[512];
+static Vu0Program direct_program(ps2_cpu *cpu, uint32_t addr)
+{
+    static int plain = -1;
+    if (plain < 0) plain = !getenv("DHD_VU0_CAPTURE") && !getenv("DHD_VU0_CODE_CHECK") && !getenv("DHD_VU0_DIRECT");
+    if (!plain || !vu0_cfg_init_done || vu0_cfg_timing || addr & 7 || addr >= 4096 || cpu->vi[0]) return NULL;
+    if (vu0_cfg_native) switch (addr) {
+#define NATIVE(at, which, words, f) case at: if (vu0_native_code(cpu, which, at, words, sizeof words)) return f; break
+        NATIVE(0, 0, vu0_cull_words, native0_cull);
+        NATIVE(0x2e0, 1, vu0_bounds_words, native0_bounds);
+        NATIVE(0x5e8, 2, vu0_basis_words, native0_transform_basis);
+        NATIVE(0x7b8, 3, vu0_length_words, native0_length_squared);
+        NATIVE(0x808, 4, vu0_direction_words, native0_transform_direction);
+#undef NATIVE
+    }
+    const int k = vu0_cfg_compiled ? vu0_compiled_find(cpu, addr) : -1;
+    return k < 0 ? NULL : vu0c_code[k];
+}
+
 int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
 {
     static uint32_t seen = ~0u, last_at;
@@ -59,7 +83,7 @@ int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
         if (usable) vu0n_load(GUEST(PS2_RAM_BASE + PS2_IMAGE_START));
     }
     if (!usable) return -2;
-    if (version != seen) { seen = version; vu0n_code_version++; }
+    if (version != seen) { seen = version; vu0n_code_version++; memset(direct, 0, sizeof direct); }
     vu0n_regs_sync = ps2_vu1_regs_sync;
     vu0n_vu1_regs = ps2_vu1_regs;
     uint8_t *const code = cpu->vu0_code;
@@ -68,7 +92,13 @@ int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
     if (memory != last_mem) { last_mem = memory; cached_mem = GUEST((uint32_t)(uintptr_t)memory); }
     cpu->vu0_code = cached_code;
     cpu->vu0_mem = cached_mem;
-    const int failed = vu0n_run(cpu, addr);
+    int failed = 0;
+    const Vu0Program program = direct[addr / 8 & 511];
+    if (program && !cpu->vi[0]) program(cpu);
+    else {
+        failed = vu0n_run(cpu, addr);
+        direct[addr / 8 & 511] = direct_program(cpu, addr);
+    }
     if (!addr && !failed) leave_out_tiny(cpu);
     cpu->vu0_code = code; cpu->vu0_mem = memory;
     return failed;

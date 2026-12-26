@@ -516,6 +516,9 @@ SAVED_FPRS = frozenset(range(20, 32))
 RELOAD_POINTED = 'RC_RELOAD_BUT(%s);' % ','.join([str(r) for r in sorted(SAVED_GPRS)] + ['f%d' % r for r in sorted(SAVED_FPRS)])
 # Handwritten renderer code: func_0021CC44 is only called by func_0021B8A8, with the scratchpad in $s0.
 KNOWN_GPRS = {'func_0021CC44': (16, 0x70000000)}
+# The scene walk waits for each node it comes to (finding 299). After a label's line, the place of the address it goes to
+# next: a node's first child, before the node's own test; the sibling after the one just taken from the list.
+AHEAD = {'func_0021B8A8': [('L_0021BA8C:;', '', 'rg21, 32'), ('L_0021C114:;', 'RC_STORE(32, rg17, 12, rg12);', 'rg12, 0')]}
 _kept = {}
 
 
@@ -1495,6 +1498,14 @@ def write(name, recompiled, sigs):
     out += ['    ' + l for l in decls]
     if WASM_EMIT and name in KNOWN_GPRS:
         out.append('    RC_KNOWN(%d, 0x%Xu)' % KNOWN_GPRS[name])
+    if WASM_EMIT:
+        for label, line, place in AHEAD.get(name, ()):
+            at = body.index(label)
+            if line:
+                at = next(i for i in range(at, len(body)) if body[i].strip() == line)
+            else:   # not before the label's facts
+                at += body[at + 1].strip().startswith('RC_FACTS')
+            body.insert(at + 1, 'RC_AHEAD(%s);' % place)
     out += ['    ' + l if not re.match(r'^L_\w+:;$', l) else l for l in body]
     out += ['}', '']
     # the wrapper native callers see

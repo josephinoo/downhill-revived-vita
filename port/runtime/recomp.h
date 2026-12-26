@@ -120,6 +120,9 @@ PS2_INLINE void rc_store128(uintptr_t address, const ps2_q128 *value)
    an object is on one side of it, so the accesses through one register share the test and the lookup in vita_pages
    (arm_pass.cpp). The R forms are for a base that is never I/O ($sp) and test nothing. */
 #ifdef PS2_VITA_ARM
+/* The object that a word of memory points to is needed soon (recomp.py AHEAD): two of the A9's lines. */
+#define RC_AHEAD(base, off) do { const uint32_t to_ = (uint32_t)RC_GET(M32, base, off); \
+    __builtin_prefetch((const void *)(uintptr_t)to_); __builtin_prefetch((const void *)(uintptr_t)(to_ + 32)); } while (0)
 #define RC_GET(m, base, off) rc_get_##m(base, off)
 #define RC_PUT(m, base, off, value) rc_put_##m(base, off, value)
 #define RC_STORE(bits, base, off, value) rc_put##bits(base, off, value)
@@ -150,6 +153,7 @@ PS2_INLINE void rc_put32(uint32_t base, int32_t off, uint32_t value)
 PS2_INLINE void rc_put64(uint32_t base, int32_t off, uint64_t value)
 { if (PS2_VITA_IO(base)) ps2_store64(base + off, value); else *(uint64_t *)(uintptr_t)(base + off) = value; }
 #else
+#define RC_AHEAD(base, off)
 #define RC_GET(m, base, off) m(RADDR(base, off))
 #define RC_PUT(m, base, off, value) m(RADDR(base, off)) = value
 #define RC_STORE(bits, base, off, value) rc_store##bits(RADDR(base, off), value)

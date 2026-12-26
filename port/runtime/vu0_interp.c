@@ -1571,8 +1571,14 @@ VU0C_INLINE void vu0c_store(float *p, __m128 v, int d) { store_fields(p, _mm_cas
 /* On 32-bit ARMv7 NEON, hardware always flushes denormals to zero, so operand4 (2 insns) matches arithmetic4 (8 insns). */
 #if defined(__ARM_NEON) && !defined(__aarch64__)
 #define VU0C_ARG(x) operand4(x)
+#ifdef PS2_VU0_FINITE_ACC   /* vu0_native.h */
+#define VU0C_ACC(x) (x)
+#endif
 #else
 #define VU0C_ARG(x) arithmetic4(x)
+#endif
+#ifndef VU0C_ACC
+#define VU0C_ACC(x) VU0C_ARG(x)
 #endif
 VU0C_INLINE __m128 vu0c_add(__m128 a, __m128 b, int opaque)
 {
@@ -1592,12 +1598,12 @@ VU0C_INLINE __m128 vu0c_mul(__m128 a, __m128 b, int opaque)
 VU0C_INLINE __m128 vu0c_madd(__m128 acc, __m128 a, __m128 b, int opaque)
 {
     if (opaque) PS2_OPAQUE_M128(a);
-    return _mm_add_ps(VU0C_ARG(acc), _mm_mul_ps(VU0C_ARG(a), VU0C_ARG(b)));
+    return _mm_add_ps(VU0C_ACC(acc), _mm_mul_ps(VU0C_ARG(a), VU0C_ARG(b)));
 }
 VU0C_INLINE __m128 vu0c_msub(__m128 acc, __m128 a, __m128 b, int opaque)
 {
     if (opaque) PS2_OPAQUE_M128(a);
-    return _mm_sub_ps(VU0C_ARG(acc), _mm_mul_ps(VU0C_ARG(a), VU0C_ARG(b)));
+    return _mm_sub_ps(VU0C_ACC(acc), _mm_mul_ps(VU0C_ARG(a), VU0C_ARG(b)));
 }
 /* ITOF and FTOI: upper()'s VU0 expressions, lane by lane. */
 VU0C_INLINE __m128 vu0c_itof(__m128 a, int bc, int opaque)
