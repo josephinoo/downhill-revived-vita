@@ -23,6 +23,7 @@
 #include "dhd_render.h"
 #include "dhd_render_ext.h"
 #include "../gs/gs_mesh.h"
+#include "../include/guest.h"
 #include "mipmaps.inc"
 
 enum { SCREEN_W = 960, SCREEN_H = 544, SURFACES = 48 };
@@ -197,12 +198,13 @@ static void timing(void)
             (spent[0] - before[0]) / 1e3 / pictures, (spent[3] - before[3]) / 1e3 / pictures,
             (spent[4] - before[4]) / 1e3 / pictures, (spent[5] - before[5]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
             (unsigned)counts.draws, heap_mb, gl_used, gl_total, mhz[0], mhz[1], mhz[2], mhz[3]);
-    extern uint32_t vita_sound_us;
+    extern uint32_t vita_sound_us, vita_sound_waited_us;
     extern int vita_idle(uint64_t us[4]);
     extern int vita_thread_cpu(uint64_t us[5], int cpu[5]);
-    static uint32_t sounded;
+    static uint32_t sounded, sound_waited;
     static uint64_t idled[4], ran[5];
     const uint32_t sound = __atomic_load_n(&vita_sound_us, __ATOMIC_RELAXED);
+    const uint32_t sound_wait = __atomic_load_n(&vita_sound_waited_us, __ATOMIC_RELAXED);
     uint64_t idle[4] = {0}, run[5] = {0};
     int cpu[5] = {-1, -1, -1, -1, -1};
     const int known = vita_idle(idle) && memcmp(idle, idled, sizeof idle);   /* Vita3K's never move */
@@ -215,12 +217,12 @@ static void timing(void)
         t[4] = (spent[0] - before[0]) / 1e3 / pictures;
         limit(t, (sound - sounded) / 1e3 / pictures, load, gl_free, heap_mb);
         if (cpu_known)
-            say("vita cpu: ms a picture: game %.1f (c%d), vu %.1f (c%d), gs %.1f (c%d), native %.1f (c%d), sound %.1f (c%d)",
+            say("vita cpu: ms a picture: game %.1f (c%d), vu %.1f (c%d), gs %.1f (c%d), native %.1f (c%d), sound %.1f (c%d); the game waited %.1f for the sound",
                 (run[0] - ran[0]) / 1e3 / pictures, cpu[0], (run[1] - ran[1]) / 1e3 / pictures, cpu[1],
                 (run[2] - ran[2]) / 1e3 / pictures, cpu[2], (run[3] - ran[3]) / 1e3 / pictures, cpu[3],
-                (run[4] - ran[4]) / 1e3 / pictures, cpu[4]);
+                (run[4] - ran[4]) / 1e3 / pictures, cpu[4], (sound_wait - sound_waited) / 1e3 / pictures);
     }
-    sounded = sound;
+    sounded = sound; sound_waited = sound_wait;
     memcpy(idled, idle, sizeof idled);
     memcpy(ran, run, sizeof ran);
     extern unsigned vita_static_counts[7];
@@ -289,6 +291,7 @@ static int z_was_stored(void *z)
     stored_z[stored_count++] = z;
     return 0;
 }
+static void z_noted(const SceGxmDepthStencilSurface *depth);
 int __real_sceGxmBeginScene(SceGxmContext *, unsigned, const SceGxmRenderTarget *, const SceGxmValidRegion *, SceGxmSyncObject *,
                             SceGxmSyncObject *, const SceGxmColorSurface *, const SceGxmDepthStencilSurface *);
 __attribute__((used)) int __wrap_sceGxmBeginScene(SceGxmContext *context, unsigned flags, const SceGxmRenderTarget *target, const SceGxmValidRegion *region,
@@ -306,6 +309,7 @@ __attribute__((used)) int __wrap_sceGxmBeginScene(SceGxmContext *context, unsign
         sceGxmDepthStencilSurfaceInit(&kept, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
                                       sceGxmDepthStencilSurfaceGetStrideInSamples(depth), depth->depthData, NULL);
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&kept, 0.0f);
+        z_noted(depth);
         if (again && load == 2) sceGxmFinish(context);
         sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, again ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&kept, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
@@ -560,11 +564,11 @@ static void bury(void)   /* a HUD that waits may still show one (hud_play): they
     while (v) { View *next = v->next; glDeleteTextures(1, &v->name); free(v); v = next; }
 }
 
-/* DHD_VITA_MIPS: how smaller levels are drawn: 0 not at all, 1 the nearest one, 2 (the default) two of them mixed. */
+/* DHD_VITA_MIPS: how smaller levels are drawn: 0 not at all (the default: see finding 299), 1 the nearest one, 2 two of them mixed. */
 static int mips_wanted(void)
 {
     static int wanted = -1;
-    if (wanted < 0) { const char *e = getenv("DHD_VITA_MIPS"); wanted = e && *e ? atoi(e) : 2; }
+    if (wanted < 0) { const char *e = getenv("DHD_VITA_MIPS"); wanted = e && *e ? atoi(e) : 0; }
     return wanted;
 }
 /* DHD_VITA_MIP_BIAS, in eighths of a level: below 0 keeps the ground sharp, which this GPU cannot do by the angle. */
@@ -1065,6 +1069,61 @@ static void aim(int target, int depth)
     } else glBindFramebuffer(GL_FRAMEBUFFER, c->frame);
     bound_target = target; bound_depth = depth;
     project(c->w, c->h, 0);
+}
+
+/* Where the GPU stores each Z surface, for the lens flare's probe: whether something stands before the sun. The game thread reads
+   it as it is, one or two pictures old, and waits for nobody. DHD_VITA_SUN: 0 answers that nothing does, 2 that something does. */
+static struct { const float *data; uint32_t stride, page, bw, w, h; } z_memory[SURFACES];
+static void z_noted(const SceGxmDepthStencilSurface *depth)
+{
+    if (!drawing || bound_target < 0 || bound_depth < 0) return;
+    const Surface *z = &drawing->surface[bound_depth], *c = &drawing->surface[bound_target];
+    if (!z->texture || z->w != c->w || z->h != c->h) return;   /* aim used the colour's own frame */
+    z_memory[bound_depth].stride = sceGxmDepthStencilSurfaceGetStrideInSamples(depth);
+    z_memory[bound_depth].w = z->w; z_memory[bound_depth].h = z->h;
+    __atomic_store_n(&z_memory[bound_depth].data, depth->depthData, __ATOMIC_RELEASE);
+}
+static void z_pages(const DhdrPicture *p)
+{
+    for (uint32_t i = 0; i < p->surface_count && i < SURFACES; i++) {
+        z_memory[i].page = p->surfaces[i].depth ? p->surfaces[i].page : ~0u;
+        z_memory[i].bw = p->surfaces[i].bw;
+    }
+}
+/* packet: sceGsExecStoreImage's (a VIF qword, a GIF tag, then a register a qword); to holds zeros: nothing before the sun. */
+void vita_depth_answer(const uint32_t *packet, uint32_t *to, uint32_t bytes)
+{
+    static int how = -1;
+    static unsigned asked;
+    if (how < 0) { const char *v = getenv("DHD_VITA_SUN"); how = v ? atoi(v) : 1; }
+    uint32_t source = 0, bw = 1, x0 = 0, y0 = 0, w = 0, h = 0;
+    for (uint32_t k = 0; k < (packet[4] & 0x7FFF) && k < 5; k++) {
+        const uint32_t *q = packet + 8 + 4 * k;
+        if ((q[2] & 0xFF) == 0x50) { source = q[0] & 0x3FFF; bw = q[0] >> 16 & 63; }       /* BITBLTBUF */
+        else if ((q[2] & 0xFF) == 0x51) { x0 = q[0] & 2047; y0 = q[0] >> 16 & 2047; }      /* TRXPOS */
+        else if ((q[2] & 0xFF) == 0x52) { w = q[0] & 4095; h = q[1] & 4095; }              /* TRXREG */
+    }
+    if (!how || !bw || w * h * 4 != bytes) return;   /* 32 bits a pixel, or not this probe */
+    if (how == 2) { memset(to, 0xFF, bytes); return; }
+    unsigned i = SURFACES;   /* the widest there: a Z buffer of 64 x 64 starts at the scene's page too */
+    for (unsigned k = 0; k < SURFACES; k++)
+        if (z_memory[k].page == source / 32 && z_memory[k].data && z_memory[k].bw > (i < SURFACES ? z_memory[i].bw : 0)) i = k;
+    float first = -1;
+    if (i < SURFACES) {
+        const float *from = __atomic_load_n(&z_memory[i].data, __ATOMIC_ACQUIRE);
+        const uint32_t across = z_memory[i].bw, tiles = z_memory[i].stride / 32;
+        for (uint32_t k = 0; k < w * h; k++) {
+            const uint32_t x = x0 + k % w, y = y0 + k / w, at = y / 32 * bw + x / 64;   /* the same GS page in the surface's own width */
+            const uint32_t wide = across * 64, px = (at % across * 64 + x % 64) * z_memory[i].w / wide, py = (at / across * 32 + y % 32) * z_memory[i].w / wide;
+            if (px >= z_memory[i].w || py >= z_memory[i].h) continue;
+            const float d = from[(py / 32 * tiles + px / 32) * 1024 + py % 32 * 32 + px % 32];   /* tiles of 32 x 32 words */
+            if (!k) first = d;
+            if (!emulated && d > 0) to[k] = d >= 1 ? 0xFFFFFF : (uint32_t)(d * 16777216.0f);
+        }
+    }
+    if (asked++ % 300 == 0) say("vita sun: Z page %u bw %u, %u x %u at %u %u; surface %u of %u x %u, bw %u: %.8f, answered %x", (unsigned)(source / 32), (unsigned)bw,
+                                (unsigned)w, (unsigned)h, (unsigned)x0, (unsigned)y0, i, i < SURFACES ? (unsigned)z_memory[i].w : 0, i < SURFACES ? (unsigned)z_memory[i].h : 0,
+                                i < SURFACES ? (unsigned)z_memory[i].bw : 0, first, (unsigned)to[0]);
 }
 
 /* The spare texture as a copy of surface s, for a draw that reads its own target. */
@@ -1730,6 +1789,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     ring_at = ring_index_at = 0;
     bound_target = bound_depth = -2;
     gl_state_reset();
+    z_pages(p);
     hud_begin(p);
     raw_upload(p, indices, index_count);
     const char *pattern = getenv("DHD_VITA_PATTERN");

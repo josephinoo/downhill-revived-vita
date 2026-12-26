@@ -139,7 +139,8 @@ int sceGsExecStoreImage(uint32_t packet, uint32_t destination)
         queue = !option || strcmp(option, "0");
     }
 #ifdef PS2_VITA_ARM
-    /* shortcut: Vita gl_render has no Z readback so Z probes return 0 without draining VU/GS; remove if native Z-readback lands */
+    /* The lens flare's Z probe: the renderer answers with the Z that the GPU stored last (gl_render.c), a picture or two
+       old, and nothing waits for the VU and GS threads. */
     static int skip_z = -1;
     if (skip_z < 0) skip_z = !getenv("DHD_STATE_TRACE") && !getenv("DHD_EXACT_PROBE") && !getenv("DHD_SYNC_STRICT");
     if (skip_z) {
@@ -147,6 +148,7 @@ int sceGsExecStoreImage(uint32_t packet, uint32_t destination)
         size_t zbytes = store_bytes(packet, &psm);
         if ((psm & 0x30) == 0x30 && zbytes > 0 && zbytes <= 256) {
             memset(GUEST(destination), 0, zbytes);
+            host_service_gs_store_image(packet, destination, (uint32_t)zbytes | 1);   /* an odd size says so */
             return 0;
         }
     }

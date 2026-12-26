@@ -229,7 +229,8 @@ def main():
     TABLE = "\n".join(table(prepared)) + "\n"
     source = pathlib.Path(__file__).with_name("arm_pass.cpp")
     key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
-                                   *(p.read_bytes() for p in sorted((pathlib.Path(wasm.PORT_OUT) / "runtime").glob("ps2asm*.[ch]")) + [pathlib.Path(wasm.PORT_OUT) / "runtime/recomp.h"]
+                                   # all of the port's sources: what is there for PS2_VITA_ARM only leaves dhd_core.wasm as it was
+                                   *(p.read_bytes() for p in sorted(p for p in pathlib.Path(wasm.PORT_OUT).rglob("*") if p.suffix in (".c", ".h", ".inc"))
                                      + sorted((WASM / "recomp").glob("*.c")))])).hexdigest()
     if (OUT / "key").exists() and (OUT / "key").read_text() == key:
         print("arm: up to date")
