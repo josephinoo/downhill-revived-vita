@@ -52,9 +52,16 @@ def main():
     ip = arm.run([arm.LLVM / "opt", f"-load-pass-plugin={arm.OUT / 'arm_pass.dylib'}", f"-passes={arm.PASSES}", "-S"],
                  input=arm.label_tables(iir), env={**os.environ, "DHD_ARM_TABLE": str(table), "DHD_ARM_UNIT": "recomp/test"})
     assert ip.returncode == 0 and "store i32 1" in ip.stdout and not re.search(r"store i32 1,.*!noalias", ip.stdout), "indexed ps2:\n" + ip.stdout
+    # an indexed access into the contiguous module block [0x70000000, 0x78000000) loads vita_pages[0x1C0] directly (no lshr 22)
+    msrc = "extern short mod_ram[65536]; int mod_read(int n) { return mod_ram[n]; }"
+    mir = arm.run([arm.LLVM / "clang", *front, "-x", "c", "-", "-o", "-"], input=msrc).stdout
+    table.write_text("f mod_read ii\nd |mod_ram 70820000\n")
+    mp = arm.run([arm.LLVM / "opt", f"-load-pass-plugin={arm.OUT / 'arm_pass.dylib'}", f"-passes={arm.PASSES}", "-S"],
+                 input=arm.label_tables(mir), env={**os.environ, "DHD_ARM_TABLE": str(table), "DHD_ARM_UNIT": "test"})
+    assert mp.returncode == 0 and "lshr" not in mp.stdout and "i32 1792" in mp.stdout, "module contiguous:\n" + mp.stdout
     table.unlink()
     assert rp.returncode == 0 and "!alias.scope" in rp.stdout and "!noalias" in rp.stdout, "recomp noalias:\n" + rp.stdout
-    print("arm_pass: structure layout, label tables, literals, owned locals and recomp noalias OK")
+    print("arm_pass: structure layout, label tables, literals, owned locals, module contiguous and recomp noalias OK")
 
 
 if __name__ == "__main__":

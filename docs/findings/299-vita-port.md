@@ -478,6 +478,20 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `GL` stayed at 121 of 153 MiB, and the blocking cloud disappeared. `vita cpu:` showed real per-picture CPU medians
   of `game` 37.5 ms (c0), `vu` 31.4 ms (c1), `native` 22.7 ms (c2), `gs` 22.3 ms (c2/c3), and `sound` 19.2 ms (c2/c3) —
   proving sound mixing is real CPU load saturating cores 2 and 3, not scheduler wait.
+- Sound mixer & contiguous `MODULE` optimization (`port/hle/sound.c`, `port/hle/sound_reverb.h`, `port/vita/arm_pass.cpp`):
+  replaced the 40-tap SIMDe reverb FIR with a bit-exact 10-multiply symmetric scalar `reverb_fir_even()`, exploited the
+  alternating-zero upsample parity invariant so one channel per step reduces to a single multiply, dropped per-200-sample
+  reverb state `memcpy`s, kept cold ADPCM/ADSR helpers out-of-line (`SND_NOINLINE`) while keeping `mix_block`/`reverb_block`
+  inline for native stack allocas, added a held-sustain fast path, replaced per-block 64-bit modulo with incremental `mod800`,
+  and added `module_host()` in `arm_pass.cpp` so contiguous `[0x70000000, 0x78000000)` accesses load `vita_pages[0x1C0]`
+  once instead of dynamic `lsr #22` lookups. `w2c_core_render` shrank 13.8 -> 9.9 KiB (0 `vmov.32`, 0 `lsr #22` in
+  `reverb_block`, `smull` 29 -> 14); verified bit-exact by `test_sound` (native & `PS2_VITA_ARM`) and `test_arm_pass.py`.
+  On retail PS Vita at 444 MHz (`DHD_SCALE=1.5`, 81 race samples, >3M draws across two tracks, `error 0`, `0 without room`,
+  GL max 128/153 MiB): real-time sound CPU load dropped 26 % (43.5 % -> 32.0 % of one core; 14.5 -> 10.7 ms normalized to
+  30 fps; start gate 8.7-9.1 -> 6.7-7.4 ms). The two-track run also exposed two separate stalls queued for the next fix:
+  `gl_render.c:timing()`'s double `mallinfo()`/`vglMemFree(VGL_MEM_ALL)` calls grew past 3 s on the second track and
+  self-retriggered every frame (0.3 fps) because `since` stored entry time, and `sceGsExecStoreImage` still drains VU+GS
+  synchronously on Vita (`host_fault_guard_here() == 0`) for the lens flare Z probe (`+10-17 ms` pipeline bubbles).
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

@@ -348,6 +348,17 @@ struct ArmPass : PassInfoMixin<ArmPass> {
         return b.CreateGEP(b.getInt8Ty(), page, at);
     }
 
+    /* guest_memory_vita.c maps the whole module region [0x70000000, 0x78000000) in one contiguous block. */
+    Value *module_host(IRBuilder<> &b, Module &m, Value *guest)
+    {
+        LLVMContext &c = m.getContext();
+        ArrayType *pages = ArrayType::get(b.getPtrTy(), 1024);
+        Constant *table = m.getOrInsertGlobal("vita_pages", pages);
+        LoadInst *page = b.CreateLoad(b.getPtrTy(), b.CreateInBoundsGEP(pages, table, {b.getInt32(0), b.getInt32(0x70000000u >> 22)}));
+        page->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(c, {}));
+        return b.CreateGEP(b.getInt8Ty(), page, b.CreatePtrToInt(guest, b.getInt32Ty()));
+    }
+
     bool own(Value *p)
     {
         const Value *o = getUnderlyingObject(p, 0);
@@ -468,6 +479,20 @@ struct ArmPass : PassInfoMixin<ArmPass> {
                 return;
             }
         }
+        const Value *under = getUnderlyingObject(p, 0);
+        if (auto *ce = dyn_cast<ConstantExpr>(under))
+            if (ce->getOpcode() == Instruction::IntToPtr)
+                if (auto *ci = dyn_cast<ConstantInt>(ce->getOperand(0))) {
+                    uint32_t a = (uint32_t)ci->getZExtValue();
+                    if (a >= 0x70000000u && a < 0x78000000u) {
+                        i->setOperand(operand, module_host(b, m, p));
+                        if (tag && !indexed) {
+                            i->setMetadata(LLVMContext::MD_alias_scope, list_mem);
+                            i->setMetadata(LLVMContext::MD_noalias, list_ps2);
+                        }
+                        return;
+                    }
+                }
         if (isa<Constant>(base) || offset.getSExtValue() < 0 || offset.getSExtValue() >= 4096) i->setOperand(operand, host(b, m, p));
         else i->setOperand(operand, b.CreateGEP(b.getInt8Ty(), host(b, m, base), b.getInt32((uint32_t)offset.getZExtValue())));
         if (tag && !indexed) {

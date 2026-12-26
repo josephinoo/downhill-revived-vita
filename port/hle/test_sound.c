@@ -864,7 +864,25 @@ static void test_reverb(void)
         for (i = 0; i < 28 * 2; i++) CHECK(first[i] == 0); /* FIR/network latency */
         for (i = 1000; i < 24000 * 2; i++) tail_nonzero += first[i] != 0;
         CHECK(tail_nonzero > 1000); /* voice ended, but its room tail is audible */
+        /* Block mixer + parity-upsample reverb must match sample-by-sample path bit-for-bit,
+           including after an odd number of OFF cycles before enabling reverb. */
         snd_test_reset();
+        snd_test_render(second, 1); /* advance cycles by 1 (odd) while mode == 0 */
+        rpc(0x0E, preset, 8); rpc(0x4E, range, 12); rpc(0x0F, depth, 12);
+        h = snd_test_add_bank(bank, TEST_BANK_SIZE);
+        put32(request, h); put32(request + 8, 1024); memcpy(request + 16, "TEST_ONE", 8);
+        CHECK(rpc(0x5C, request, sizeof request)); snd_test_render(first, 4000);
+        debug_env("DHD_SND_GAIN_TRACE", "test_sound_reverb_ref.csv");
+        snd_test_reset();
+        snd_test_render(second, 1);
+        rpc(0x0E, preset, 8); rpc(0x4E, range, 12); rpc(0x0F, depth, 12);
+        h = snd_test_add_bank(bank, TEST_BANK_SIZE);
+        put32(request, h); put32(request + 8, 1024); memcpy(request + 16, "TEST_ONE", 8);
+        CHECK(rpc(0x5C, request, sizeof request)); snd_test_render(second, 4000);
+        CHECK(!memcmp(first, second, 4000 * 2 * sizeof first[0]));
+        snd_test_reset();
+        remove("test_sound_reverb_ref.csv");
+        debug_env("DHD_SND_GAIN_TRACE", "");
     }
 }
 
