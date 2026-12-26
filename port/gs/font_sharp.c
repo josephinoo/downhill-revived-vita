@@ -25,7 +25,11 @@
 #include "memory.h"
 #include "../include/guest.h"
 
+#ifdef __vita__
+#define SHARP_SCALE 2        /* no mipmaps there, and letters at 1.5 times their texels */
+#else
 #define SHARP_SCALE 8        /* magnification of the font texture */
+#endif
 #define SHARP_MAX_SIDE 1024  /* largest side made: the 512x512 menu font, 32x32 cells, is doubled */
 #define SHARP_EDGE 0.75f     /* half the edge ramp, in texels of the large texture */
 #define SHARP_FILL 0.55f     /* fill edge: a little toward the fill keeps strokes as thin as the original's */

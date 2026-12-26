@@ -23,6 +23,7 @@
 #include "dhd_render.h"
 #include "dhd_render_ext.h"
 #include "../gs/gs_mesh.h"
+#include "mipmaps.inc"
 
 enum { SCREEN_W = 960, SCREEN_H = 544, SURFACES = 48 };
 enum { F_TEXTURED = 1, F_TCC = 2, F_FOG = 16, F_LINEAR = 32, F_ATEST = 64, F_FAILING = 128, F_TEXA = 256,
@@ -36,6 +37,7 @@ typedef struct View {
     GLuint name;
     uint32_t x, y, w, h;
     uint8_t look, wrap_u, wrap_v, linear;   /* wrap_*: 0 repeat, 1 clamp */
+    uint8_t mips;                           /* asked for: 1; as made: 1 + its smaller levels (mipmaps.inc) */
 } View;
 /* A picture of at most 256 colours keeps a byte a pixel after its palette (nearly all of the game's), another its pixels. */
 struct DhdrTexture { int references, indexed; uint32_t w, h; View *views; uint32_t pixels[]; };
@@ -45,7 +47,7 @@ struct DhdrSurface { int unused; };
 typedef struct Corner { float x, y, z, w, u, v, f, r, g, b, a; } Corner;
 
 static GLuint program, white, spare_name, spare_frame;
-static GLuint smooth;                 /* shaders/smooth_f.cg, the scene's under the HUD; DHD_VITA_SMOOTH=0: none */
+static GLuint smooth;                 /* shaders/smooth_f.cg, the race's picture on the screen; DHD_VITA_SMOOTH=0: none */
 static GLint smooth_wvp, smooth_texel;
 static uint32_t spare_w, spare_h;
 static GLint at_position, at_uv, at_colour, u_wvp, u_texmat, u_cut, u_test, u_env, u_fog_colour;
@@ -227,12 +229,13 @@ static void timing(void)
                    (vita_static_counts[0] - sent[0]) / pictures, (vita_static_counts[2] - sent[2]) / pictures, vita_static_counts[1], vita_static_counts[3],
                    (vita_static_counts[4] - sent[4]) / pictures, vita_static_counts[5], vita_static_counts[6]);
     memcpy(sent, vita_static_counts, sizeof sent);
-    extern unsigned vita_block_counts[8];
-    static unsigned blocks[8];
-    if (since) say("vita blocks: %u a picture sent whole, %u of %u words; %u made after all; %u changed, %u wrong; %u words by address, %u changed there",
+    extern unsigned vita_block_counts[10];
+    static unsigned blocks[10];
+    if (since) say("vita blocks: %u a picture sent whole, %u of %u words; %u made after all; %u changed, %u wrong; %u words by address, %u changed there; %u words looked at in vain, %u not looked at",
                    (vita_block_counts[0] - blocks[0]) / pictures, (vita_block_counts[1] - blocks[1]) / pictures,
                    (vita_block_counts[3] - blocks[3]) / pictures, (vita_block_counts[2] - blocks[2]) / pictures, vita_block_counts[4], vita_block_counts[5],
-                   (vita_block_counts[6] - blocks[6]) / pictures, vita_block_counts[7]);
+                   (vita_block_counts[6] - blocks[6]) / pictures, vita_block_counts[7],
+                   (vita_block_counts[8] - blocks[8]) / pictures, (vita_block_counts[9] - blocks[9]) / pictures);
     memcpy(blocks, vita_block_counts, sizeof blocks);
     extern unsigned vita_nodes[2];
     static unsigned nodes[2];
@@ -545,21 +548,40 @@ void dhdr_texture_release(DhdrTexture *t)
     pthread_mutex_unlock(&dead_lock);
     free(t);
 }
-static void bury(void)
+static void bury(void)   /* a HUD that waits may still show one (hud_play): they go two pictures later */
 {
+    static View *old[2];
     pthread_mutex_lock(&dead_lock);
-    View *v = dead;
+    View *v = old[1];
+    old[1] = old[0]; old[0] = dead;
     dead = NULL;
     pthread_mutex_unlock(&dead_lock);
     if (v) gls.tex = 0;
     while (v) { View *next = v->next; glDeleteTextures(1, &v->name); free(v); v = next; }
 }
 
-static void sampler(int wrap_u, int wrap_v, int linear)
+/* DHD_VITA_MIPS: how smaller levels are drawn: 0 not at all, 1 the nearest one, 2 (the default) two of them mixed. */
+static int mips_wanted(void)
+{
+    static int wanted = -1;
+    if (wanted < 0) { const char *e = getenv("DHD_VITA_MIPS"); wanted = e && *e ? atoi(e) : 2; }
+    return wanted;
+}
+/* DHD_VITA_MIP_BIAS, in eighths of a level: below 0 keeps the ground sharp, which this GPU cannot do by the angle. */
+static int mips_bias(void)
+{
+    static int bias = 99;
+    if (bias == 99) { const char *e = getenv("DHD_VITA_MIP_BIAS"); bias = e && *e ? atoi(e) : -12; }
+    return bias;
+}
+static unsigned mips_made, mips_us, mips_now;   /* mips_now: this picture's us, at most about MIPS_US */
+enum { MIPS_US = 3000 };
+static void sampler(int wrap_u, int wrap_v, int linear, int mips)
 {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_v ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, !linear ? GL_NEAREST : !mips ? GL_LINEAR :
+                    mips_wanted() == 1 ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
 }
 
@@ -567,7 +589,14 @@ static void sampler(int wrap_u, int wrap_v, int linear)
 static void bind_view(DhdrTexture *t, const View *want)
 {
     View *v = t->views;
-    while (v && !(v->x == want->x && v->y == want->y && v->w == want->w && v->h == want->h && v->look == want->look)) v = v->next;
+    while (v && !(v->x == want->x && v->y == want->y && v->w == want->w && v->h == want->h && v->look == want->look &&
+                  !v->mips == !want->mips)) v = v->next;
+    if (!v && want->mips && mips_now >= MIPS_US) {   /* many new ones at once: the rest get theirs in the next pictures */
+        View plain = *want;
+        plain.mips = 0;
+        bind_view(t, &plain);
+        return;
+    }
     if (!v) {
         if (!(v = malloc(sizeof *v))) { bind_tex(white); return; }
         *v = *want;
@@ -576,8 +605,9 @@ static void bind_view(DhdrTexture *t, const View *want)
         bind_tex(v->name);
         const void *pixels = t->pixels;
         uint32_t *made = NULL;
-        const size_t size = t->indexed ? 1024 + (size_t)v->w * v->h : (size_t)v->w * v->h * 4;
-        if (v->look != LOOK_PLAIN || v->w != t->w || v->h != t->h) {
+        const unsigned levels = v->mips && t->indexed ? mip_levels(v->w, v->h) : 0;
+        const size_t size = t->indexed ? 1024 + (size_t)v->w * v->h + mip_bytes(v->w, v->h, levels) : (size_t)v->w * v->h * 4;
+        if (v->look != LOOK_PLAIN || v->w != t->w || v->h != t->h || levels) {
             if (!(made = malloc(size))) {
                 dhdr_memory_report("texture view", size);
                 glDeleteTextures(1, &v->name);
@@ -598,15 +628,22 @@ static void bind_view(DhdrTexture *t, const View *want)
                 pixels = made;
             }
         }
-        if (t->indexed)
-            glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_PALETTE8_RGBA8_OES, v->w, v->h, 0, 1024 + v->w * v->h, pixels);
+        if (levels) {
+            const uint64_t began = now_us();
+            if (mip_make(made, v->w, v->h, levels)) v->mips = (uint8_t)(1 + levels);
+            const unsigned took = (unsigned)(now_us() - began);
+            mips_made++; mips_us += took; mips_now += took;
+        }
+        if (t->indexed)   /* OES_compressed_paletted_texture: level -n is n smaller ones after the picture */
+            glCompressedTexImage2D(GL_TEXTURE_2D, 1 - (v->mips > 1 ? v->mips : 1), GL_PALETTE8_RGBA8_OES, v->w, v->h, 0, size, pixels);
         else upload(pixels, v->w, v->h);
         free(made);
         v->next = t->views;
         t->views = v;
     } else bind_tex(v->name);
     if (v->wrap_u != want->wrap_u || v->wrap_v != want->wrap_v || v->linear != want->linear) {
-        sampler(want->wrap_u, want->wrap_v, want->linear);
+        sampler(want->wrap_u, want->wrap_v, want->linear, v->mips > 1);
+        if (v->mips > 1) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, mips_bias());
         v->wrap_u = want->wrap_u; v->wrap_v = want->wrap_v; v->linear = want->linear;
     }
 }
@@ -741,7 +778,7 @@ static void smooth_quad(float x0, float y0, float x1, float y1, float u0, float 
     const GLuint plain = program;
     set_blend(0, 0, 0, 0);
     set_depth(0, 0, 0);
-    set_color_mask(7);   /* the target's alpha is the game's */
+    set_color_mask(15);
     use_program(smooth);
     glUniform4fv(smooth_wvp, 4, projection);
     glUniform2fv(smooth_texel, 1, texel);
@@ -784,7 +821,7 @@ static GLuint blank(uint32_t w, uint32_t h)
     glGenTextures(1, &name);
     bind_tex(name);
     upload(NULL, w, h);
-    sampler(1, 1, 0);
+    sampler(1, 1, 0, 0);
     return name;
 }
 
@@ -1047,23 +1084,104 @@ static GLuint spare_copy(const Surface *s)
     return spare_name;
 }
 
-/* The scene's edges are softened once a picture, before the HUD goes over it, so that letters stay sharp. The HUD begins at
-   the first draw without a depth test after a tested one, on a surface the screen shows (port/render/src/native/hud.rs). */
-static uint64_t shown_surfaces, scene_begun, scene_softened;   /* a bit a surface */
-static void soften_scene(const DhdrCommand *c)
+/* A picture with a scene goes to the screen with softened edges, and its HUD is drawn on the screen itself, not in the
+   surface: its letters are the screen's own pixels, neither softened nor stretched. The HUD begins at the first draw without a
+   depth test after a tested one, on a surface the screen shows (port/render/src/native/hud.rs). Its draws wait here, their
+   corners in the ring, for the picture's way to the screen. What cannot wait (a draw that reads a target, fog, a mesh) has
+   the waiting ones drawn into the surface first, in order, and the picture is as without all this. No scene of its own: more
+   scenes on the surface took 12 ms and the console froze. */
+typedef struct {
+    const Corner *corners;
+    uint32_t first, count;
+    GLuint texture;
+    GLenum op, src, dst;
+    int blend, mask;
+    float uv[4], tests[2];
+    /* a mesh's (corners NULL): what draw_mesh takes. Its vertices are in the ring's raw buffer */
+    DhdrCommand command;
+    uint32_t base;
+    float box[4], by[4], add[4];
+    int as_colour;
+} HudDraw;
+enum { HUDS = 3, HUD_DRAWS = 160 };
+static struct { int surface; uint32_t picture; unsigned ring, count; HudDraw draws[HUD_DRAWS]; } huds[HUDS];   /* surface: its number + 1, 0 none */
+static uint32_t picture_now;
+static uint64_t shown_surfaces, scene_surfaces, drawn_surfaces, scene_begun, hud_plain;   /* a bit a surface */
+static unsigned hud_direct, hud_into_surface;
+
+static int hud_of(int surface)
+{
+    for (int i = 0; i < HUDS; i++) if (huds[i].surface == surface + 1) return i;
+    return -1;
+}
+/* The waiting draws with the projection that is set. */
+static void hud_play(int at, int mask)
+{
+    const unsigned ring_was = ring_now;
+    ring_now = huds[at].ring;
+    set_depth(0, 0, 0);
+    for (unsigned i = 0; i < huds[at].count; i++) {
+        const HudDraw *d = &huds[at].draws[i];
+        bind_tex(d->texture);
+        set_blend(d->blend, d->op, d->src, d->dst);
+        set_color_mask(d->mask & mask);
+        if (!d->corners) { draw_mesh(&d->command, d->base, d->box, d->uv, d->by, d->add, d->as_colour, d->tests); continue; }
+        texture_matrix(d->uv[0], d->uv[1], d->uv[2], d->uv[3]);
+        glUniform1f(u_test, d->tests[0]); glUniform1f(u_cut, d->tests[1]); glUniform1f(u_env, 0);
+        draw_corners(d->corners, d->first, d->count);
+    }
+    ring_now = ring_was;
+}
+/* The waiting draws into their surface after all. */
+static void hud_settle(int surface)
+{
+    const int at = hud_of(surface);
+    hud_plain |= 1ull << surface;
+    if (at < 0) return;
+    if (huds[at].count) { aim(surface, -1); hud_play(at, 15); hud_into_surface++; }
+    huds[at].surface = 0;
+}
+/* A picture begins: a HUD whose surface gets a new scene is over; one from two pictures ago leaves the ring. */
+static void hud_begin(const DhdrPicture *p)
+{
+    picture_now++;
+    mips_now = 0;
+    drawn_surfaces = scene_surfaces = 0;
+    for (uint32_t i = 0; i < p->command_count; i++) {
+        const DhdrCommand *c = &p->commands[i];
+        if (c->kind == DHDR_CMD_DRAW && c->target >= 0 && (c->depth_key & 3) >= 2) scene_surfaces |= 1ull << c->target;
+    }
+    for (int i = 0; i < HUDS; i++) {
+        if (!huds[i].surface) continue;
+        const int surface = huds[i].surface - 1;
+        if (scene_surfaces >> surface & 1) huds[i].surface = 0;
+        else if (picture_now - huds[i].picture >= RINGS - 1) hud_settle(surface);
+    }
+}
+/* Before anything is drawn on a surface: 1 if it is the HUD of its scene. */
+static int hud_draw(const DhdrCommand *c)
 {
     const uint64_t bit = 1ull << c->target;
-    if (!smooth || !(shown_surfaces & bit) || scene_softened & bit) return;
-    if ((c->depth_key & 3) >= 2) { scene_begun |= bit; return; }
-    if (!(scene_begun & bit)) return;
-    scene_softened |= bit;
-    const Surface *s = &drawing->surface[c->target];
-    const GLuint copied = spare_copy(s);
-    const float texel[2] = {1.0f / spare_w, 1.0f / spare_h};
-    aim(c->target, -1);
-    bind_tex(copied);
-    sampler(1, 1, 1);
-    smooth_quad(0, 0, s->w, s->h, 0, 0, (float)s->w / spare_w, (float)s->h / spare_h, texel);
+    if (!smooth) return 0;
+    if (!(drawn_surfaces & bit)) {
+        drawn_surfaces |= bit;
+        if (hud_of(c->target) >= 0) hud_settle(c->target);   /* more on a picture that was done */
+        if (scene_surfaces & bit) { scene_begun &= ~bit; hud_plain &= ~bit; }
+    }
+    if ((c->depth_key & 3) >= 2) { scene_begun |= bit; return 0; }
+    return scene_begun & bit && scene_surfaces & bit && shown_surfaces & bit && !(hud_plain & bit);
+}
+/* The draw waits; 0: no room for it. */
+static int hud_keep(int surface, const HudDraw *d)
+{
+    int at = hud_of(surface);
+    for (int i = 0; at < 0 && i < HUDS; i++) if (!huds[i].surface) at = i;
+    if (at < 0) return 0;
+    if (!huds[at].surface) { huds[at].surface = surface + 1; huds[at].picture = picture_now; huds[at].ring = ring_now; huds[at].count = 0; }
+    if (huds[at].picture != picture_now || huds[at].count == HUD_DRAWS) return 0;
+    huds[at].draws[huds[at].count++] = *d;
+    hud_direct++;
+    return 1;
 }
 
 /* ---- the scissor, on the CPU: the GS interpolates every value linearly on the screen, so a cut is exact ---- */
@@ -1287,7 +1405,7 @@ static int shuffle(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *i
         h /= 2;   /* 16-bit pages are twice as high */
         aim(c->target, -1);
         bind_tex(from->texture);
-        sampler(1, 1, 0);
+        sampler(1, 1, 0, 0);
         copy_quad(x, y, x + w, y + h, (float)x / from->w, (float)y / from->h, (float)(x + w) / from->w, (float)(y + h) / from->h);
         green_of[c->target] = (int16_t)(source + 1);
         return 1;
@@ -1295,7 +1413,7 @@ static int shuffle(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *i
     if (v->constants.tex[0] == CT32 && v->constants.slot[0][2] == WIDE && green_of[source] == c->target + 1) {
         aim(c->target, -1);
         bind_tex(from->texture);
-        sampler(1, 1, 0);
+        sampler(1, 1, 0, 0);
         copy_as(8, 8, x, y, x + w, y + h, (float)x / from->w, (float)y / from->h, (float)(x + w) / from->w, (float)(y + h) / from->h);
         return 1;
     }
@@ -1315,7 +1433,6 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     uint32_t mask = c->color_mask, key = c->blend_key, src = key >> 1 & 31, dst = key >> 6 & 31, op = key >> 11 & 7;
     if (key & 1 && src == D3D_ZERO && dst == D3D_ONE) { key = 0; mask &= 8; }   /* pipelines.rs without_kept_colour */
     if (!mask && !(c->depth_key & 4)) return;
-    if (mask & 7) soften_scene(c);
     if (key & 1 && flags & F_PREMULTIPLIED && src == D3D_ONE) src = D3D_SA;     /* As stops at 1 here */
     /* vitaGL has no blend colour: FIX goes in as the pixel's alpha (the target's alpha is then left alone) */
     int fixed = key & 1 && (src == D3D_F || src == D3D_IF || dst == D3D_F || dst == D3D_IF);
@@ -1329,8 +1446,15 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
 
     /* the texture */
     GLuint self = 0;
-    if (textured && c->texture_surface == c->target) { self = spare_copy(s); counts.bound_self++; }
+    if (textured && c->texture_surface == c->target) { hud_settle(c->target); self = spare_copy(s); counts.bound_self++; }
     aim(c->target, c->depth);
+    int hud = hud_draw(c);
+    if (hud && (c->texture_surface >= 0 || skin_of(k) || (flags & (F_FOG | F_MESH)) == F_FOG || (key & 1 && (src == D3D_DA || src == D3D_IDA || dst == D3D_DA || dst == D3D_IDA)))) {
+        static unsigned said;
+        if (said++ < 8) say("vita hud: into the surface: texture surface %d, flags %x, blend %x", c->texture_surface, (unsigned)flags, (unsigned)key);
+        hud_settle(c->target);
+        hud = 0;
+    }
     float su = 1, sv = 1, tu = 0, tv = 0;
     int look = flags & F_AS_COLOUR ? LOOK_ALPHA : !tcc || fixed || flags & F_TEXA ? LOOK_OPAQUE : LOOK_PLAIN;
     DhdrTexture *t = c->texture;
@@ -1359,17 +1483,24 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         const Surface *from = &drawing->surface[c->texture_surface];
         if (!from->texture || from->depth) { counts.zreads++; return; }
         bind_tex(self ? self : from->texture);
-        sampler(1, 1, (flags & F_LINEAR) != 0);
+        sampler(1, 1, (flags & F_LINEAR) != 0, 0);
         float w = self ? spare_w : from->w, h = self ? spare_h : from->h;
         su = k->tex_size[0] / w; sv = k->tex_size[1] / h;
         tu = k->tex_offset[0] / w; tv = k->tex_offset[1] / h;
     } else if (textured && t) {
-        View v = {.look = look, .linear = (flags & F_LINEAR) != 0};
+        View v = {.look = look, .linear = (flags & F_LINEAR) != 0,
+                  .mips = !hud && flags & F_MESH && flags & F_LINEAR && (c->depth_key & 3) >= 2 && mips_wanted()};
         uint32_t w = k->tex_size[0] < t->w ? k->tex_size[0] : t->w, h = k->tex_size[1] < t->h ? k->tex_size[1] : t->h;
         axis(k->wrap[0], k->region[0], k->region[1], w, &v.x, &v.w, &v.wrap_u);
         axis(k->wrap[1], k->region[2], k->region[3], h, &v.y, &v.h, &v.wrap_v);
-        bind_view(t, &v);
         su = (float)k->tex_size[0] / v.w; sv = (float)k->tex_size[1] / v.h;
+        const DhdrTexture *sharp = c->replacement;   /* the font's (font_sharp.c), the same picture some times larger */
+        const uint32_t larger = sharp ? sharp->w / t->w : 0;
+        if (larger && sharp->w == t->w * larger && sharp->h == t->h * larger) {
+            const View big = {.x = v.x * larger, .y = v.y * larger, .w = v.w * larger, .h = v.h * larger, .look = v.look,
+                              .wrap_u = v.wrap_u, .wrap_v = v.wrap_v, .linear = 1};
+            bind_view(c->replacement, &big);
+        } else bind_view(t, &v);
         if (v.wrap_u) tu = -(float)v.x / v.w;
         if (v.wrap_v) tv = -(float)v.y / v.h;
     } else {
@@ -1506,9 +1637,6 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
 
     int test = c->depth_key & 3, writes = (c->depth_key & 4) != 0;
     static const GLenum compare[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
-    set_depth(c->depth_key != 0, compare[test], writes);
-    set_blend((key & 1) != 0, op == 2 ? GL_FUNC_SUBTRACT : op == 3 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, factor(src), factor(dst));
-    set_color_mask(alpha_apart ? mask & 7 : mask);
     const float uv[4] = {su, sv, tu, tv};
     float scale[4], move[4], tests[2] = {7, 0};
     if (gpu) {
@@ -1518,11 +1646,26 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
             move[0] = move[1] = move[2] = 0;
         }
         if (!fixed) alpha_values(k, unit, tests);
-        draw_mesh(c, emulated ? raw_base[c - p->commands] : 0, box, uv, scale, move, as_colour, tests);
-    } else {
+    } else if (fixed) tests[0] = 7;
+    else alpha_values(k, unit, tests);
+    const GLenum how = op == 2 ? GL_FUNC_SUBTRACT : op == 3 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD;
+    if (hud) {
+        HudDraw d = {.corners = corners, .first = index_first, .count = triangles, .texture = gls.tex, .op = how, .src = factor(src), .dst = factor(dst),
+                     .blend = (key & 1) != 0, .mask = mask, .uv = {su, sv, tu, tv}, .tests = {tests[0], tests[1]}, .command = *c,
+                     .base = emulated && gpu ? raw_base[c - p->commands] : 0, .as_colour = as_colour};
+        if (gpu) { memcpy(d.box, box, sizeof box); memcpy(d.by, scale, sizeof scale); memcpy(d.add, move, sizeof move); }
+        if (hud_keep(c->target, &d)) { counts.draws++; return; }
+        hud_settle(c->target);
+        bind_tex(d.texture);
+        aim(c->target, c->depth);
+    }
+    set_depth(c->depth_key != 0, compare[test], writes);
+    set_blend((key & 1) != 0, how, factor(src), factor(dst));
+    set_color_mask(alpha_apart ? mask & 7 : mask);
+    if (gpu) draw_mesh(c, emulated ? raw_base[c - p->commands] : 0, box, uv, scale, move, as_colour, tests);
+    else {
         texture_matrix(su, sv, tu, tv);
-        if (fixed) glUniform1f(u_test, 7);
-        else alpha_test(k, unit);
+        glUniform1f(u_test, tests[0]); glUniform1f(u_cut, tests[1]);
         glUniform1f(u_env, 0);
         if (fogs) scene_fog(k->fog);
         draw_corners(corners, index_first, triangles);
@@ -1556,7 +1699,7 @@ static void copy(const DhdrCommand *c)
         glGenTextures(1, &name);
         bind_tex(name);
         upload(c->pixels, c->w, c->h);
-        sampler(1, 1, 0);
+        sampler(1, 1, 0, 0);
         aim(c->target, -1);
         copy_quad(c->x, c->y, c->x + w, c->y + h, 0, 0, 1, 1);
         glDeleteTextures(1, &name);
@@ -1570,7 +1713,7 @@ static void copy(const DhdrCommand *c)
     if (c->source == c->target) { name = spare_copy(from); sw = spare_w; sh = spare_h; }
     aim(c->target, -1);
     bind_tex(name ? name : from->texture);
-    sampler(1, 1, 0);
+    sampler(1, 1, 0, 0);
     copy_quad(c->x, c->y, c->x + w, c->y + h, c->sx / sw, c->sy / sh, (c->sx + w) / sw, (c->sy + h) / sh);
 }
 
@@ -1587,7 +1730,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     ring_at = ring_index_at = 0;
     bound_target = bound_depth = -2;
     gl_state_reset();
-    scene_begun = scene_softened = 0;
+    hud_begin(p);
     raw_upload(p, indices, index_count);
     const char *pattern = getenv("DHD_VITA_PATTERN");
     for (uint32_t i = 0; i < p->command_count && !(pattern && *pattern == '2'); i++) {
@@ -1600,7 +1743,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
         if (!n->movie) glGenTextures(1, &n->movie);
         bind_tex(n->movie);
         upload(p->movie, p->movie_width, p->movie_height);
-        sampler(1, 1, 1);
+        sampler(1, 1, 1, 0);
         n->movie_w = p->movie_width; n->movie_h = p->movie_height;
         n->display = -3;
         out->shown = 1; out->display_width = p->movie_width; out->display_height = p->movie_height;
@@ -1613,10 +1756,10 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     out->draws = p->command_count;
     if (++pictures <= 5 || pictures % 60 == 0) {
         say("vita gl: picture %u, %u commands, %u vertices, display %d; so far %u draws; not drawn: %u conversions, %u Z reads, "
-            "%u alpha uploads; %u meshes (%u on the GPU), %u read their target, %u highlight, %u without room; error %x", pictures, (unsigned)p->command_count,
+            "%u alpha uploads; %u meshes (%u on the GPU), %u read their target, %u highlight, %u without room, HUD %u on the screen %u not; %u textures with smaller levels, %u us each; error %x", pictures, (unsigned)p->command_count,
             (unsigned)p->vertex_count, (int)p->display_surface, (unsigned)counts.draws, (unsigned)counts.conversions,
             (unsigned)counts.zreads, (unsigned)counts.alpha, (unsigned)counts.meshes, (unsigned)counts.gpu, (unsigned)counts.bound_self,
-            (unsigned)counts.highlight, (unsigned)counts.no_room, glGetError());
+            (unsigned)counts.highlight, (unsigned)counts.no_room, hud_direct, hud_into_surface, mips_made, mips_made ? mips_us / mips_made : 0, glGetError());
     }
     spent[0] += now_us() - began;
     return 1;
@@ -1665,6 +1808,9 @@ void dhdr_surface_present(DhdrSurface *s)
     static unsigned swaps;
     if (++swaps == 8) test_read();
     look();
+    static int hold = -1;   /* DHD_VITA_HOLD=n: the n-th picture stays, for the same scene drawn by two settings */
+    if (hold < 0) { const char *v = getenv("DHD_VITA_HOLD"); hold = v ? atoi(v) : 0; }
+    if (hold && swaps == (unsigned)hold) { say("vita hold: picture %d stays", hold); for (;;) sceKernelDelayThread(1000000); }
     spent[2] += now_us() - t;
     timing();
 }
@@ -1680,7 +1826,7 @@ int dhdr_native_present(DhdrNative *n, DhdrSurface *s, const DhdrPresentRect *r)
     gl_state_reset();
     project(SCREEN_W, SCREEN_H, 1);
     fill(SCREEN_W, SCREEN_H, getenv("DHD_VITA_PATTERN") ? 0.3f : 0, 1, 0);
-    float x = r->rect[0], y = r->rect[1], w = r->rect[2], h = r->rect[3], u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    float x = r->rect[0], y = r->rect[1], w = r->rect[2], h = r->rect[3], u0 = 0, v0 = 0, u1 = 1, v1 = 1, texel[2] = {0, 0};
     if (n->display == -3) bind_tex(n->movie);
     else {
         if (n->display < 0 || !n->surface[n->display].texture || n->surface[n->display].depth) { spent[1] += now_us() - began; return 1; }
@@ -1689,9 +1835,21 @@ int dhdr_native_present(DhdrNative *n, DhdrSurface *s, const DhdrPresentRect *r)
         u0 = (float)d[3] / from->w; v0 = (float)d[4] / from->h;
         u1 = u0 + (float)d[5] / from->w; v1 = v0 + (float)(d[6] >> d[7]) / from->h;
         bind_tex(from->texture);
-        sampler(1, 1, 1);
+        sampler(1, 1, 1, 0);
+        if (smooth && scene_begun >> n->display & 1 && !(hud_plain >> n->display & 1)) { texel[0] = 1.0f / from->w; texel[1] = 1.0f / from->h; }
     }
-    copy_quad(x, y, x + w, y + h, u0, v0, u1, v1);
+    if (texel[0]) smooth_quad(x, y, x + w, y + h, u0, v0, u1, v1, texel);
+    else copy_quad(x, y, x + w, y + h, u0, v0, u1, v1);
+    const int hud = n->display >= 0 ? hud_of(n->display) : -1;
+    if (hud >= 0) {   /* the surface's pixels to the screen's */
+        const Surface *from = &n->surface[n->display];
+        const float across = w / ((u1 - u0) * from->w), down = h / ((v1 - v0) * from->h);
+        const float m[16] = {2 * across / SCREEN_W, 0, 0, 2 * (x - u0 * from->w * across) / SCREEN_W - 1,
+                             0, -2 * down / SCREEN_H, 0, 1 - 2 * (y - v0 * from->h * down) / SCREEN_H, 0, 0, 2, -1, 0, 0, 0, 1};
+        memcpy(projection, m, sizeof projection);
+        projection_gen++;
+        hud_play(hud, 7);
+    }
     if (getenv("DHD_VITA_PATTERN")) {   /* PATTERN: each surface small along the top, and white, over grey */
         for (int i = 0; i < SURFACES; i++)
             if (n->surface[i].texture && !n->surface[i].depth) {
