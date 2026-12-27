@@ -694,6 +694,9 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   texture in its place is seen at once and is copied again until it is steady. A place not used for 600 pictures is given to another block:
   they were never freed, so a second race had fewer. In Vita3K up to 697 of some 920 KB a picture go this way (`KB by address`). State trace:
   4,201 fields the same; pictures at fields 2,260, 2,280 and 3,420 the same but for a few pixels, as two runs of one version. Not timed on the console.
+- A race enters the kernel some 480 times a picture (counted in Vita3K; nearly all are the scene walk's `FlushCache` calls), and each took and
+  gave back a mutex to look for posted callbacks and swapped an atomic for a dump asked for. Both look first now. Under 1 % of the game's
+  thread in the profile. State trace: 4201 fields the same, the race picture is the same. Not timed on the console.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

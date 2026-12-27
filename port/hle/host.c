@@ -1345,7 +1345,7 @@ const char *host_disc_check(const char *path)
     return problem;
 }
 #endif
-int host_service_host_poll_dump(void) { return atomic_exchange(&dump_pending, 0) != 0; }
+int host_service_host_poll_dump(void) { return atomic_load_explicit(&dump_pending, memory_order_relaxed) && atomic_exchange(&dump_pending, 0) != 0; }
 /* ---- the CONTROLS page's services (port/hle/controls_settings.c, finding 157) ---- */
 
 /* A device's layout as the host plays with it into out (guest, 52 bytes). */

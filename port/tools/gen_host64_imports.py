@@ -244,7 +244,8 @@ static void pending_run(void *data) {
 }
 static void drain_pending(void) {
     static int draining;
-    if (draining) return;
+    /* some 480 times a picture, nearly never with something posted; what comes meanwhile is seen next time */
+    if (draining || !__atomic_load_n(&pending_first,__ATOMIC_ACQUIRE)) return;
     draining=1;
     /* Detach a finite batch, so producers cannot starve the EE scheduler. */
     ''' + lock_acquire + '''
