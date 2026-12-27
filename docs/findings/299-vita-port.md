@@ -697,6 +697,11 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - A race enters the kernel some 480 times a picture (counted in Vita3K; nearly all are the scene walk's `FlushCache` calls), and each took and
   gave back a mutex to look for posted callbacks and swapped an atomic for a dump asked for. Both look first now. Under 1 % of the game's
   thread in the profile. State trace: 4201 fields the same, the race picture is the same. Not timed on the console.
+- Tried and left out: the game's inline assembly (7 % of `game`'s samples, `ps2a_` and `aot_run_`) as C in the functions it is in. 1,701 of 2,199
+  statements translate, 294 of them checked bit for bit against `ps2asm.c`, and the code is 113 KB smaller, but the race picture at 3,420 is another
+  one, the same each time (the rider at 35 mph, not 39). Not explained. The state trace said 4201 fields the same all the while, its `cpu` column
+  too, although those statements no longer write the PS2's registers: until that is understood, a change of the game's code needs the race picture
+  as well as the trace. The changes above had both.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
