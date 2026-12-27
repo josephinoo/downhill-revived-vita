@@ -121,6 +121,10 @@ static int SDLCALL gs_consume(void *unused)
             continue;
         }
         const GsPacket *p = (const GsPacket *)(gs_ring + (at & (GS_RING_BYTES - 1)));
+#ifdef __vita__
+        /* the next packet, written by another core: while this one runs, it comes */
+        for (unsigned i = 0; i < 128; i += 32) __builtin_prefetch(gs_ring + ((at + p->bytes + i) & (GS_RING_BYTES - 1)));
+#endif
         if (p->path == GS_PATH_MARK)
             run_mark((const uint32_t *)(p + 1));
         else if (p->path != UINT32_MAX) {

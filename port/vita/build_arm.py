@@ -16,7 +16,8 @@ ARM = ["--target=thumbv7a-none-eabihf", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloa
        "-mllvm", "-trap-unreachable", "-mllvm", "-no-trap-after-noreturn"]   # not on into the next function
 # written by hand in place of the recompiled ones (DHD_ARM_OLD=func_0021B8A8,...: those, to compare)
 BY_HAND = {"func_0021B8A8": "scene_walk.c", "func_00213C08": "hit_mesh.c", "func_00213658": "hit_triangle.c",
-           "func_00220DA0": "light_at.c", "func_0022B708": "particles.c", "func_0022B028": "particles_fade.c"}
+           "func_00220DA0": "light_at.c", "func_0022B708": "particles.c", "func_0022B028": "particles_fade.c",
+           "func_002628A0": "curve_smooth.c", "func_002627A0": "curve_even.c"}
 HOT_UNITS = set()
 MERGED = set()   # the units the race runs most, optimised as one (merge)
 PROFILE = ROOT / "port/vita/core.profdata"   # pgo_profile.py made it from a training version's race

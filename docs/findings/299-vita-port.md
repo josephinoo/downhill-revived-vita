@@ -672,6 +672,9 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - A mistake in the known textures (`known_uploads.inc`, since 87d1c906): two textures that differed only in the top bits of two words had one hash,
   so one could be drawn in the other's place. `test_known.c` has such textures now: 970 wrong with the old hash, 0 with the new one. Nobody has
   seen it in the game.
+- The animation curves by hand: `func_002628A0` (`curve_smooth.c`) and `func_002627A0` (`curve_even.c`), 3,368 -> 1,092 bytes. With them every
+  recompiled function that had more than 0.5 % of `game`'s samples is written by hand. `gs` also prefetches its next packet (`gs_consume`). State
+  trace: 4201 fields the same. Not timed on the console.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
