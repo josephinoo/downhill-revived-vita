@@ -42,10 +42,14 @@ def code_gap(elf):
     return rest[2] - code[2] - code[5]
 
 
+VERSION = "0.1.0"   # the Vita port's own (port/include/version.h is the PC port's): the release's tag and the package's version
+
 def pack(tools):
     """game.elf -> game.vpk. ATTRIBUTE2=12: the extended memory budget, which the guest's memory needs."""
+    major, minor, patch = VERSION.split(".")
+    shown = f"{int(major):02}.{minor}{patch}"   # the console's form: 0.1.0 is 00.10
     for command in (["vita-elf-create", "game.elf", "game.velf"], ["vita-make-fself", "-c", "game.velf", "eboot.bin"],
-                    ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "Downhill Revived", "param.sfo"],
+                    ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "-s", f"APP_VER={shown}", "-s", f"VERSION={shown}", "Downhill Revived", "param.sfo"],
                     ["vita-pack-vpk", "-s", "param.sfo", "-b", "eboot.bin",
                      *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "mesh_opaque_f.gxp", "skin_v.gxp", "flat_v.gxp", "flat_f.gxp", "smooth_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
                      # the LiveArea: made from port/res/icon.png; the console takes only 8-bit indexed PNGs
@@ -74,6 +78,7 @@ def main():
         "port/third_party/libmpeg2")), env["SIMDE_DIR"]]
     flags = ("-w -std=gnu17 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb -fno-strict-aliasing -fwrapv "
              "-ffp-contract=off -ffunction-sections -fdata-sections "
+             f"-ffile-prefix-map={ROOT}=. -ffile-prefix-map={wabt}=wabt "   # __FILE__ without this machine's folders
              "-DWASM_RT_STACK_DEPTH_COUNT=1 -DWASM_RT_MAX_CALL_STACK_DEPTH=512 -DWASM_RT_THREAD_LOCAL= "
              "-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1 -DWASM_RT_SKIP_BOUNDS_CHECKS=1 -DWASM_RT_SKIP_SIGNAL_RECOVERY=1 "
              "-DWASM_RT_TRAP_HANDLER=host64_trap -DHOST64_TWO_PARTS=0 -DPS2_VU_AOT "

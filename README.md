@@ -7,9 +7,10 @@ It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived)
 a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
 hardware replaced by native code. It is not an emulator.
 
-**There is no release yet.** On a real PS Vita the port starts, shows its menus at about 30 fps and runs races at
-about 22 to 30 fps, 25 at the middle (one race, 27 December 2026). The goal, a steady 30 fps in a race, is not reached
-yet. The changes made since that race have been checked in Vita3K only, so their effect on speed is not known.
+**[Version 0.1.0](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the first release**, an early
+one. On a real PS Vita at 444 MHz the port shows its menus at about 30 fps and runs races at 29 fps at the middle, 25 in
+the slowest tenth and 21.8 at the lowest (two sessions, 27 December 2026). The goal, a steady 30 fps in a race, is not
+reached yet: the heaviest places still run at about 22 to 25.
 
 ## State
 
@@ -18,7 +19,7 @@ yet. The changes made since that race have been checked in Vita3K only, so their
 | Menus, rider and bike selection | Work with the console's buttons |
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
-| Speed on a PS Vita | Menus about 30 fps; races about 22 to 30 (one race measured), about 20 in the heaviest places. Speed in Vita3K says nothing about the console's |
+| Speed on a PS Vita | Menus about 30 fps; races about 25 to 30, about 22 in the heaviest places. Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound | Works |
 | Memory card saves | Not tested |
@@ -43,13 +44,14 @@ Vita does not have:
 | Left stick, D-pad | The same | Steer, lean |
 | START / SELECT | The same | Pause / camera (with up or down) |
 
-## Installing a test build
+## Installing
 
 You need a PS Vita that runs homebrew, [VitaShell](https://github.com/TheOfficialFloW/VitaShell),
 about 2.6 GB free and your own dump of the **USA disc (SCUS-97177)**.
 
 1. Copy your disc image to `ux0:data/downhill/game.iso`. In VitaShell USB is much faster than FTP.
-2. Copy `game.vpk` to `ux0:` and install it from VitaShell.
+2. Download the `.vpk` of the [latest release](https://github.com/josephinoo/downhill-revived-vita/releases/latest),
+   copy it to `ux0:` and install it from VitaShell.
 3. Start **Downhill Revived**. If it fails, its log is `ux0:data/downhill/dhd.log`.
 
 The shaders are in the package, so the port does not ask for `libshacccg.suprx`.

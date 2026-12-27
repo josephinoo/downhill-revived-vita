@@ -702,6 +702,12 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   one, the same each time (the rider at 35 mph, not 39). Not explained. The state trace said 4201 fields the same all the while, its `cpu` column
   too, although those statements no longer write the PS2's registers: until that is understood, a change of the game's code needs the race picture
   as well as the trace. The changes above had both.
+- The console with the night's work (27 December 2026, code of 585a0d1e, 444 MHz, two sessions, 59 race windows of the log against
+  108 of the build before; the tracks may differ): fps median 25.4 to 29.0, the slowest tenth 21.6 to 25.1, the lowest 19.3 to 21.8,
+  windows at 28 fps or more 30 % to 72 %. CPU ms a picture: game 36.3 to 29.7, vu 29.8 to 25.6, gs 25.9 to 21.2, native 14.3 to 15.8,
+  sound the same. No stall, no refused memory. With 950 scene nodes or more in view (4 windows against 6) nothing was gained: 22.8 fps
+  against 23.1, game 34.9 ms, vu 36.0.
+- Release 0.1.0 is that code. The Vita port's version is `VERSION` in `build_vita.py`, apart from the PC port's.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
