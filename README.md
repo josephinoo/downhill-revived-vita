@@ -8,7 +8,8 @@ a matching decompilation: the game's own code, compiled for the Vita's ARM proce
 hardware replaced by native code. It is not an emulator.
 
 **There is no release yet.** On a real PS Vita the port starts, shows its menus at about 30 fps and runs races at
-about 20 to 26 fps, with drops to 15. The goal, a steady 30 fps in a race, is not reached yet.
+about 22 to 30 fps, 25 at the middle (one race, 27 December 2026). The goal, a steady 30 fps in a race, is not reached
+yet. The changes made since that race have been checked in Vita3K only, so their effect on speed is not known.
 
 ## State
 
@@ -17,7 +18,7 @@ about 20 to 26 fps, with drops to 15. The goal, a steady 30 fps in a race, is no
 | Menus, rider and bike selection | Work with the console's buttons |
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
-| Speed on a PS Vita | Menus about 30 fps; races about 20 to 26, down to 15 in the heaviest places. Speed in Vita3K says nothing about the console's |
+| Speed on a PS Vita | Menus about 30 fps; races about 22 to 30 (one race measured), about 20 in the heaviest places. Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound | Works |
 | Memory card saves | Not tested |
