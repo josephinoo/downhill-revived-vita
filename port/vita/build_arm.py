@@ -164,7 +164,9 @@ def units():
     for p in sorted((WASM / "recomp").glob("*.c")):
         if ".abi." in p.name:
             continue
-        yield "recomp/" + p.name, p, base + ["-I", wasm.PORT_OUT + "/runtime", "-I", wasm.PORT_OUT + "/include", "-I", wasm.INC_OUT, "-I", wasm.SHIM], False
+        # by hand in place of the recompiled one (DHD_ARM_WALK=1: that one, to compare)
+        by_hand = ROOT / "port/vita/scene_walk.c" if p.name == "func_0021B8A8.c" and not os.environ.get("DHD_ARM_WALK") else p
+        yield "recomp/" + p.name, by_hand, base + ["-I", wasm.PORT_OUT + "/runtime", "-I", wasm.PORT_OUT + "/include", "-I", wasm.INC_OUT, "-I", wasm.SHIM], False
     for name in ("intra.c", "thunks.c"):
         yield "abi/" + name, WASM / "abi" / name, base, False
     for u in wasm.MODULE_UNITS:
@@ -228,7 +230,7 @@ def main():
     prepared = max((p for p in ROOT.glob("build/host64-*") if (p / "chunks").is_dir()), key=lambda p: (p / "prepared.json").stat().st_mtime)
     TABLE = "\n".join(table(prepared)) + "\n"
     source = pathlib.Path(__file__).with_name("arm_pass.cpp")
-    key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
+    key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), source.with_name("scene_walk.c").read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
                                    # all of the port's sources: what is there for PS2_VITA_ARM only leaves dhd_core.wasm as it was
                                    *(p.read_bytes() for p in sorted(p for p in pathlib.Path(wasm.PORT_OUT).rglob("*") if p.suffix in (".c", ".h", ".inc"))
                                      + sorted((WASM / "recomp").glob("*.c")))])).hexdigest()
