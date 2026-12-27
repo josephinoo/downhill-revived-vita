@@ -1,5 +1,6 @@
 /* The VU's vectors for the game's functions written by hand (finding 299): the arithmetic of ps2asm.c's native
    instructions, bit for bit, in locals and not in the PS2's registers. xyz_* leaves w as the first operand has it. */
+#include <string.h>
 #include "recomp.h"
 
 typedef float Vec4 __attribute__((vector_size(16)));
@@ -12,6 +13,7 @@ PS2_INLINE Vec4 fin(Vec4 v)
     const Uint4 below = __builtin_elementwise_min((Uint4)v, (Uint4){0xff7fffffu, 0xff7fffffu, 0xff7fffffu, 0xff7fffffu});
     return (Vec4)__builtin_elementwise_min((Int4)below, (Int4){0x7f7fffff, 0x7f7fffff, 0x7f7fffff, 0x7f7fffff});
 }
+PS2_INLINE float as_float(uint32_t bits) { float x; __builtin_memcpy(&x, &bits, 4); return x; }
 PS2_INLINE Vec4 all(float x) { return (Vec4){x, x, x, x}; }
 PS2_INLINE Vec4 with_w(Vec4 xyz, Vec4 w)
 {
@@ -52,3 +54,11 @@ PS2_INLINE float dot3(const float *a, const float *b)
     return rc_ee_add(rc_ee_add(rc_float_mul(a[0], b[0]), rc_float_mul(a[1], b[1])), rc_float_mul(a[2], b[2]));
 }
 PS2_INLINE float max0(float x) { return ps2_float_minmax(0.0f, x, 1); }
+/* the VU's max and min: by the bits (ps2_float_minmax) */
+PS2_INLINE Vec4 pick(Vec4 a, Vec4 b, int32_t flip)
+{
+    const Int4 x = (Int4)a, y = (Int4)b, take = (x > y) ^ ((x & y) >> 31) ^ (Int4){flip, flip, flip, flip};
+    return (Vec4)((x & take) | (y & ~take));
+}
+PS2_INLINE Vec4 most(Vec4 a, Vec4 b) { return pick(a, b, 0); }
+PS2_INLINE Vec4 least(Vec4 a, Vec4 b) { return pick(a, b, -1); }

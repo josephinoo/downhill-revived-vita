@@ -662,6 +662,10 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `light_at.c`). They took 9 % of `game`'s work in the console's profile. Their code: 41,098 bytes before, 6,692 now; the old one moved some 130
   instructions of registers at each triangle. State trace: 4201 fields the same; the race picture has no pixel changed. Whether that race meets a
   turned model's triangles (`hit_mesh.c`'s matrix) was not looked at. Not timed on the console.
+- The particles too: `func_0022B708` (a cloud's move, with `patches_fps.py`'s changes; `particles.c`) and `func_0022B028` (`particles_fade.c`). State
+  trace: 4201 fields the same; the race picture is the same. Not timed on the console.
+- `hot_functions.txt` is in the order of the console's profile by thread, the game's functions first: 24 % of `game`'s samples were in functions that the
+  list did not have (`feed_words`, the VU0 programs).
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
