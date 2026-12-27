@@ -22,6 +22,10 @@ int main(void)
 #define RND (random = random * 1664525u + 1013904223u, random >> 8)
     for (unsigned t = 0; t < 40; t++) for (unsigned i = 0; i < 128 * 128; i++) { const unsigned low = RND; textures[t][i] = low ^ RND << 16; }
     memcpy(textures[1], textures[0], sizeof textures[0]); textures[1][5000] ^= 1;   /* nearly the same: another texture */
+    memcpy(textures[6], textures[1], sizeof textures[1]);   /* two top bits, 16 words apart */
+    textures[6][64] ^= 1u << 31; textures[6][80] ^= 1u << 31;
+    memcpy(textures[11], textures[1], sizeof textures[1]); textures[11][64] ^= 1u << 15;   /* one bit, or the next step's top one */
+    memcpy(textures[16], textures[1], sizeof textures[1]); textures[16][80] ^= 1u << 31;
     for (unsigned n = 0; n < 20000; n++) {
         const unsigned t = RND % 40, w = sizes[t % 5][0], h = sizes[t % 5][1], bw = w / 64 + RND % 3, bp = (RND % 512) * 32;
         const unsigned x = RND % 8 ? 0 : 64, y = RND % 8 ? 0 : 32;

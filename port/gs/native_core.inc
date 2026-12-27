@@ -257,7 +257,11 @@ typedef struct Native {
        the CLUT words it reads (palette_tags: a slot's tag, 0 when empty), and the last answer,
        good while the CLUT's entries stay. */
     uint32_t palette_tags[NATIVE_PALETTES];
+#ifdef __vita__   /* the words' hash in place of the words: reading them again was a tenth of this thread's time, all cache misses */
+    struct { uint64_t texa, digest, hash; uint32_t used; uint16_t count, cpsm; } palettes[NATIVE_PALETTES];
+#else
     struct { uint64_t texa, digest; uint32_t used; uint16_t count, cpsm; uint32_t words[256]; } palettes[NATIVE_PALETTES];
+#endif
     struct { int valid, full; uint64_t writes, clut_key, texa, digest; } palette_last;
     NativeVertex conv[2];
     int conv_fst;
@@ -757,6 +761,30 @@ static void native_palette_words(const Gs *g, uint64_t tex0, unsigned count, uin
    memo above holds one palette; the game alternates between textures, each with its own CLUT, and
    comes back to every one of them the next field.) A palette not met before is converted by
    native_palette as before. */
+#ifdef __vita__
+/* 64 bits of count words (a multiple of 16), as good as the pages' hashes that name a texture */
+static uint64_t native_words_hash(const uint32_t *p, unsigned count)
+{
+    const uint32x4_t by = vdupq_n_u32(0x01000193u);
+    uint32x4_t a = {count, 1, 2, 3}, b = {4, 5, 6, 7}, c = {8, 9, 10, 11}, d = {12, 13, 14, 15}, sum = {0};
+    for (const uint32_t *end = p + count; p < end; p += 16) {
+        /* The halves swap each time, for a product never brings a word's top bits down, and the steps are summed too: without
+           both, two changes in top bits cancel out (test_known.c). */
+#define TURNED(v) vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
+        a = vmlaq_u32(vld1q_u32(p), TURNED(a), by); b = vmlaq_u32(vld1q_u32(p + 4), TURNED(b), by);
+        c = vmlaq_u32(vld1q_u32(p + 8), TURNED(c), by); d = vmlaq_u32(vld1q_u32(p + 12), TURNED(d), by);
+        sum = vaddq_u32(vaddq_u32(sum, vaddq_u32(a, b)), vaddq_u32(c, d));
+#undef TURNED
+    }
+    uint64_t lane[10], h = count;
+    vst1q_u64(lane, vreinterpretq_u64_u32(a)); vst1q_u64(lane + 2, vreinterpretq_u64_u32(b));
+    vst1q_u64(lane + 4, vreinterpretq_u64_u32(c)); vst1q_u64(lane + 6, vreinterpretq_u64_u32(d));
+    vst1q_u64(lane + 8, vreinterpretq_u64_u32(sum));
+    for (unsigned i = 0; i < 10; i++) { h = (h ^ lane[i]) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
+    return h;
+}
+#endif
+
 static uint64_t native_palette_digest(Native *n, const Gs *g, uint64_t tex0, int full)
 {
     uint64_t clut_key = (tex0 >> 51 & 15) | (tex0 >> 56 & 31) << 4, texa = g->reg[GS_TEXA];   /* CPSM, CSA */
@@ -766,7 +794,10 @@ static uint64_t native_palette_digest(Native *n, const Gs *g, uint64_t tex0, int
     unsigned count = full ? 256 : 16, cpsm = (unsigned)clut_key & 15;
     uint32_t words[256] PS2_NO_AUTO_INIT, tag = 0;  /* written for every entry read */
     native_palette_words(g, tex0, count, words);
-#ifdef __ARM_NEON
+#ifdef __vita__
+    const uint64_t hash = native_words_hash(words, count);
+    tag = (uint32_t)(hash >> 32);
+#elif defined __ARM_NEON
     {
         uint32x4_t acc = vdupq_n_u32(0), mul = {1, 3, 5, 7}, step = vdupq_n_u32(8);
         for (unsigned i = 0; i < count; i += 4) {
@@ -781,10 +812,15 @@ static uint64_t native_palette_digest(Native *n, const Gs *g, uint64_t tex0, int
 #endif
     tag = ((tag ^ (uint32_t)texa ^ (uint32_t)(texa >> 32) * 31 ^ count ^ cpsm << 12) * 0x9E3779B1u) | 1;
     unsigned first = (tag >> 16) % NATIVE_PALETTES, slot = NATIVE_PALETTES;
+#ifdef __vita__
+#define PALETTE_SAME(at) (n->palettes[at].hash == hash)
+#else
+#define PALETTE_SAME(at) (!memcmp(n->palettes[at].words, words, count * 4))
+#endif
     for (unsigned probe = 0; probe < NATIVE_PALETTE_PROBES && slot == NATIVE_PALETTES; probe++) {
         unsigned at = (first + probe) % NATIVE_PALETTES;
         if (n->palette_tags[at] == tag && n->palettes[at].count == count && n->palettes[at].cpsm == cpsm &&
-            n->palettes[at].texa == texa && !memcmp(n->palettes[at].words, words, count * 4))
+            n->palettes[at].texa == texa && PALETTE_SAME(at))
             slot = at;
     }
     if (slot == NATIVE_PALETTES) {
@@ -798,7 +834,11 @@ static uint64_t native_palette_digest(Native *n, const Gs *g, uint64_t tex0, int
         n->palette_tags[slot] = tag;
         n->palettes[slot].texa = texa; n->palettes[slot].count = (uint16_t)count; n->palettes[slot].cpsm = (uint16_t)cpsm;
         n->palettes[slot].digest = full ? n->palette_memo.digest256 : n->palette_memo.digest16;
+#ifdef __vita__
+        n->palettes[slot].hash = hash;
+#else
         memcpy(n->palettes[slot].words, words, count * 4);
+#endif
     }
     n->palettes[slot].used = (uint32_t)n->field;
     n->palette_last.valid = 1; n->palette_last.full = full; n->palette_last.writes = g->clut_writes;
@@ -2589,7 +2629,11 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
         uint32_t *to = f->indices + f->index_count;
         const uint32x4_t base_v = vdupq_n_u32(vbase);
         unsigned i = 0;
+        /* neither list is in the console's cache: a tenth of this thread's time was the wait for them */
+        for (unsigned ahead = 0; ahead < 64 && ahead < n_idx; ahead += 16) __builtin_prefetch(from + ahead);
         for (; i + 8 <= n_idx; i += 8) {
+            if (!(i & 8)) __builtin_prefetch(from + i + 64);
+            __builtin_prefetch(to + i + 32, 1);
             uint16x8_t v = vld1q_u16(from + i);
             uint32x4_t lo = vaddq_u32(vmovl_u16(vget_low_u16(v)), base_v);
             uint32x4_t hi = vaddq_u32(vmovl_u16(vget_high_u16(v)), base_v);

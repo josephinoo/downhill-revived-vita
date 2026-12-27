@@ -34,15 +34,20 @@ void gs_settle_all(Gs *g)
 static void known_hash(const uint32_t *p, uint32_t words, uint32_t size, uint32_t out[2])
 {
     const uint32x4_t by = vdupq_n_u32(0x01000193u);
-    uint32x4_t a = {size, 1, 2, 3}, b = {4, 5, 6, 7}, c = {8, 9, 10, 11}, d = {12, 13, 14, 15};
+    uint32x4_t a = {size, 1, 2, 3}, b = {4, 5, 6, 7}, c = {8, 9, 10, 11}, d = {12, 13, 14, 15}, sum = {0};
     for (const uint32_t *end = p + words; p < end; p += 16) {   /* whole pages: a multiple of 16 words */
         __builtin_prefetch(p + 64); __builtin_prefetch(p + 72);
-        a = vmlaq_u32(vld1q_u32(p), a, by); b = vmlaq_u32(vld1q_u32(p + 4), b, by);
-        c = vmlaq_u32(vld1q_u32(p + 8), c, by); d = vmlaq_u32(vld1q_u32(p + 12), d, by);
+        /* The halves swap each time, for a product never brings a word's top bits down, and the steps are summed too: without
+           both, two changes in top bits cancel out (test_known.c). */
+#define TURNED(v) vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
+        a = vmlaq_u32(vld1q_u32(p), TURNED(a), by); b = vmlaq_u32(vld1q_u32(p + 4), TURNED(b), by);
+        c = vmlaq_u32(vld1q_u32(p + 8), TURNED(c), by); d = vmlaq_u32(vld1q_u32(p + 12), TURNED(d), by);
+        sum = vaddq_u32(vaddq_u32(sum, vaddq_u32(a, b)), vaddq_u32(c, d));
+#undef TURNED
     }
-    uint32_t lane[16], h = 0x811C9DC5u, k = size;
-    vst1q_u32(lane, a); vst1q_u32(lane + 4, b); vst1q_u32(lane + 8, c); vst1q_u32(lane + 12, d);
-    for (unsigned i = 0; i < 16; i++) {
+    uint32_t lane[20], h = 0x811C9DC5u, k = size;
+    vst1q_u32(lane, a); vst1q_u32(lane + 4, b); vst1q_u32(lane + 8, c); vst1q_u32(lane + 12, d); vst1q_u32(lane + 16, sum);
+    for (unsigned i = 0; i < 20; i++) {
         h = (h ^ lane[i]) * 0x9E3779B1u; h ^= h >> 15;
         k = (k + lane[i]) * 0x85EBCA6Bu; k ^= k >> 13;
     }

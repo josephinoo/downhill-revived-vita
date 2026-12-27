@@ -667,6 +667,11 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `func_0022A168` had another signature, so the pass left it out and wasm2c's took its place without a word. `build_arm.py` now stops at that.
 - `hot_functions.txt` is in the order of the console's profile by thread, the game's functions first: 24 % of `game`'s samples were in functions that the
   list did not have (`feed_words`, the VU0 programs).
+- `gs`: a palette met before is known by 64 bits of its words, not by reading its words again (memcmp was 13 % of this thread, nearly all cache
+  misses), and the copy of the kept meshes' indices is prefetched (`native_mesh`, 16 %). Not timed on the console.
+- A mistake in the known textures (`known_uploads.inc`, since 87d1c906): two textures that differed only in the top bits of two words had one hash,
+  so one could be drawn in the other's place. `test_known.c` has such textures now: 970 wrong with the old hash, 0 with the new one. Nobody has
+  seen it in the game.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
