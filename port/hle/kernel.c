@@ -100,6 +100,7 @@ typedef struct {
 
 #define MAX_THREADS 256
 static Thread threads[MAX_THREADS];
+static int threads_end = 2;   /* past the last one ever used: a switch looks at no more (each is a cache miss) */
 static Thread *current;         /* NULL while the idle loop runs */
 static HostFiber idle_fiber;
 static int64_t order_back = 1, order_front = 0;
@@ -145,7 +146,7 @@ static void make_ready(Thread *t, int front)
 static Thread *pick(void)
 {
     Thread *best = NULL;
-    for (int i = 1; i < MAX_THREADS; i++) {
+    for (int i = 1; i < threads_end; i++) {
         Thread *t = &threads[i];
         if (t->used && t->status == TS_READY
             && (!best || t->priority < best->priority || (t->priority == best->priority && t->order < best->order)))
@@ -183,7 +184,7 @@ static void reschedule(void)
     }
     /* back on this thread (someone made it current) */
     load_registers(&self->regs);
-    for (int i = 1; i < MAX_THREADS; i++)  /* fibers of threads that exited, now not running */
+    for (int i = 1; i < threads_end; i++)  /* fibers of threads that exited, now not running */
         if (threads[i].dead_fiber && &threads[i] != current) {
             host_fiber_delete(threads[i].dead_fiber);
             threads[i].dead_fiber = HOST_FIBER_NONE;
@@ -261,6 +262,7 @@ int CreateThread(ThreadParam *p)
             Thread *t = &threads[i];
             memset(t, 0, sizeof *t);
             t->used = 1;
+            if (i >= threads_end) threads_end = i + 1;
             t->status = TS_DORMANT;
             t->entry = p->entry, t->stack = p->stack, t->stack_size = p->stack_size, t->gp = p->gp;
             t->init_priority = t->priority = p->init_priority;
@@ -352,7 +354,7 @@ static int rotate(int priority)
         return 0;
     }
     Thread *first = NULL;
-    for (int i = 1; i < MAX_THREADS; i++) {
+    for (int i = 1; i < threads_end; i++) {
         Thread *t = &threads[i];
         if (t->used && t->status == TS_READY && t->priority == priority && (!first || t->order < first->order))
             first = t;
@@ -461,7 +463,7 @@ static Sema *sema_of(int id) { return id > 0 && id < MAX_SEMAS && semas[id].used
 static int waiting_on(int id)
 {
     int n = 0;
-    for (int i = 1; i < MAX_THREADS; i++)
+    for (int i = 1; i < threads_end; i++)
         n += threads[i].used && threads[i].status == TS_WAIT && threads[i].wait == WAIT_SEMA && threads[i].wait_id == id;
     return n;
 }
@@ -487,7 +489,7 @@ int DeleteSema(int id)
     Sema *s = sema_of(id);
     if (!s)
         return KE_UNKNOWN_SEMID;
-    for (int i = 1; i < MAX_THREADS; i++)
+    for (int i = 1; i < threads_end; i++)
         if (threads[i].used && threads[i].status == TS_WAIT && threads[i].wait == WAIT_SEMA && threads[i].wait_id == id) {
             threads[i].wait_result = KE_ERROR;
             make_ready(&threads[i], 0);
@@ -503,7 +505,7 @@ static int signal(int id)
     if (!s)
         return KE_UNKNOWN_SEMID;
     Thread *first = NULL;  /* waiters wake in the order they started waiting */
-    for (int i = 1; i < MAX_THREADS; i++) {
+    for (int i = 1; i < threads_end; i++) {
         Thread *t = &threads[i];
         if (t->used && t->status == TS_WAIT && t->wait == WAIT_SEMA && t->wait_id == id
             && (!first || t->order < first->order))

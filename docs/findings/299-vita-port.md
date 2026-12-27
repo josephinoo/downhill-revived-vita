@@ -678,6 +678,8 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - `vu`: a block sent by address whose eighths have all been seen the same is compared one picture in four (`BLOCK_REST`), and the check of its
   programs is prefetched: the two were 7 % of this thread. A change of a few words may now show a second late; the console's race had one change
   in all. `test_blocks.c` finds every change within 32 looks. Not timed on the console.
+- `kernel.c`: a thread switch looked at all 256 thread places twice, a cache miss each (0.8 % of `game`); now only at those ever used. `vu` prefetches a kept
+  block's next batch. State trace: 4201 fields the same. Not timed on the console.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

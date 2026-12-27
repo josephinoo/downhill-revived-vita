@@ -471,7 +471,8 @@ static int block_look(Vif *v, const uint32_t *words, uint32_t n)
     block_play.words = words; block_play.start = start; block_play.broken = 0;
     const BlockRun *r = &block_runs[k->run], *const rend = r + k->runs;
     for (; r < rend; r++) {
-        __builtin_prefetch(r + 1);
+        __builtin_prefetch(r + 2);
+        if (r + 1 < rend && r[1].batch) { __builtin_prefetch(r[1].batch); __builtin_prefetch((const char *)r[1].batch + 32); }
         const BlockLow *l = &block_lows[r->low], *const lend = l + r->lows;
         for (; l < lend; l++) vst1q_u32(m[l->at].w, vld1q_u32(l->w));
         if (r->at == n) break;
