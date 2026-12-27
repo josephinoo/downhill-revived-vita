@@ -649,7 +649,7 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   (`vita static:`'s "emptied") and was written over while the GPU still drew from it. It has two halves now, and the full one stays as it is.
 - The scene walk (`func_0021B8A8`, the largest function of the game's thread: 15 % of its work in the console's profile) is written by hand with
   what only it calls, `func_0021CC44` and `func_0021D194` (`port/vita/scene_walk.c`, which `build_arm.py` compiles in place of the recompiled one;
-  `DHD_ARM_WALK=1` at build time: that one). 44,720 bytes of code became 9,204: registers of 32 bits, no hardware-register test at each access,
+  `DHD_ARM_OLD=func_0021B8A8` at build time: that one). 44,720 bytes of code became 9,204: registers of 32 bits, no hardware-register test at each access,
   the next child asked for while the one before is drawn. State trace: 4201 fields the same; the race picture is the same. Not timed on the console.
 - What that profile's samples of `game` wait for, by the instruction they stand at: stores 20 %, loads 33 %, of which the table of
   guest pages (`vita_pages`) is only 4 %. `feed_words` stands at its stores for two thirds of its time.
@@ -657,6 +657,11 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   game now waits for `vu` sooner when that falls behind. State trace: 4201 fields the same; the race picture is the same. Not timed on the console.
 - How much of `game` still goes through wasm2c: 11,815 functions are compiled straight to ARM and 248 are not, which take 0.34 % of the profile's race
   samples. Recompiled MIPS code (`rc_`, the `aot_run`s) takes 31 %: `func_0021B8A8` 16 (by hand since), `func_00213C08` 5.6, `func_00220DA0` 2.2.
+- By hand too, with the VU's arithmetic in locals (`port/vita/vec.h`) and not in the PS2's registers: a ball against a model's triangles
+  (`func_00213C08`, `hit_mesh.c`), against one triangle (`func_00213658`, `hit_triangle.c`) and the track's nearest light sample (`func_00220DA0`,
+  `light_at.c`). They took 9 % of `game`'s work in the console's profile. Their code: 41,098 bytes before, 6,692 now; the old one moved some 130
+  instructions of registers at each triangle. State trace: 4201 fields the same; the race picture has no pixel changed. Whether that race meets a
+  turned model's triangles (`hit_mesh.c`'s matrix) was not looked at. Not timed on the console.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

@@ -14,6 +14,9 @@ PASSES = "function(indirectbr-expand),always-inline,function(sroa,early-cse),dhd
 ARM = ["--target=thumbv7a-none-eabihf", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloat-abi=hard", "-mthumb", "-ffp-contract=off",
        "-ffunction-sections", "-fdata-sections", "-fno-short-enums", "-w",
        "-mllvm", "-trap-unreachable", "-mllvm", "-no-trap-after-noreturn"]   # not on into the next function
+# written by hand in place of the recompiled ones (DHD_ARM_OLD=func_0021B8A8,...: those, to compare)
+BY_HAND = {"func_0021B8A8": "scene_walk.c", "func_00213C08": "hit_mesh.c", "func_00213658": "hit_triangle.c",
+           "func_00220DA0": "light_at.c"}
 HOT_UNITS = set()
 MERGED = set()   # the units the race runs most, optimised as one (merge)
 PROFILE = ROOT / "port/vita/core.profdata"   # pgo_profile.py made it from a training version's race
@@ -164,8 +167,7 @@ def units():
     for p in sorted((WASM / "recomp").glob("*.c")):
         if ".abi." in p.name:
             continue
-        # by hand in place of the recompiled one (DHD_ARM_WALK=1: that one, to compare)
-        by_hand = ROOT / "port/vita/scene_walk.c" if p.name == "func_0021B8A8.c" and not os.environ.get("DHD_ARM_WALK") else p
+        by_hand = ROOT / "port/vita" / BY_HAND[p.stem] if p.stem in BY_HAND and p.stem not in os.environ.get("DHD_ARM_OLD", "") else p
         yield "recomp/" + p.name, by_hand, base + ["-I", wasm.PORT_OUT + "/runtime", "-I", wasm.PORT_OUT + "/include", "-I", wasm.INC_OUT, "-I", wasm.SHIM], False
     for name in ("intra.c", "thunks.c"):
         yield "abi/" + name, WASM / "abi" / name, base, False
@@ -230,7 +232,7 @@ def main():
     prepared = max((p for p in ROOT.glob("build/host64-*") if (p / "chunks").is_dir()), key=lambda p: (p / "prepared.json").stat().st_mtime)
     TABLE = "\n".join(table(prepared)) + "\n"
     source = pathlib.Path(__file__).with_name("arm_pass.cpp")
-    key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), source.with_name("scene_walk.c").read_bytes(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
+    key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), *(source.with_name(n).read_bytes() for n in ("vec.h", *sorted(BY_HAND.values()))), os.environ.get("DHD_ARM_OLD", "").encode(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
                                    # all of the port's sources: what is there for PS2_VITA_ARM only leaves dhd_core.wasm as it was
                                    *(p.read_bytes() for p in sorted(p for p in pathlib.Path(wasm.PORT_OUT).rglob("*") if p.suffix in (".c", ".h", ".inc"))
                                      + sorted((WASM / "recomp").glob("*.c")))])).hexdigest()
