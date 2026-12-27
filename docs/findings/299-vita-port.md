@@ -660,8 +660,8 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - By hand too, with the VU's arithmetic in locals (`port/vita/vec.h`) and not in the PS2's registers: a ball against a model's triangles
   (`func_00213C08`, `hit_mesh.c`), against one triangle (`func_00213658`, `hit_triangle.c`) and the track's nearest light sample (`func_00220DA0`,
   `light_at.c`). They took 9 % of `game`'s work in the console's profile. Their code: 41,098 bytes before, 6,692 now; the old one moved some 130
-  instructions of registers at each triangle. State trace: 4201 fields the same; the race picture has no pixel changed. Whether that race meets a
-  turned model's triangles (`hit_mesh.c`'s matrix) was not looked at. Not timed on the console.
+  instructions of registers at each triangle. State trace: 4201 fields the same; the race picture has no pixel changed. That race meets
+  turned models too (`hit_mesh.c`'s matrix): 81,409 of 155,000 calls by picture 4,200, with 15,979 hits. Not timed on the console.
 - The particles too: `func_0022B708` (a cloud's move, with `patches_fps.py`'s changes; `particles.c`) and `func_0022B028` (`particles_fade.c`). State
   trace: 4201 fields the same; the race picture is the same. Not timed on the console. In commit dd2fe5a8 the first was not in use: its call of
   `func_0022A168` had another signature, so the pass left it out and wasm2c's took its place without a word. `build_arm.py` now stops at that.
