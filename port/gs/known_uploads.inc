@@ -11,6 +11,7 @@ static uint32_t known_turn, known_bytes;
 GsPage *gs_page_at[512];
 unsigned gs_waiting_pages;
 unsigned gs_known_counts[4];   /* KB that came again, KB written, pages written after all, textures kept: gl_render.c's log */
+const uint32_t *gs_known_key;
 int gs_known_on = -1;          /* DHD_GS_KNOWN=0: off */
 
 void gs_settle_now(Gs *g, unsigned page)
@@ -74,7 +75,14 @@ int gs_known_upload(Gs *g, unsigned bp, unsigned bw, unsigned x, unsigned y, uns
     if (!gs_known_on || bp % 32 || x % 64 || y % 32 || w % 64 || h % 32 || !pages || pages > KNOWN_PAGES || x + w > 2048 || y + h > 2048 ||
         ((uintptr_t)data & 3) || (down > 1 && across > bw) || down * bw > 512) return 0;
     uint32_t hash[2];
-    known_hash((const uint32_t *)data, w * h, w << 16 | h, hash);
+    /* a packet known by its address and hash is not read again */
+    static struct { uint32_t key[4], hash[2]; } keyed[1024];
+    __typeof__(keyed[0]) *const own = gs_known_key ? &keyed[(gs_known_key[0] >> 5 ^ gs_known_key[2]) % 1024] : NULL;
+    if (own && !memcmp(own->key, gs_known_key, sizeof own->key)) { hash[0] = own->hash[0]; hash[1] = own->hash[1]; }
+    else {
+        known_hash((const uint32_t *)data, w * h, w << 16 | h, hash);
+        if (own) { memcpy(own->key, gs_known_key, sizeof own->key); own->hash[0] = hash[0]; own->hash[1] = hash[1]; }
+    }
     known_turn++;
     Known *k = NULL, *room = NULL;
     for (unsigned i = 0; i < KNOWN_PROBES; i++) {

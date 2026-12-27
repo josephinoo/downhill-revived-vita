@@ -5,9 +5,10 @@
    Hashing all of them was 800 KB a picture, a tenth of the VU thread: each time an eighth is compared, in turn.
    Once every eighth has been seen the same, only one turn in BLOCK_REST compares: a race found one change in all.
    shortcut: a change of a few words shows up to BLOCK_PARTS * BLOCK_REST turns late (a second); DHD_VITA_BLOCKS=2 hashes everything. */
-enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001, BLOCK_PARTS = 8, BLOCK_REST = 4 };
-typedef struct { uint32_t at, words, hash[2], part[BLOCK_PARTS]; uint8_t known, turn; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_* */
+enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001, BLOCK_PARTS = 8, BLOCK_REST = 4, BLOCK_GONE = 600 };
+typedef struct { uint32_t at, words, hash[2], part[BLOCK_PARTS], used; uint8_t known, turn, texture; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_* */
 static BlockSource block_sources[BLOCK_SOURCES];
+static uint32_t block_now;   /* pictures shown: a place not used for BLOCK_GONE of them is given to another block */
 static inline BlockSource *block_source(uint32_t at, uint32_t words) { return &block_sources[(at >> 4 ^ at >> 17 ^ words * 5) % BLOCK_SOURCES]; }
 int vita_block_steady(uint32_t at, uint32_t words)
 {
@@ -62,13 +63,14 @@ static uint32_t block_part(const uint32_t *words, uint32_t n, unsigned part)
 }
 
 /* The hash of a block that came by address: its known one while the part whose turn it is stays the same. */
-static void block_source_hash(BlockSource *s, const uint32_t *words, uint32_t n, uint32_t hash[2])
+static void block_source_hash(BlockSource *s, const uint32_t *words, uint32_t n, unsigned rest, uint32_t hash[2])
 {
+    s->used = block_now;
     unsigned turn = s->turn++;
     if (s->known == (1u << BLOCK_PARTS) - 1) {
         turn += s->at >> 7;   /* not all the blocks in one picture */
-        if (turn % BLOCK_REST) { hash[0] = s->hash[0]; hash[1] = s->hash[1]; return; }
-        turn /= BLOCK_REST;
+        if (turn % rest) { hash[0] = s->hash[0]; hash[1] = s->hash[1]; return; }
+        turn /= rest;
     }
     const unsigned part = turn % BLOCK_PARTS;
     const uint32_t now = block_part(words, n, part);
@@ -85,11 +87,11 @@ static void block_source_seen(uint32_t at, uint32_t words, const uint32_t hash[2
     BlockSource *s = block_source(at, words);
     const uint32_t state = atomic_load_explicit(&s->state, memory_order_relaxed);
     const int own = s->at == at && s->words == words;
-    if (state == SOURCE_READY || (state == SOURCE_COPIED && own)) return;
+    if ((state == SOURCE_READY && (own || block_now - s->used < BLOCK_GONE)) || (state == SOURCE_COPIED && own)) return;
     if (own && s->hash[0] == hash[0] && s->hash[1] == hash[1]) {
         atomic_store_explicit(&s->state, state + 1 >= BLOCK_STEADY ? SOURCE_READY : state + 1, memory_order_release);
         return;
     }
     atomic_store_explicit(&s->state, 0, memory_order_release);
-    s->at = at; s->words = words; s->hash[0] = hash[0]; s->hash[1] = hash[1]; s->known = 0;
+    s->at = at; s->words = words; s->hash[0] = hash[0]; s->hash[1] = hash[1]; s->known = 0; s->texture = 0;
 }

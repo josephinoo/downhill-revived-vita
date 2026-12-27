@@ -60,6 +60,13 @@ static void gs_execute(unsigned path, const uint32_t *words, unsigned count, con
     gs_vu_shadow = p->shadow;
     gs.trace_seconds = p->seconds;
     if (path == GS_PATH_MESH) gs_mesh(&gs, words, count);
+#if defined(__vita__) && !defined(GS_QUEUE_TEST)
+    else if (path == GS_PATH_TEXTURE) {
+        gs_known_key = words;
+        gs_feed(&gs, 2, (const uint32_t *)GUEST(words[0]) + 2, words[1] - 2);
+        gs_known_key = NULL;
+    }
+#endif
     else gs_feed(&gs, path, words, count);
 }
 static FILE *gs_profile_file;

@@ -30,6 +30,8 @@ int main(void)
         const unsigned t = RND % 40, w = sizes[t % 5][0], h = sizes[t % 5][1], bw = w / 64 + RND % 3, bp = (RND % 512) * 32;
         const unsigned x = RND % 8 ? 0 : 64, y = RND % 8 ? 0 : 32;
         const uint8_t *data = (const uint8_t *)textures[t];
+        const uint32_t key[4] = {0x9000000 + n % 3 * 0x8080, w * h + 26, t * 0x9E3779B1u, t};   /* as a packet sent by its address */
+        gs_known_key = RND % 2 ? key : NULL;
         if (!gs_known_upload(&a, bp, bw, x, y, w, h, data)) gs_write_pixels(&a, 0, bp, bw, x, y, w, 0, w * h, data);
         plain(0, bp, bw, x, y, w, w * h, data);
         if (!(RND % 4)) {   /* a small write over whatever is there */

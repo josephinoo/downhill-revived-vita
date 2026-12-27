@@ -277,17 +277,18 @@ static void timing(void)
                    (vita_block_counts[6] - blocks[6]) / pictures, vita_block_counts[7],
                    (vita_block_counts[8] - blocks[8]) / pictures, (vita_block_counts[9] - blocks[9]) / pictures);
     memcpy(blocks, vita_block_counts, sizeof blocks);
-    extern unsigned vita_built[3], vita_direct_words;
-    static unsigned built[4];
+    extern unsigned vita_built[3], vita_direct_words, vita_texture_words;
+    static unsigned built[5];
     static uint32_t asked_before[4];
     if (since && (asked_blocks[0] != asked_before[0] || asked_blocks[2] != asked_before[2]))
         say("vita memory: the pools had no room: the system asked %u times (%u refused, %.1f ms), %u times spared; the last %u bytes for %x (__wrap_vgl_memalign is at %x)", asked_blocks[0] - asked_before[0],
             asked_blocks[1] - asked_before[1], (asked_blocks[3] - asked_before[3]) / 1e3, asked_blocks[2] - asked_before[2], (unsigned)asked_last[0], (unsigned)asked_last[1],
             (unsigned)(uintptr_t)__wrap_vgl_memalign);
     memcpy(asked_before, asked_blocks, sizeof asked_blocks);
-    if (since) say("vita built: %u batches a picture by the CPU, %u vertices, %u of them lit; %u KB of textures sent again", (vita_built[0] - built[0]) / pictures,
-                   (vita_built[1] - built[1]) / pictures, (vita_built[2] - built[2]) / pictures, (vita_direct_words - built[3]) / pictures / 256);
-    memcpy(built, vita_built, sizeof vita_built); built[3] = vita_direct_words;
+    if (since) say("vita built: %u batches a picture by the CPU, %u vertices, %u of them lit; %u KB of textures sent again, %u KB by address", (vita_built[0] - built[0]) / pictures,
+                   (vita_built[1] - built[1]) / pictures, (vita_built[2] - built[2]) / pictures, (vita_direct_words - built[3]) / pictures / 256,
+                   (vita_texture_words - built[4]) / pictures / 256);
+    memcpy(built, vita_built, sizeof vita_built); built[3] = vita_direct_words; built[4] = vita_texture_words;
     extern unsigned gs_known_counts[4];
     static unsigned tex_known[3];
     if (since) say("vita textures: %u KB a picture known, %u KB written, %u pages written after all; %u textures kept", (gs_known_counts[0] - tex_known[0]) / pictures,

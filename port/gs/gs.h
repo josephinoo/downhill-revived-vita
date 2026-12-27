@@ -127,6 +127,7 @@ void gs_write_pixels(Gs *g, unsigned psm, unsigned bp, unsigned bw, unsigned x0,
 typedef struct { uint32_t words[2048]; uint64_t hash; uint32_t hashed; } GsPage;
 extern GsPage *gs_page_at[512];
 extern unsigned gs_waiting_pages;
+extern const uint32_t *gs_known_key;   /* address, words and hash of the packet being fed, or NULL */
 int gs_known_upload(Gs *g, unsigned bp, unsigned bw, unsigned x, unsigned y, unsigned w, unsigned h, const uint8_t *data);
 void gs_settle_now(Gs *g, unsigned page);
 static inline void gs_settle_page(Gs *g, unsigned page) { if (gs_waiting_pages && gs_page_at[page & 511]) gs_settle_now(g, page & 511); }

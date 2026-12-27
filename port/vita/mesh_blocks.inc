@@ -34,6 +34,7 @@ int vif_block_by_address;               /* the words are the game's own memory, 
 unsigned vita_block_counts[10];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys,
                                            words that came by address, blocks that changed under their address */
 #include "block_source.inc"
+unsigned vita_texture_words;   /* of textures sent by address: gl_render.c's log */
 
 static inline void vif_state_save(VifState *s, const Vif *v)
 {
@@ -353,8 +354,49 @@ static uint8_t block_places[BLOCK_PLACES];
 static int block_look(Vif *v, const uint32_t *words, uint32_t n);
 
 /* The words of one transfer to VIF1: 1 when they are dealt with. */
+/* A texture of the course: a DIRECT with its registers and one image, nothing else. Up to 940 KB of them a picture, always the
+   same words from the same place (finding 299), were copied twice and read once more. One that came the same BLOCK_STEADY
+   times is sent as its address and hash. Here an eighth of it is compared each time, so another texture in its place is seen at
+   once. 1: sent; 0: a texture to send whole; -1: no texture. */
+static int texture_feed(Vif *v, const uint32_t *words, uint32_t n)
+{
+    if (n < 1024 || v->need || !vif_block_source) return -1;
+    BlockSource *const s = block_source(vif_block_source, n);
+    const int own = s->at == vif_block_source && s->words == n;
+    const uint32_t state = atomic_load_explicit(&s->state, memory_order_relaxed);
+    const int texture = !words[0] && (words[1] >> 24 & 0x7E) == DIRECT && (words[1] & 0xFFFF) * 4 + 2 == n &&
+                        (words[22] & 0x7FFF) * 4 + 26 == n && (words[23] >> 26 & 3) == 2;
+    if (vif_block_by_address && own && s->texture) {
+        uint32_t hash[2];
+        if (texture) {
+            block_source_hash(s, words, n, 1, hash);
+            if (hash[0] == s->hash[0] && hash[1] == s->hash[1]) {
+                const uint32_t known[4] = {vif_block_source, n, hash[0], hash[1]};
+                vif_words(v, words, 2);
+                graphics_gif_feed(GS_PATH_TEXTURE, known, 4);
+                v->have += n - 2; v->need = 0;
+                vita_texture_words += n;
+                return 1;
+            }
+        }
+        atomic_store_explicit(&s->state, 0, memory_order_release);   /* the next pictures' copies tell whether it stays */
+        return 0;
+    }
+    if (!texture) return -1;
+    if (state != SOURCE_READY || (!own && block_now - s->used >= BLOCK_GONE)) {
+        uint32_t hash[2];
+        block_hash(words, n, hash);
+        block_source_seen(vif_block_source, n, hash);
+        if (s->at == vif_block_source && s->words == n) { s->texture = 1; s->used = block_now; }
+    }
+    return 0;
+}
 static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
 {
+    extern unsigned vita_pictures_shown;
+    block_now = __atomic_load_n(&vita_pictures_shown, __ATOMIC_RELAXED);
+    const int texture = texture_feed(v, words, n);
+    if (texture >= 0) return texture;
     if (n < BLOCK_LEAST || v->need || !vif_block_source || vif_block_by_address || block_mode == 2) return block_look(v, words, n);
     uint8_t *const place = &block_places[(vif_block_source >> 4 ^ vif_block_source >> 16 ^ n * 5) % BLOCK_PLACES];
     if (*place >= PLACE_POOR && *place < PLACE_POOR + PLACE_REST) {
@@ -389,7 +431,7 @@ static int block_look(Vif *v, const uint32_t *words, uint32_t n)
     }
     uint32_t hash[2];
     BlockSource *const s = vif_block_by_address ? block_source(vif_block_source, n) : NULL;
-    if (s && on != 2 && s->at == vif_block_source && s->words == n) block_source_hash(s, words, n, hash);
+    if (s && on != 2 && s->at == vif_block_source && s->words == n) block_source_hash(s, words, n, BLOCK_REST, hash);
     else block_hash(words, n, hash);
     const uint32_t plain[2] = {hash[0], hash[1]};
     int changed = 0;

@@ -687,6 +687,13 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   line counts them and names the caller. Vita3K has another memory and never gets there, so this is not tested where it matters.
 - The `gs` time of `vita time:` counted its wait for the renderer to take a picture: 10 ms more than its CPU time in the last console race, and some
   `vita limit:` lines blamed it for that. It is left out now and printed in `vita cpu:`.
+- The course's textures go by address. In the console's slowest stretches the game sent 700 to 1,060 KB of known textures a picture; the game's
+  thread copied them, the VU's copied them again and the GS's read them all for their hash. In Vita3K they are packets of 8,218 words (registers and
+  one 128x64 image) and none ever changed at its address. One that came the same eight times is now an address and a hash
+  (`texture_feed` in `mesh_blocks.inc`, `gs_known_key` in `known_uploads.inc`); the VU thread compares an eighth of it each time, so another
+  texture in its place is seen at once and is copied again until it is steady. A place not used for 600 pictures is given to another block:
+  they were never freed, so a second race had fewer. In Vita3K up to 697 of some 920 KB a picture go this way (`KB by address`). State trace:
+  4,201 fields the same; pictures at fields 2,260, 2,280 and 3,420 the same but for a few pixels, as two runs of one version. Not timed on the console.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
