@@ -1,4 +1,4 @@
-/* block_source.inc: a word changed under a block's address is seen within BLOCK_PARTS looks, an unchanged one never is:
+/* block_source.inc: a word changed under a block's address is seen within BLOCK_PARTS * BLOCK_REST looks, an unchanged one never is:
    cc -O2 -o t test_blocks.c && ./t (any ARM with NEON) */
 #include <arm_neon.h>
 #include <stdatomic.h>
@@ -19,14 +19,14 @@ int main(void)
         for (unsigned i = 0; i <= BLOCK_STEADY; i++) block_source_seen(at, n, full);
         if (!vita_block_steady(at, n)) { printf("not steady: %u\n", t); return 1; }
         BlockSource *s = block_source(at, n);
-        const unsigned looks = rand() % 9;   /* a change may come before every part is known */
+        const unsigned looks = rand() % 60;   /* a change may come before every part is known */
         for (unsigned i = 0; i < looks; i++) {
             block_source_hash(s, w, n, got);
             if (got[0] != full[0] || got[1] != full[1]) { printf("changed by itself: %u\n", t); return 1; }
         }
         w[rand() % n] ^= 1u << rand() % 32;
         unsigned seen = 0;
-        for (unsigned i = 0; i < BLOCK_PARTS; i++) { block_source_hash(s, w, n, got); seen |= got[0] != full[0] || got[1] != full[1]; }
+        for (unsigned i = 0; i < BLOCK_PARTS * BLOCK_REST; i++) { block_source_hash(s, w, n, got); seen |= got[0] != full[0] || got[1] != full[1]; }
         if (!seen) { printf("a change was missed: %u, %u words, %u looks\n", t, n, looks); return 1; }
         atomic_store(&s->state, 0);
     }

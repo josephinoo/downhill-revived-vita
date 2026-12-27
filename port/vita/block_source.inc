@@ -3,8 +3,9 @@
    (feed_words). Every one is still looked at, here, in the game's memory: one that changed is left out of
    that picture (its new words may be half written) and is copied from then on. The VU thread writes, the game's reads.
    Hashing all of them was 800 KB a picture, a tenth of the VU thread: each time an eighth is compared, in turn.
-   shortcut: a change of a few words shows up to seven turns late; DHD_VITA_BLOCKS=2 hashes everything. */
-enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001, BLOCK_PARTS = 8 };
+   Once every eighth has been seen the same, only one turn in BLOCK_REST compares: a race found one change in all.
+   shortcut: a change of a few words shows up to BLOCK_PARTS * BLOCK_REST turns late (a second); DHD_VITA_BLOCKS=2 hashes everything. */
+enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001, BLOCK_PARTS = 8, BLOCK_REST = 4 };
 typedef struct { uint32_t at, words, hash[2], part[BLOCK_PARTS]; uint8_t known, turn; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_* */
 static BlockSource block_sources[BLOCK_SOURCES];
 static inline BlockSource *block_source(uint32_t at, uint32_t words) { return &block_sources[(at >> 4 ^ at >> 17 ^ words * 5) % BLOCK_SOURCES]; }
@@ -63,7 +64,13 @@ static uint32_t block_part(const uint32_t *words, uint32_t n, unsigned part)
 /* The hash of a block that came by address: its known one while the part whose turn it is stays the same. */
 static void block_source_hash(BlockSource *s, const uint32_t *words, uint32_t n, uint32_t hash[2])
 {
-    const unsigned part = s->turn++ % BLOCK_PARTS;
+    unsigned turn = s->turn++;
+    if (s->known == (1u << BLOCK_PARTS) - 1) {
+        turn += s->at >> 7;   /* not all the blocks in one picture */
+        if (turn % BLOCK_REST) { hash[0] = s->hash[0]; hash[1] = s->hash[1]; return; }
+        turn /= BLOCK_REST;
+    }
+    const unsigned part = turn % BLOCK_PARTS;
     const uint32_t now = block_part(words, n, part);
     if (s->known >> part & 1) {
         hash[0] = s->hash[0]; hash[1] = s->hash[1] ^ (now != s->part[part]);

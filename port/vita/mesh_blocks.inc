@@ -410,7 +410,11 @@ static int block_look(Vif *v, const uint32_t *words, uint32_t n)
     }
     if (s && !changed && b && b->state == 2) {   /* another block in its place: its programs are not where the record has them */
         const BlockRun *r = &block_runs[block_kept[b->kept].run], *const rend = r + block_kept[b->kept].runs;
-        for (; r < rend && r->at < n; r++) changed |= words[r->at] != r->code;
+        for (; r < rend && r->at < n; r++) {
+            __builtin_prefetch(r + 3);
+            if (r + 2 < rend) __builtin_prefetch(words + r[2].at);
+            changed |= words[r->at] != r->code;
+        }
         if (changed) { vita_block_counts[7]++; atomic_store_explicit(&s->state, SOURCE_COPIED, memory_order_release); }
     }
     if (changed) {   /* the state it would have left is all that is kept of it */
