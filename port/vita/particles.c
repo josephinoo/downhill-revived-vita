@@ -12,7 +12,7 @@
 #define SEED (*(uint64_t *)(uintptr_t)0x829DB60)       /* D_0029DB60 */
 
 extern void func_00223628(uint32_t, uint32_t);
-extern uint32_t func_0022A168(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern void func_0022A168(uint32_t);
 extern void func_0022B1F0(uint32_t, uint32_t, float, float, float);
 extern void func_0022B548(uint32_t, uint32_t, uint32_t, float);
 void rc_func_0022B258(void), rc_func_0023E288(void);
@@ -63,7 +63,7 @@ uint32_t func_0022B708(uint32_t cloud, uint32_t p1, uint32_t p2, uint32_t p3, ui
     if (I32(0x2770) & 0x1000) return 0;
     if (S16(0x2724) >= 2) { S16(0x2724) = (int16_t)(S16(0x2724) - (port_delta_clock() ? port_whole_step() : 1)); return 0; }
     F32(0x2760) = rc_ee_add(F32(0x2760), rc_float_mul(F32(0x2764), step));
-    if (I32(0x2720) & 0x2000) func_0022A168(cloud, p1, p2, p3, p4, p5, p6, p7);
+    if (I32(0x2720) & 0x2000) func_0022A168(cloud);
 
     const int32_t count = I32(0x2850), oldest = S16(0x27DA);
     const int turning = !(F32(0x27D0) == 0.0f && F32(0x27D4) == 0.0f), chance = I32(0x27C0) >> 4 & 1, by_age = kind == 1, tagged = kind == 0x8002;

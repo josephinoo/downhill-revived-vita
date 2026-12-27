@@ -263,6 +263,9 @@ def main():
                 if kind == "core":
                     why[re.sub(r"(calls|data|signature:) .*", r"\1 ...", reason)] += 1
                 f.write(f"{unit}\t{kind}\t{name}\t{reason}\n")
+    left = [f"{name}: {reason}" for _, _, rows, _ in done for kind, name, reason in rows if kind == "core" and name in BY_HAND]
+    if left:   # the recompiled one would run in its place, without a word
+        sys.exit("arm: written by hand but not used: " + "; ".join(left))
     if count["units failed"]:   # they would run from the core, several times slower, without a word
         sys.exit("arm: units failed: " + "; ".join(f"{u}: {e[-300:]}" for u, _, _, e in done if e))
     print("arm:", dict(count), "| stayed in the core:", why.most_common(8))
