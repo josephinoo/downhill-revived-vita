@@ -680,6 +680,13 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   in all. `test_blocks.c` finds every change within 32 looks. Not timed on the console.
 - `kernel.c`: a thread switch looked at all 256 thread places twice, a cache miss each (0.8 % of `game`); now only at those ever used. `vu` prefetches a kept
   block's next batch. State trace: 4201 fields the same. Not timed on the console.
+- Memory: 80 of the renderer's 432 busy samples in the console's race were in `sceKernelAllocMemBlock`, all in 35 s after the race begins (1.6 s of them):
+  vitaGL asks the system for a block (`vgl_memalign`, phycont) for each piece its pools have no room for. The start log says why they have none:
+  of the RAM pool's 31 MiB some 0.8 are left after the picture buffers, and the system refused the 12 MiB and 3.75 MiB ones too, which went to
+  VRAM. Not known: which pieces found VRAM full as well. A refusal is now remembered for a second (`__wrap_vgl_memalign`), and the `vita memory:`
+  line counts them and names the caller. Vita3K has another memory and never gets there, so this is not tested where it matters.
+- The `gs` time of `vita time:` counted its wait for the renderer to take a picture: 10 ms more than its CPU time in the last console race, and some
+  `vita limit:` lines blamed it for that. It is left out now and printed in `vita cpu:`.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

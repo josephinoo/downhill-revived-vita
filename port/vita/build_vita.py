@@ -97,7 +97,7 @@ def main():
              "rule chunk", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out && $objcopy --weaken $out", "  depfile = $out.d", "  deps = gcc",
              f"rule merge", f"  command = {llvm}/llvm-link $in -o $out.bc && {llvm}/opt '-passes=lto<O2>' -mcpu=cortex-a9 -mattr=+neon $out.bc -o $out.bc && "
              f"$cc {' '.join(ARM)} -O2 -femulated-tls -Xclang -disable-llvm-passes -x ir -c $out.bc -o $out",
-             f"rule link", f"  command = $cc{link_extra} -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,--wrap=sceGxmShaderPatcherCreateVertexProgram,--wrap=sceGxmShaderPatcherCreateFragmentProgram,--wrap=memcmp,--wrap=getenv,--wrap=setenv,--wrap=unsetenv,-Map=$out.map @$out.rsp -o $out",
+             f"rule link", f"  command = $cc{link_extra} -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,--wrap=sceGxmShaderPatcherCreateVertexProgram,--wrap=sceGxmShaderPatcherCreateFragmentProgram,--wrap=memcmp,--wrap=vgl_memalign,--wrap=getenv,--wrap=setenv,--wrap=unsetenv,-Map=$out.map @$out.rsp -o $out",
              "  rspfile = $out.rsp", "  rspfile_content = $in $libs"]
     objects, hot = [], []
     for source, opt in sources:

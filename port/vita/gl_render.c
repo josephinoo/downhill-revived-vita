@@ -173,7 +173,28 @@ static void limit(const double t[6], double sound, const double load[4], unsigne
     say("vita limit: %s; cores busy %s; sound %.1f ms a picture", why, cores, sound);
 }
 
+/* vitaGL asks the system for a block for each small piece that its own pools have no room for, the system refuses, and
+   that takes long: 1.6 s of a race's first 35 (finding 299). Refused once, it is not asked for a second. */
+static uint32_t asked_blocks[4];   /* times, refused, spared, microseconds */
+static uint32_t asked_last[2];     /* the last one's bytes and who wanted it */
+void *__real_vgl_memalign(size_t alignment, size_t size, vglMemType type);
+__attribute__((used)) void *__wrap_vgl_memalign(size_t alignment, size_t size, vglMemType type)
+{
+    static uint64_t until;
+    if (type != VGL_MEM_SLOW) return __real_vgl_memalign(alignment, size, type);
+    const uint64_t start = sceKernelGetProcessTimeWide();
+    if (start < until) { asked_blocks[2]++; return NULL; }
+    void *const got = __real_vgl_memalign(alignment, size, type);
+    const uint64_t end = sceKernelGetProcessTimeWide();
+    if (!got) until = end + 1000000;
+    asked_blocks[0]++; asked_blocks[1] += !got; asked_blocks[3] += (uint32_t)(end - start);
+    asked_last[0] = size; asked_last[1] = (uint32_t)(uintptr_t)__builtin_return_address(0);
+    return got;
+}
+
+
 static unsigned patched_asked[2], patched_missed[2];   /* the shader patcher's cache, below */
+uint32_t vita_handoff_us;   /* us the gs thread waited for this one to take a picture (native_core.inc) */
 static void timing(void)
 {
     static uint64_t since, before[6];
@@ -188,6 +209,13 @@ static void timing(void)
     if (mem_stats < 0) mem_stats = getenv("DHD_VITA_MEM_STATS") != NULL;
     double wait[3], wall = (now - since) / 1e3;
     graphics_wait_seconds(wait);
+    static uint32_t handoff_before;
+    const uint32_t handoff = __atomic_load_n(&vita_handoff_us, __ATOMIC_RELAXED);
+    static double handed;
+    handed += (uint32_t)(handoff - handoff_before) / 1e6;
+    wait[2] += handed;   /* its time without that wait */
+    const double handoff_ms = (uint32_t)(handoff - handoff_before) / 1e3 / pictures;
+    handoff_before = handoff;
     int mhz[4];
     vita_clocks(mhz);
     /* mallinfo() and vglMemFree(VGL_MEM_ALL) walk fragmented heap/mspace lists in O(N) (up to 1.5 s each on long sessions). */
@@ -221,10 +249,10 @@ static void timing(void)
         t[4] = (spent[0] - before[0]) / 1e3 / pictures;
         limit(t, (sound - sounded) / 1e3 / pictures, load, gl_free, heap_mb);
         if (cpu_known)
-            say("vita cpu: ms a picture: game %.1f (c%d), vu %.1f (c%d), gs %.1f (c%d), native %.1f (c%d), sound %.1f (c%d); the game waited %.1f for the sound",
+            say("vita cpu: ms a picture: game %.1f (c%d), vu %.1f (c%d), gs %.1f (c%d), native %.1f (c%d), sound %.1f (c%d); the game waited %.1f for the sound, gs %.1f for native",
                 (run[0] - ran[0]) / 1e3 / pictures, cpu[0], (run[1] - ran[1]) / 1e3 / pictures, cpu[1],
                 (run[2] - ran[2]) / 1e3 / pictures, cpu[2], (run[3] - ran[3]) / 1e3 / pictures, cpu[3],
-                (run[4] - ran[4]) / 1e3 / pictures, cpu[4], (sound_wait - sound_waited) / 1e3 / pictures);
+                (run[4] - ran[4]) / 1e3 / pictures, cpu[4], (sound_wait - sound_waited) / 1e3 / pictures, handoff_ms);
         extern uint32_t vita_reads, vita_reads_ahead, vita_reads_wrong, vita_read_us;   /* host_vita.c */
         static uint32_t read_us;
         const uint32_t us = vita_read_us;
@@ -251,6 +279,12 @@ static void timing(void)
     memcpy(blocks, vita_block_counts, sizeof blocks);
     extern unsigned vita_built[3], vita_direct_words;
     static unsigned built[4];
+    static uint32_t asked_before[4];
+    if (since && (asked_blocks[0] != asked_before[0] || asked_blocks[2] != asked_before[2]))
+        say("vita memory: the pools had no room: the system asked %u times (%u refused, %.1f ms), %u times spared; the last %u bytes for %x (__wrap_vgl_memalign is at %x)", asked_blocks[0] - asked_before[0],
+            asked_blocks[1] - asked_before[1], (asked_blocks[3] - asked_before[3]) / 1e3, asked_blocks[2] - asked_before[2], (unsigned)asked_last[0], (unsigned)asked_last[1],
+            (unsigned)(uintptr_t)__wrap_vgl_memalign);
+    memcpy(asked_before, asked_blocks, sizeof asked_blocks);
     if (since) say("vita built: %u batches a picture by the CPU, %u vertices, %u of them lit; %u KB of textures sent again", (vita_built[0] - built[0]) / pictures,
                    (vita_built[1] - built[1]) / pictures, (vita_built[2] - built[2]) / pictures, (vita_direct_words - built[3]) / pictures / 256);
     memcpy(built, vita_built, sizeof vita_built); built[3] = vita_direct_words;

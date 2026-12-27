@@ -3609,9 +3609,16 @@ void gs_native_vsync_handed(Gs *g, unsigned *width, unsigned *height, int resize
        busy time leaves it out (two clock reads, only when it waits). */
     double handoff = (n->pending_count >= (n->interp ? 2u : 1u) || !n->free_count) && perf_log_on() ? host_wall_seconds() : 0;
     f->waiting_at = host_wall_seconds();  /* pacing_waited: from here it waits for the render thread */
+#ifdef __vita__
+    const int full = n->pending_count >= (n->interp ? 2u : 1u) || !n->free_count;
+#endif
     while (n->pending_count >= (n->interp ? 2u : 1u)) native_cond_wait(&n->queue_changed, &n->queue_lock);
     while (!n->free_count) native_cond_wait(&n->queue_changed, &n->queue_lock);
     if (handoff) perf_wait_self(host_wall_seconds() - handoff);
+#ifdef __vita__
+    extern uint32_t vita_handoff_us;   /* gl_render.c's log */
+    if (full) __atomic_add_fetch(&vita_handoff_us, (uint32_t)((host_wall_seconds() - f->waiting_at) * 1e6), __ATOMIC_RELAXED);
+#endif
     n->pending[n->pending_count++] = f;
     n->handed = f->field;
     n->recording = n->free_frames[--n->free_count];
