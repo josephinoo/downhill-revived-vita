@@ -38,6 +38,8 @@ static inline void fp_set_control(unsigned v) { __asm__ volatile("vmsr fpscr, %0
 
 #ifdef GRAPHICS_QUEUE_TEST
 enum { RING_BYTES = 4096 };
+#elif defined(__vita__)
+enum { RING_BYTES = 1024 * 1024 };   /* a picture's words, in half of the console's L2: 8 MiB went through memory each time */
 #else
 enum { RING_BYTES = 8 * 1024 * 1024 };
 #endif

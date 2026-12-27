@@ -4,6 +4,8 @@
 GraphicsProvenance graphics_provenance;
 #ifdef GS_QUEUE_TEST
 enum { GS_RING_BYTES = 4096 };
+#elif defined(__vita__)
+enum { GS_RING_BYTES = 1024 * 1024 };   /* graphics_queue.c's reason */
 #else
 enum { GS_RING_BYTES = 8 * 1024 * 1024 };
 #endif

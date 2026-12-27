@@ -653,6 +653,10 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   the next child asked for while the one before is drawn. State trace: 4201 fields the same; the race picture is the same. Not timed on the console.
 - What that profile's samples of `game` wait for, by the instruction they stand at: stores 20 %, loads 33 %, of which the table of
   guest pages (`vita_pages`) is only 4 %. `feed_words` stands at its stores for two thirds of its time.
+- The two drawing queues are 1 MiB each on the Vita, not 8: the game wrote round 8 MiB, four times the console's L2, so each store went to memory. The
+  game now waits for `vu` sooner when that falls behind. State trace: 4201 fields the same; the race picture is the same. Not timed on the console.
+- How much of `game` still goes through wasm2c: 11,815 functions are compiled straight to ARM and 248 are not, which take 0.34 % of the profile's race
+  samples. Recompiled MIPS code (`rc_`, the `aot_run`s) takes 31 %: `func_0021B8A8` 16 (by hand since), `func_00213C08` 5.6, `func_00220DA0` 2.2.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
