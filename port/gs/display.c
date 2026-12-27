@@ -16,6 +16,7 @@ int gs_display(Gs *g, uint32_t *pixels, unsigned *width, unsigned *height)
        field line for a stable progressive scanout instead of reading the next buffer. */
     unsigned line_shift = (gs_priv_read(g, GS_SMODE2) & 3) == 3;
     if (g->sync) g->sync(g);
+    gs_settle_all(g);
     if (psm == 0 || psm == 1 || psm == 2 || psm == 10) {
         /* Display formats have independent X/Y swizzle bits. Compute each
            axis once instead of decoding the layout again for every pixel. */

@@ -27,7 +27,6 @@ void sound_rpc(int fno, void *send, int ssize, void *recv, int rsize);
 void sound_rpc2(int fno, void *send, int ssize, void *recv, int rsize);
 
 /* One frame of game time: render the samples that fell due. Called by vsync(). */
-int sound_busy(void);   /* the sound's thread is mixing: a command now would wait for it */
 void sound_tick(void);
 
 /* Host output counters over a DHD_BENCH window: start (0), print (1). */

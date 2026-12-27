@@ -599,9 +599,60 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   a picture instead of 23.9, its median 9.8 instead of 12.3; two samples under 20 fps instead of seven; the median fps the same
   (23.6 and 23.2). The game waited some 4 ms a picture for the sound there, 5 to 8 later, up to 16. The race's end, not reached
   before, runs at 14.5 to 16 fps with some 60 % more geometry.
-- `sif_poll` now puts a sound command off while the sound's thread is mixing (30 ms at most) instead of waiting for it: the game finds
-  the reply at a later poll, as on the PS2. State traces mix on the game's thread, so they do not cover this. Not measured on the
-  console yet.
+- Taken back: `sif_poll` putting a sound command off while the sound's thread mixes. The console froze in a race with it, the log
+  ending without a word; whether it was the cause is not known.
+- The host's own code is no longer built with the profile taken in Vita3K: it put hot code of the console far away as cold.
+- What is no mesh (particles, the HUD) goes to the GPU as it is (`flat_v.cg`, `flat_f.cg`; `DHD_VITA_FLAT=0`: `draw()` cuts and
+  converts it on the CPU as before). In Vita3K the race picture differs in 0.02 % of its pixels; the state is the same, 4201 fields.
+- A console race stopped for good at picture 2063, the log going on: `game` in `graphics_vblank`'s wait, `vu` and `gs` asleep on their
+  empty queues' semaphores (`exit.log`'s `vita stall` lines and the profile's last samples). A worker slept with no time limit, and
+  `SIGNALLED` kept anyone from signalling twice, so one lost signal was the end. A queue test that loses one signal in 50 hangs
+  the old code and not the new: a worker looks again after 8 ms (`CONSUMER_NAP`), clears `SIGNALLED` and logs `a queue's wakeup was lost`.
+  Why a signal was lost is not known; that run had `DHD_VITA_PROF=1`, which stops each thread 50 times a second.
+- A race gets slower as it goes on (console, a whole race with `wake1`: 153 log lines). `vu` rose from about 40 to 76 ms a picture as the
+  models "given up" went from 31 to 36. A model of more vertices than a pool holds comes in parts, and the last part's strips use entries that
+  the part before left; `mesh_static_keep` took that for a form the shader does not have, and the pool was the VU's for the rest of the
+  session. `mesh_reach` now allows them, with their words in the batch's key. Vita3K, same race: 16 given up became 2, trace of 4200 fields the
+  same. `gs` follows the words that are never kept (correlation 0.92): the game sends up to 500 KB of textures a picture again, nearly all
+  seen before. `write_ct32` and `native_page_hash` now prefetch.
+  On the console (`pre1`, the same race): given up 36 became 10, no freeze, and the speed hardly changed: 13.5 fps in the slowest half minute
+  (12.1 before). So the given-up models were not what makes `vu` slow there: it still took 65 to 76 ms with nothing built by the CPU.
+  That stretch has twice the vertices of effects (water, dust), so `vita vu programs:` now logs what each VU1 program costs. Open.
+- Textures that come again are not written again (`port/gs/known_uploads.inc`, `test_known.c`): 134 different ones made 15,000 uploads, up to 1.1 MB
+  a picture on the console. The second time one comes its pages are kept; then an upload is a hash and a pointer a page, and GS memory is written
+  only before something reads it. Vita3K: 498 KB known and 1 KB written a picture; trace of 4200 fields the same. Not on the console yet.
+- That race ended in a freeze after picture 10073. Not the lost wakeup: `native` waited in the system (wait type 10, an event flag, not one of our
+  semaphores) and the others waited for it. Probably the GPU did not finish; the cause is not known. The `vita stall:` line now says
+  which command was being drawn (`vita_drawing_at`).
+- That run's profile, race samples of `game`: recompiled code 51 %, waiting 10, the PS2's system calls 10, geometry into the queue 9, VU0 6.
+  3 % was `sceIoRead`: a song's 32 KB pieces, some 70 times in the race, each stopping the game for the card. A thread of its own now
+  reads the piece that follows (`vita_file_read`); in Vita3K 152 of 159 were ready and none differed (`DHD_VITA_READ_CHECK=1`). Files
+  opened for reading go through `sceIoPread`, not the C library. `copy_words` also prefetches what it writes: half of its samples
+  were at its stores. Neither measured on the console yet.
+- Every VU1 program of the two overlays is compiled (`port/tools/vu1c.py` writes `vu1c.inc`, `port/vita/vu1c.h` is what it needs): one C
+  function a start and loop, the pipelines (MAC and clip flags, Q, integer branches) worked out by the compiler and not while it runs. Constants
+  are read from the program in memory, since the port changes some (widescreen). `DHD_VU1C=0`: the translated blocks as before.
+  - Proof: `port/vita/test_vu1c.c` runs a program and `vu0_interp.c`'s interpreter from the same state and compares all memory, registers and
+    kicks: 31 captures from races, each changed at random 20,000 times, no difference. In the game, `DHD_VU1C_CHECK=1` does the same.
+  - Loop `0x011` (starts 1040 and 1CB0) is left to the old code: in one race with every loop forced onto the VU, at least 8 of some 260,000 batches
+    differed by a word or two of memory. The unit test has not reproduced it. Open.
+  - Simulated cycles (llvm-mca, cortex-a9), old to new: the setups 4550 to 890, B:1040 with loop 2C9 131,651 to 28,271, A:02D0 107,959 to 2,990,
+    A:0E10 45,996 to 11,912. A:0020 and A:29C0 gain nothing.
+- Loop 28E0 (trees) is drawn as a mesh too.
+- The effects draw 70 % of their motes (`port_fx_density`). Cutting the puffs' rate as well left half of the dust, in pulses, and drawing the haze's
+  textures every other pair of pictures did the same to it: the dust flickered on the console. Both are gone.
+- Patched vertex and fragment programs are kept by what they were made from (the idea is Tenkaichi3Decomp-Vita's): none is searched for in a race.
+- The console with these, one race of 117 log windows against one of 161 before (not the same track): fps median 21.2 to 25.5, the worst tenth 11.6 to
+  21.6; `vu` 39.5 to 29.0 ms (its worst tenth 71.6 to 36.7), `gs` 26.9 to 25.0, `native` 18.2 to 14.0, `game` 38.3 to 36.1. `perf:` names the
+  game's thread as the limit in 9 of 11 lines.
+- The ground was gone for two or three pictures in that race (a phone's video, race time 3:59): the kept meshes' store was full then
+  (`vita static:`'s "emptied") and was written over while the GPU still drew from it. It has two halves now, and the full one stays as it is.
+- The scene walk (`func_0021B8A8`, the largest function of the game's thread: 15 % of its work in the console's profile) is written by hand with
+  what only it calls, `func_0021CC44` and `func_0021D194` (`port/vita/scene_walk.c`, which `build_arm.py` compiles in place of the recompiled one;
+  `DHD_ARM_WALK=1` at build time: that one). 44,720 bytes of code became 9,204: registers of 32 bits, no hardware-register test at each access,
+  the next child asked for while the one before is drawn. State trace: 4201 fields the same; the race picture is the same. Not timed on the console.
+- What that profile's samples of `game` wait for, by the instruction they stand at: stores 20 %, loads 33 %, of which the table of
+  guest pages (`vita_pages`) is only 4 %. `feed_words` stands at its stores for two thirds of its time.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

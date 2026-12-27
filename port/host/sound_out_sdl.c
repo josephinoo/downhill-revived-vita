@@ -439,7 +439,6 @@ void host_sound_away(int away)
 
 #ifndef __vita__
 void host_sound_wait(void) {}  /* no sound thread (host_callback_sound) */
-int host_sound_busy(void) { return 0; }
 #endif
 
 void host_sound_reset(void)

@@ -152,6 +152,14 @@ static int effect_on(HleEnv *env, const char *name)
 int port_fx_shadows(void) { static HleEnv env; return effect_on(&env, "DHD_SHADOWS"); }
 int port_fx_lens_flare(void) { static HleEnv env; return effect_on(&env, "DHD_LENS_FLARE"); }
 int port_fx_particles(void) { static HleEnv env; return effect_on(&env, "DHD_PARTICLES"); }
+/* The share of the motes in each puff (not of the puffs: fewer of those came in pulses), 0.1 to 1 (DHD_PARTICLE_DENSITY, percent; all of them without it). */
+float port_fx_density(void)
+{
+    static HleEnv env;
+    const char *v = hle_env(&env, "DHD_PARTICLE_DENSITY");
+    const int percent = v && *v ? atoi(v) : 100;
+    return (percent < 10 ? 10 : percent > 100 ? 100 : percent) / 100.0f;
+}
 
 /* The heat haze's two textures (VU1 program 0x29C0 in the two packets func_00237918 makes once a
    race, each starting it with MSCAL and continuing it with MSCNT): those four words, set to VIF

@@ -464,6 +464,7 @@ static size_t pack_level(const Gs *g, unsigned psm, unsigned tbp, unsigned tbw, 
     unsigned w = 1u << tw, h = 1u << th, bw, bh;
     int whole;
     pack_block(psm, &bw, &bh, &whole);
+    gs_settle_all((Gs *)g);
     const uint8_t *vram = (const uint8_t *)g->vram;
     if (whole && w >= bw && h >= bh) {
         uint8_t *out = pack_room(used, (size_t)(w / bw) * (h / bh) * 256);

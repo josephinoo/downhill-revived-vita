@@ -22,8 +22,9 @@ __attribute__((constructor)) static void settings_first(void)
         {"DHD_WINDOW_WIDTH", "960"}, {"DHD_WINDOW_HEIGHT", "544"}, {"DHD_WIDESCREEN", "960:544"}, {"DHD_ASPECT", "wide"}, {"DHD_FPS", "30"},
         /* what a phone's Performance Mode leaves out, but the particles; the flare would also need the Z read back */
         {"DHD_SKIP_MOVIES", "1"}, {"DHD_SHADOWS", "0"}, {"DHD_LENS_FLARE", "0"}, {"DHD_DISCORD", "0"},
+        {"DHD_PARTICLE_DENSITY", "70"},   /* a bit less dust and spray: VU1 programs run for them, not translated ones */
         /* below 30 pictures a second the sound keeps real time, and comes a picture (60-100 ms) at a time */
-        {"DHD_SOUND_WALL", "1"}, {"DHD_SND_LATENCY_MS", "130"},
+        {"DHD_SOUND_WALL", "1"}, {"DHD_SND_LATENCY_MS", "130"}, {"DHD_SND_HOST_TRACE", "1"},
         {"DHD_FONT", "original"}, {"DHD_NATIVE_TEXTURE_MB", "80"},   /* 128 hit 154/155 MiB GL in a race (counted at 4 B/px; ~1 B/px in gl_render.c) */
         {"SDL_THREAD_STACK_SIZE", "1048576"},   /* SDL gives a Vita thread 64 KiB: too little for the VU and vitaGL */
     };

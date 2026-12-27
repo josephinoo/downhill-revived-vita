@@ -64,7 +64,8 @@ struct MeshShader {
     float c_box[4], c_texmat[4], c_place[4], c_fog[4], c_by[4], c_add[4], c_look[2], c_fog_colour[4], c_tint[4], c_shift[2], c_test, c_cut;
     const GsMeshSkin *last_skin;
 };
-static struct MeshShader mesh, mesh_opaque, skin, skin_opaque;
+static struct MeshShader mesh, mesh_opaque, skin, skin_opaque, flat;
+static int flat_on;            /* what is no mesh goes to the GPU as it is too (flat_v.cg); DHD_VITA_FLAT=0: draw() works it out */
 static int emulated = 1;       /* until test_read says otherwise: Vita3K, which shows the CPU nothing of what its GPU drew */
 static float projection[16];   /* the target's, as project left it */
 static uint32_t projection_gen, program_wvp_gen;
@@ -86,7 +87,7 @@ static void gl_state_reset(void)
     gls.attrib_high = -1;
     gls.depth_test = gls.depth_mask = gls.blend = gls.color_mask = gls.cull = -1;
     gls.depth_func = gls.blend_op = gls.blend_src = gls.blend_dst = 0;
-    mesh.valid = mesh_opaque.valid = skin.valid = skin_opaque.valid = scene_fog_valid = 0;
+    flat.valid = mesh.valid = mesh_opaque.valid = skin.valid = skin_opaque.valid = scene_fog_valid = 0;
     mesh.last_skin = mesh_opaque.last_skin = skin.last_skin = skin_opaque.last_skin = NULL;
 }
 static void use_program(GLuint p)
@@ -172,6 +173,7 @@ static void limit(const double t[6], double sound, const double load[4], unsigne
     say("vita limit: %s; cores busy %s; sound %.1f ms a picture", why, cores, sound);
 }
 
+static unsigned patched_asked[2], patched_missed[2];   /* the shader patcher's cache, below */
 static void timing(void)
 {
     static uint64_t since, before[6];
@@ -180,6 +182,8 @@ static void timing(void)
     static int mem_stats = -1;
     uint64_t now = now_us();
     pictures++;
+    extern unsigned vita_pictures_shown;
+    __atomic_add_fetch(&vita_pictures_shown, 1, __ATOMIC_RELAXED);
     if (since && now - since < 3000000) return;
     if (mem_stats < 0) mem_stats = getenv("DHD_VITA_MEM_STATS") != NULL;
     double wait[3], wall = (now - since) / 1e3;
@@ -221,6 +225,12 @@ static void timing(void)
                 (run[0] - ran[0]) / 1e3 / pictures, cpu[0], (run[1] - ran[1]) / 1e3 / pictures, cpu[1],
                 (run[2] - ran[2]) / 1e3 / pictures, cpu[2], (run[3] - ran[3]) / 1e3 / pictures, cpu[3],
                 (run[4] - ran[4]) / 1e3 / pictures, cpu[4], (sound_wait - sound_waited) / 1e3 / pictures);
+        extern uint32_t vita_reads, vita_reads_ahead, vita_reads_wrong, vita_read_us;   /* host_vita.c */
+        static uint32_t read_us;
+        const uint32_t us = vita_read_us;
+        say("vita songs: %u pieces read, %u of them ready ahead, %u wrong; the game waited %.1f ms for them since the last line",
+            (unsigned)vita_reads, (unsigned)vita_reads_ahead, (unsigned)vita_reads_wrong, (us - read_us) / 1e3);
+        read_us = us;
     }
     sounded = sound; sound_waited = sound_wait;
     memcpy(idled, idle, sizeof idled);
@@ -239,6 +249,34 @@ static void timing(void)
                    (vita_block_counts[6] - blocks[6]) / pictures, vita_block_counts[7],
                    (vita_block_counts[8] - blocks[8]) / pictures, (vita_block_counts[9] - blocks[9]) / pictures);
     memcpy(blocks, vita_block_counts, sizeof blocks);
+    extern unsigned vita_built[3], vita_direct_words;
+    static unsigned built[4];
+    if (since) say("vita built: %u batches a picture by the CPU, %u vertices, %u of them lit; %u KB of textures sent again", (vita_built[0] - built[0]) / pictures,
+                   (vita_built[1] - built[1]) / pictures, (vita_built[2] - built[2]) / pictures, (vita_direct_words - built[3]) / pictures / 256);
+    memcpy(built, vita_built, sizeof vita_built); built[3] = vita_direct_words;
+    extern unsigned gs_known_counts[4];
+    static unsigned tex_known[3];
+    if (since) say("vita textures: %u KB a picture known, %u KB written, %u pages written after all; %u textures kept", (gs_known_counts[0] - tex_known[0]) / pictures,
+                   (gs_known_counts[1] - tex_known[1]) / pictures, (gs_known_counts[2] - tex_known[2]) / pictures, gs_known_counts[3]);
+    memcpy(tex_known, gs_known_counts, sizeof tex_known);
+    extern struct { uint32_t key, runs, us; } vita_vu_programs[64];
+    static uint32_t runs[64], us[64];
+    char line[400];
+    int n = 0;
+    for (unsigned turn = 0; turn < 6; turn++) {   /* the six that cost most since the last line */
+        unsigned most = 0;
+        for (unsigned i = 1; i < 64; i++) if (vita_vu_programs[i].us - us[i] > vita_vu_programs[most].us - us[most]) most = i;
+        const uint32_t took = vita_vu_programs[most].us - us[most], key = vita_vu_programs[most].key;
+        if (!took) break;
+        n += snprintf(line + n, sizeof line - n, " %s%04x%s%03x %.2f ms in %u;", key >> 17 & 1 ? "B:" : "A:", (unsigned)(key & 0xFFFF), key >> 16 & 1 ? "+" : ":", (unsigned)(key >> 18 & 0x7FF),
+                      took / 1e3 / pictures, (vita_vu_programs[most].runs - runs[most]) / pictures);
+        us[most] = vita_vu_programs[most].us; runs[most] = vita_vu_programs[most].runs;
+    }
+    for (unsigned i = 0; i < 64; i++) { us[i] = vita_vu_programs[i].us; runs[i] = vita_vu_programs[i].runs; }
+    if (since && n) say("vita vu programs:%s", line);
+    if (since) say("vita patcher: %u vertex programs asked for a picture, %u fragment; %u and %u searched for", patched_asked[0] / pictures, patched_asked[1] / pictures,
+                   patched_missed[0], patched_missed[1]);
+    memset(patched_asked, 0, sizeof patched_asked); memset(patched_missed, 0, sizeof patched_missed);
     extern unsigned vita_nodes[2];
     static unsigned nodes[2];
     if (since) say("vita nodes: %u a picture in view, %u of them left out as tiny", (vita_nodes[0] - nodes[0]) / pictures, (vita_nodes[1] - nodes[1]) / pictures);
@@ -284,6 +322,7 @@ static void memory(const char *when)
 /* A buffer not stored yet is not loaded: its first scene starts from the surface's background. */
 static void *stored_z[SURFACES + 1];
 static unsigned stored_count;
+volatile unsigned vita_drawing_at;   /* for host_vita.c's stall line: 1 + the command, 0x10000 to the screen, 0x20000 the swap, 0x1000000 in a scene's begin */
 static int z_was_stored(void *z)
 {
     for (unsigned i = 0; i < stored_count; i++) if (stored_z[i] == z) return 1;
@@ -314,7 +353,60 @@ __attribute__((used)) int __wrap_sceGxmBeginScene(SceGxmContext *context, unsign
         sceGxmDepthStencilSurfaceSetForceLoadMode(&kept, again ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
         sceGxmDepthStencilSurfaceSetForceStoreMode(&kept, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
     }
-    return __real_sceGxmBeginScene(context, flags, target, region, vertex, fragment, colour, depth ? &kept : NULL);
+    const unsigned was = vita_drawing_at;
+    vita_drawing_at = was | 0x1000000;
+    const int said = __real_sceGxmBeginScene(context, flags, target, region, vertex, fragment, colour, depth ? &kept : NULL);
+    vita_drawing_at = was;
+    if (said < 0) { static unsigned told; if (told++ < 20) say("vita gl: a scene did not begin: %x", (unsigned)said); }
+    return said;
+}
+
+/* vitaGL asks the shader patcher for the vertex program at every draw, and for the fragment program at every change of
+   the blend: a search in the system's library each. The same few come back; vitaGL keeps them all. */
+int __real_sceGxmShaderPatcherCreateVertexProgram(SceGxmShaderPatcher *, SceGxmShaderPatcherId, const SceGxmVertexAttribute *, unsigned,
+                                                  const SceGxmVertexStream *, unsigned, SceGxmVertexProgram **);
+int __real_sceGxmShaderPatcherCreateFragmentProgram(SceGxmShaderPatcher *, SceGxmShaderPatcherId, SceGxmOutputRegisterFormat, SceGxmMultisampleMode,
+                                                    const SceGxmBlendInfo *, const SceGxmProgram *, SceGxmFragmentProgram **);
+static struct { uint32_t words[2 + 3 * 8], count; void *made; } patched[2][32];
+static unsigned patched_next[2];
+static void *patched_find(unsigned kind, const uint32_t *words, uint32_t count)
+{
+    patched_asked[kind]++;
+    for (unsigned i = 0; i < 32; i++)
+        if (patched[kind][i].count == count && patched[kind][i].words[0] == words[0] && !memcmp(patched[kind][i].words, words, count * 4)) return patched[kind][i].made;
+    patched_missed[kind]++;
+    return NULL;
+}
+static void patched_keep(unsigned kind, const uint32_t *words, uint32_t count, void *made)
+{
+    const unsigned i = patched_next[kind]++ & 31;
+    memcpy(patched[kind][i].words, words, count * 4); patched[kind][i].count = count; patched[kind][i].made = made;
+}
+__attribute__((used)) int __wrap_sceGxmShaderPatcherCreateVertexProgram(SceGxmShaderPatcher *patcher, SceGxmShaderPatcherId id, const SceGxmVertexAttribute *attributes,
+                                                  unsigned attribute_count, const SceGxmVertexStream *streams, unsigned stream_count, SceGxmVertexProgram **made)
+{
+    uint32_t words[2 + 3 * 8], n = 2;
+    if (attribute_count > 8 || stream_count > 8)
+        return __real_sceGxmShaderPatcherCreateVertexProgram(patcher, id, attributes, attribute_count, streams, stream_count, made);
+    words[0] = (uint32_t)(uintptr_t)id; words[1] = attribute_count << 8 | stream_count;
+    memcpy(words + n, attributes, attribute_count * 8); n += attribute_count * 2;
+    memcpy(words + n, streams, stream_count * 4); n += stream_count;
+    void *kept = patched_find(0, words, n);
+    if (kept) { *made = kept; return 0; }
+    const int said = __real_sceGxmShaderPatcherCreateVertexProgram(patcher, id, attributes, attribute_count, streams, stream_count, made);
+    if (!said) patched_keep(0, words, n, *made);
+    return said;
+}
+__attribute__((used)) int __wrap_sceGxmShaderPatcherCreateFragmentProgram(SceGxmShaderPatcher *patcher, SceGxmShaderPatcherId id, SceGxmOutputRegisterFormat format,
+                                                  SceGxmMultisampleMode samples, const SceGxmBlendInfo *blend, const SceGxmProgram *vertex, SceGxmFragmentProgram **made)
+{
+    uint32_t words[5] = {(uint32_t)(uintptr_t)id, (uint32_t)format, (uint32_t)samples, 0, (uint32_t)(uintptr_t)vertex};
+    if (blend) memcpy(&words[3], blend, 4); else words[2] |= 1u << 31;
+    void *kept = patched_find(1, words, 5);
+    if (kept) { *made = kept; return 0; }
+    const int said = __real_sceGxmShaderPatcherCreateFragmentProgram(patcher, id, format, samples, blend, vertex, made);
+    if (!said) patched_keep(1, words, 5, *made);
+    return said;
 }
 
 static void matrix(GLint at, const float m[16]) { glUniform4fv(at, 4, m); }
@@ -370,6 +462,9 @@ static void make_program(void)
     make_mesh_program(&mesh_opaque, "app0:mesh_v.gxp", opaque_f, plain, op != NULL);
     make_mesh_program(&skin, "app0:skin_v.gxp", "app0:mesh_f.gxp", posed, 0);
     make_mesh_program(&skin_opaque, "app0:skin_v.gxp", opaque_f, posed, op != NULL);
+    const char *by_cpu = getenv("DHD_VITA_FLAT");
+    flat_on = !by_cpu || atoi(by_cpu);
+    if (flat_on) make_mesh_program(&flat, "app0:flat_v.gxp", "app0:flat_f.gxp", plain, 0);
     program = glCreateProgram();
     glAttachShader(program, shader(GL_VERTEX_SHADER, "app0:scene_v.gxp"));
     glAttachShader(program, shader(GL_FRAGMENT_SHADER, "app0:scene_f.gxp"));
@@ -452,7 +547,7 @@ static void start(void)
     memory("after");
     if (getenv("DHD_VITA_COMPILE")) { compile("scene_v", SHARK_VERTEX_SHADER); compile("scene_f", SHARK_FRAGMENT_SHADER);
         compile("mesh_v", SHARK_VERTEX_SHADER); compile("mesh_f", SHARK_FRAGMENT_SHADER);
-        compile("mesh_opaque_f", SHARK_FRAGMENT_SHADER); compile("skin_v", SHARK_VERTEX_SHADER);
+        compile("mesh_opaque_f", SHARK_FRAGMENT_SHADER); compile("skin_v", SHARK_VERTEX_SHADER); compile("flat_v", SHARK_VERTEX_SHADER); compile("flat_f", SHARK_FRAGMENT_SHADER);
         compile("smooth_f", SHARK_FRAGMENT_SHADER); }
     make_program();
     static const uint32_t pixels[64] = {[0 ... 63] = 0xFFFFFFFF};
@@ -928,7 +1023,7 @@ static int raw_apart(const DhdrPicture *p, const uint32_t *indices)
     if (p->command_count > RAW_COMMANDS) return 0;
     for (uint32_t i = 0; i < p->command_count; i++) {
         const DhdrCommand *c = &p->commands[i];
-        if (c->kind != DHDR_CMD_DRAW || !(c->constants.flags & F_MESH)) continue;
+        if (c->kind != DHDR_CMD_DRAW || !(flat_on || c->constants.flags & F_MESH)) continue;
         const DhdrVertex *from = c->constants.flags & F_STATIC ? vita_static_vertices : p->vertices;
         if (skin_of(&c->constants)) {
             uint32_t low = ~0u;
@@ -974,13 +1069,21 @@ static void raw_upload(const DhdrPicture *p, const uint32_t *indices, uint32_t i
     raw_ready = 1;
 }
 
+/* Two or four floats bit for bit, in line: memcmp was ten calls a draw. */
+static inline __attribute__((always_inline)) int same_words(const float *a, const float *b, int n)
+{
+    uint32x2_t d = veor_u32(vld1_u32((const uint32_t *)a), vld1_u32((const uint32_t *)b));
+    if (n == 4) d = vorr_u32(d, veor_u32(vld1_u32((const uint32_t *)a + 2), vld1_u32((const uint32_t *)b + 2)));
+    return !vget_lane_u64(vreinterpret_u64_u32(d), 0);
+}
+
 /* A mesh command drawn by the mesh program: box is what it may touch (left, top, right, bottom), uv is the texture's scale and move, by and add the colour's (over its
    bytes), test the alpha test's. */
 static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], const float uv[4], const float by[4], const float add[4], int alpha_colour, const float test[2])
 {
     const uint64_t began = gl_timers ? now_us() : 0;
     const DhdrNativeConstants *k = &c->constants;
-    const int fogs = (k->flags & F_FOG) != 0;
+    const int plain = !(k->flags & F_MESH), fogs = (k->flags & F_FOG) != 0;
     const float place[4] = {0.5f - k->mesh_offset[0] * 0.0625f, 0.5f - k->mesh_offset[1] * 0.0625f, k->mesh_offset[2], k->mesh_offset[3]};
     const float fog[4] = {fogs ? k->mesh_fog[0] / 255 : 1, fogs ? k->mesh_fog[1] / 255 : 0, fogs ? k->mesh_fog[2] / 255 : 1,
                           k->flags & F_STATIC ? -fabsf(k->mesh_clip[3]) - k->mesh_clip[2] : 0};   /* the near bound: mesh_static_seen's */
@@ -990,18 +1093,20 @@ static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], c
     for (int i = 0; i < 4; i++) scale[i] = by[i] * 255;
     const GsMeshSkin *posed = skin_of(k);
     const int opaque = test[0] >= 6.5f;
-    struct MeshShader *s = posed ? (opaque ? &skin_opaque : &skin) : (opaque ? &mesh_opaque : &mesh);
+    struct MeshShader *s = plain ? &flat : posed ? (opaque ? &skin_opaque : &skin) : (opaque ? &mesh_opaque : &mesh);
     use_program(s->name);
     if (s->wvp_gen != projection_gen) { glUniform4fv(s->wvp, 4, projection); s->wvp_gen = projection_gen; }
-#define U4(loc, cache, val) do { if (!s->valid || memcmp(s->cache, (val), 16)) { glUniform4fv(s->loc, 1, (val)); memcpy(s->cache, (val), 16); } } while (0)
-#define U2(loc, cache, val) do { if (!s->valid || memcmp(s->cache, (val), 8)) { glUniform2fv(s->loc, 1, (val)); memcpy(s->cache, (val), 8); } } while (0)
+#define U4(loc, cache, val) do { if (!s->valid || !same_words(s->cache, (val), 4)) { glUniform4fv(s->loc, 1, (val)); memcpy(s->cache, (val), 16); } } while (0)
+#define U2(loc, cache, val) do { if (!s->valid || !same_words(s->cache, (val), 2)) { glUniform2fv(s->loc, 1, (val)); memcpy(s->cache, (val), 8); } } while (0)
     U4(box, c_box, box);
     U4(texmat, c_texmat, uv);
-    U4(place, c_place, place);
-    U4(fog, c_fog, fog);
+    if (!plain) { U4(place, c_place, place); U4(fog, c_fog, fog); }
     U4(by, c_by, scale);
     U4(add, c_add, add);
-    U2(look, c_look, look);
+    if (plain) {
+        const float how[4] = {look[0], look[1], fogs && !alpha_colour};
+        U4(look, c_place, how);   /* (c_place: flat has no place) */
+    } else U2(look, c_look, look);
     U4(fog_colour, c_fog_colour, fog_colour);
     if (!s->opaque) {
         if (!s->valid || s->c_test != test[0]) { glUniform1f(s->test, test[0]); s->c_test = test[0]; }
@@ -1009,14 +1114,16 @@ static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], c
     }
     static const float as_they_are[22] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
     const float *object = k->flags & F_STATIC ? k->object : as_they_are;
-    glUniform4fv(s->object, 4, object);
-    const float *tint = posed ? posed->tint : object + 16;
-    U4(tint, c_tint, tint);
-    U2(shift, c_shift, object + 20);
+    if (!plain) {
+        glUniform4fv(s->object, 4, object);
+        const float *tint = posed ? posed->tint : object + 16;
+        U4(tint, c_tint, tint);
+        U2(shift, c_shift, object + 20);
+    }
 #undef U4
 #undef U2
     s->valid = 1;
-    set_cull(!(k->flags & F_TWO_SIDED));
+    set_cull(!plain && !(k->flags & F_TWO_SIDED));
     bind_ebo(raw_index[ring_now]);
 #define FROM(vertex, field) sizeof(vertex), (const void *)(base * sizeof(vertex) + offsetof(vertex, field))
     if (posed) {
@@ -1577,7 +1684,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
     if (box[3] >= (c->scissor[2] >= 640 ? 448 : s->h)) box[3] = 1e5f;
     if (!ring[ring_now]) room(0);
     if (flags & F_STATIC && !raw_ready) { counts.no_room++; return; }
-    const int gpu = raw_ready && indices && flags & F_MESH;   /* its vertices and its scissor are the GPU's from here on */
+    const int gpu = raw_ready && indices && (flat_on || flags & F_MESH);   /* its vertices and its scissor are the GPU's from here on */
     const uint64_t gathering = gl_timers && !gpu ? now_us() : 0;
     const DhdrVertex *verts = cut;
     uint32_t index_first = ring_index_at, triangles = 0, count = gpu ? 0 : gather(p, c, indices, box, &triangles, &verts);
@@ -1795,6 +1902,7 @@ int dhdr_native_picture_indexed(DhdrNative *n, const DhdrPicture *p, const uint3
     const char *pattern = getenv("DHD_VITA_PATTERN");
     for (uint32_t i = 0; i < p->command_count && !(pattern && *pattern == '2'); i++) {
         const DhdrCommand *c = &p->commands[i];
+        vita_drawing_at = 1 + i;
         if (c->kind == DHDR_CMD_DRAW) draw(p, c, indices, index_count);
         else if (c->kind == DHDR_CMD_ALPHA_UPLOAD) counts.alpha++;
         else copy(c);
@@ -1864,7 +1972,9 @@ void dhdr_surface_present(DhdrSurface *s)
 {
     (void)s;
     uint64_t t = now_us();
+    vita_drawing_at = 0x20000;
     vglSwapBuffers(GL_FALSE);
+    vita_drawing_at = 0;
     static unsigned swaps;
     if (++swaps == 8) test_read();
     look();
@@ -1881,6 +1991,7 @@ int dhdr_native_present(DhdrNative *n, DhdrSurface *s, const DhdrPresentRect *r)
     uint64_t began = now_us();
     start();
     if (n->display == -1) return 0;
+    vita_drawing_at = 0x10000;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     bound_target = bound_depth = -2;
     gl_state_reset();

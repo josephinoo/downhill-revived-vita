@@ -14,6 +14,8 @@ typedef struct {
 static MeshPose *mesh_poses;
 static MeshPose *mesh_posed;   /* the pose of the pass that ran last, for its batches; NULL when the VU ran it */
 static uint32_t mesh_posed_skin;
+static unsigned mesh_reach;    /* A model of more vertices than a pool holds comes in parts, and the last part's strips use what the parts
+                                  before left behind it: the entries lit alike since the first part (POSE_NONE only), 0 when the VU ran a pass */
 GsMeshSkin *vita_skins;        /* gl_render.c reads them */
 static MeshPose *block_pose;   /* mesh_blocks.inc: the pose when already known */
 
@@ -109,6 +111,16 @@ static void mesh_pose_take(MeshPose *e, const ps2_q128 *m)
         memcpy(s->bones, still, sizeof still);
     }
     s->rows = e->bones ? 4 * e->bones : 4;
+    static GsMeshSkin before;
+    const int alike = !memcmp(before.light, s->light, sizeof s->light) && !memcmp(before.lamp, s->lamp, sizeof s->lamp) &&
+                      !memcmp(before.tint, s->tint, sizeof s->tint) && !memcmp(before.base, s->base, sizeof s->base) &&
+                      !memcmp(before.shine, s->shine, sizeof s->shine);
+    if (e->kind) mesh_reach = 0;
+    else if (!alike || mesh_reach < e->entries) mesh_reach = e->entries;
+    if (!alike) {
+        memcpy(before.light, s->light, sizeof s->light); memcpy(before.lamp, s->lamp, sizeof s->lamp); memcpy(before.tint, s->tint, sizeof s->tint);
+        memcpy(before.base, s->base, sizeof s->base); memcpy(before.shine, s->shine, sizeof s->shine);
+    }
     mesh_posed = e;
     vita_static_counts[4]++;
 }

@@ -590,6 +590,7 @@ static void native_import_page(Native *n, Gs *g, int surface, unsigned page)
     NativeCommand *c = native_command(n);
     c->target = (int16_t)surface; c->x = x; c->y = y; c->w = (int)w; c->h = (int)h;
     c->kind = NATIVE_IMPORT;
+    gs_settle_page(g, page);
     c->pixels = malloc(w * h * 4);
     if (!c->pixels) native_oom("import");
     for (unsigned j = 0; j < h; j++)
@@ -689,9 +690,23 @@ static uint64_t native_page_hash(Native *n, const Gs *g, unsigned page)
 {
     if (!n->page_hash_valid[page] || n->page_hashed[page] != g->page_writes[page]) {
         const uint64_t *words = (const uint64_t *)((const uint8_t *)g->vram + page * 8192);
-        uint64_t h = page;
-        for (unsigned i = 0; i < 1024; i += 4)
+        uint64_t h = 0;   /* the content's alone, and the page after: known_uploads.inc keeps it with the page */
+#ifdef GS_KNOWN_UPLOADS
+        GsPage *const kept = gs_page_at[page];
+        if (kept) words = (const uint64_t *)kept->words;
+        if (kept && kept->hashed) h = kept->hash;
+        else
+#endif
+        for (unsigned i = 0; i < 1024; i += 4) {
+#ifdef __arm__
+            __builtin_prefetch(words + i + 24);
+#endif
             h = native_mix(h, words[i] ^ words[i + 1] * 3 ^ words[i + 2] * 5 ^ words[i + 3] * 7);
+        }
+#ifdef GS_KNOWN_UPLOADS
+        if (kept) { kept->hash = h; kept->hashed = 1; }
+#endif
+        h = native_mix(h, page);
         n->page_hash[page] = h; n->page_hashed[page] = g->page_writes[page]; n->page_hash_valid[page] = 1;
     }
     return n->page_hash[page];
@@ -869,6 +884,9 @@ static NativeTexture *native_decode(Native *n, Gs *g, unsigned ctxt, uint64_t te
     if (!victim) return NULL;
     native_texture_drop(n, victim);
     unsigned psm = (unsigned)(tex0 >> 20) & 63;
+    uint32_t read[16] = {0};
+    gs_mark_pages(read, psm, (unsigned)tex0 & 0x3FFF, (unsigned)(tex0 >> 14) & 63 ? (unsigned)(tex0 >> 14) & 63 : 1, 0, 0, w - 1, h - 1);
+    gs_settle_pages(g, read);
     int indexed = psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H || psm == GS_PSMT4HL || psm == GS_PSMT4HH;
     /* The text engine's font, made sharp for high resolutions (dhd.ini font, finding 058), or with
        other button icons: over a pack's replacement of it when there is one (finding 200), so its
@@ -2063,6 +2081,8 @@ static void native_fetch_pages(Gs *g, const uint32_t staged[16], uint32_t *image
         return;
     }
     for (unsigned page = 0; page < 512; page++)
+        if (staged[page / 32] & (1u << (page & 31))) gs_settle_page(g, page);
+    for (unsigned page = 0; page < 512; page++)
         if (staged[page / 32] & (1u << (page & 31)))
             memcpy((uint8_t *)image + page * 8192, (const uint8_t *)g->vram + page * 8192, 8192);
     for (unsigned i = 0; i < n->zread_pending_count; i++) {
@@ -2188,6 +2208,7 @@ static void native_colour_read(Gs *g)
         for (unsigned x = 0; x < got[0]; x++) {
             uint32_t v = pixels[y * got[0] + x];
             uint32_t at = gs_pixel_address(psm, sbp, sbw, (x0 + x) & 2047, (y0 + y) & 2047);
+            gs_settle_page(g, at / (8192 * 8) & 511);
             uint32_t *word = &g->vram[(at / 32) & (GS_VRAM_SIZE / 4 - 1)];
             if (psm == GS_PSMCT32) *word = v;
             else if (psm == GS_PSMCT24) *word = (*word & 0xFF000000u) | (v & 0xFFFFFFu);

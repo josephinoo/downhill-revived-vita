@@ -123,6 +123,9 @@ void gs_image_rect(const uint32_t *vram, unsigned psm, unsigned bp, unsigned bw,
 
 uint32_t gs_read_pixel(const Gs *g, unsigned psm, unsigned bp, unsigned bw, unsigned x, unsigned y)
 {
+#ifdef GS_KNOWN_UPLOADS
+    if (gs_waiting_pages) gs_settle_page((Gs *)g, gs_pixel_address(psm, bp, bw, x, y) / (8192 * 8));
+#endif
     return gs_image_pixel(g->vram, psm, bp, bw, x, y);
 }
 
@@ -138,6 +141,7 @@ static inline __attribute__((always_inline)) void write_pixel(Gs *g, unsigned ps
         g->write_high(g, a, value, mask);
     g->host_dirty[page / 32] |= bit;
     g->page_writes[page & 511]++;
+    gs_settle_page(g, page);
     uint32_t *word = &g->vram[a >> 5];
     *word = (*word & ~(mask << (a & 31))) | ((value & mask) << (a & 31));
     g->pixels_written++;
@@ -179,6 +183,7 @@ static void write_ct32(Gs *g, unsigned bp, unsigned bw, unsigned x0, unsigned y0
         unsigned page = (bp / 32 + (py / 32) * bw + px / 64) & 511, bit = 1u << (page & 31);
         if (!(g->host_dirty[page / 32] & bit) && g->sync_range)
             g->sync_range(g, page * 8192, 8192);
+        gs_settle_page(g, page);
         g->host_dirty[page / 32] |= bit;
         g->page_writes[page] += n;
         g->pixels_written += n;
@@ -192,12 +197,21 @@ static void write_ct32(Gs *g, unsigned bp, unsigned bw, unsigned x0, unsigned y0
             1280, 1281, 1284, 1285, 1288, 1289, 1292, 1293,  1344, 1345, 1348, 1349, 1352, 1353, 1356, 1357
         };
         unsigned c = px & 63, rem = n;
+#ifdef __arm__
+        /* two rows share their lines: the first asks for the next two's, which are in no cache (GS memory is twice the Vita's) */
+        const uint32_t *const after = !(r & 1) && r < 30 && n >= 16
+            ? &g->vram[page * 2048 + (((r + 2) & 8) << 4 | ((r + 2) & 16) << 5 | ((r + 2) & 6) << 3)] : NULL;
+#endif
         while (rem && (c & 7)) {
             uint32_t v; memcpy(&v, data, 4);
             row[ct32_col[c++]] = v; data += 4; rem--;
         }
         while (rem >= 8) {
             uint32_t *dst = row + ct32_block[c >> 3];
+#ifdef __arm__
+            __builtin_prefetch(data + 192);
+            if (after) { __builtin_prefetch(after + ct32_block[c >> 3], 1); __builtin_prefetch(after + ct32_block[c >> 3] + 8, 1); }
+#endif
 #ifdef __ARM_NEON
             uint8x16_t p0 = vld1q_u8(data), p1 = vld1q_u8(data + 16);
             vst1_u8((uint8_t *)(dst + 0), vget_low_u8(p0));
@@ -220,6 +234,10 @@ static void write_ct32(Gs *g, unsigned bp, unsigned bw, unsigned x0, unsigned y0
         if ((x += n) == x_end) x = x0, y++;
     }
 }
+
+#ifdef GS_KNOWN_UPLOADS
+#include "known_uploads.inc"
+#endif
 
 void gs_write_pixels(Gs *g, unsigned psm, unsigned bp, unsigned bw, unsigned x0, unsigned y0, unsigned width,
                      unsigned first, unsigned count, const uint8_t *data)

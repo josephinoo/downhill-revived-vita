@@ -78,9 +78,9 @@ typedef struct {
    and its test flags. "on" (or 1, true, yes, all) is every loop; "off" (0, false, no, empty) none;
    otherwise the loops by address or group (prelit, lit, shadow, all), comma separated, then a
    flag: ":skip" or ":shadow" forces a mode. */
-#define GS_MESH_LOOP_NAMES "0170", "1708", "08B0", "0798", "18B0", "1110", "13A0", "1510", "3140", "0AA0", "0C30", "2DE8"
+#define GS_MESH_LOOP_NAMES "0170", "1708", "08B0", "0798", "18B0", "1110", "13A0", "1510", "3140", "0AA0", "0C30", "2DE8", "28E0"
 enum {
-    GS_MESH_LOOPS = 12,
+    GS_MESH_LOOPS = 13,
     GS_MESH_PRELIT = 0x1F, GS_MESH_LIT = 0x6E0, GS_MESH_SHADOW_LOOPS = 0x100, GS_MESH_ALL = (1 << GS_MESH_LOOPS) - 1,
     GS_MESH_FORCE_SKIP = 1 << 16, GS_MESH_FORCE_SHADOW = 1 << 17
 };

@@ -121,6 +121,22 @@ void gs_write_pixel(Gs *g, unsigned psm, unsigned bp, unsigned bw, unsigned x, u
 /* count whole pixels of a host-to-local transfer from pixel first on (memory.c). */
 void gs_write_pixels(Gs *g, unsigned psm, unsigned bp, unsigned bw, unsigned x0, unsigned y0, unsigned width,
                      unsigned first, unsigned count, const uint8_t *data);
+#if defined(__vita__) || defined(GS_KNOWN_TEST)
+#define GS_KNOWN_UPLOADS 1
+/* known_uploads.inc: a page of GS memory whose words are still elsewhere, and what puts them there before a read of vram. */
+typedef struct { uint32_t words[2048]; uint64_t hash; uint32_t hashed; } GsPage;
+extern GsPage *gs_page_at[512];
+extern unsigned gs_waiting_pages;
+int gs_known_upload(Gs *g, unsigned bp, unsigned bw, unsigned x, unsigned y, unsigned w, unsigned h, const uint8_t *data);
+void gs_settle_now(Gs *g, unsigned page);
+static inline void gs_settle_page(Gs *g, unsigned page) { if (gs_waiting_pages && gs_page_at[page & 511]) gs_settle_now(g, page & 511); }
+void gs_settle_pages(Gs *g, const uint32_t pages[16]);
+void gs_settle_all(Gs *g);
+#else
+static inline void gs_settle_page(Gs *g, unsigned page) { (void)g; (void)page; }
+static inline void gs_settle_pages(Gs *g, const uint32_t pages[16]) { (void)g; (void)pages; }
+static inline void gs_settle_all(Gs *g) { (void)g; }
+#endif
 uint32_t gs_color(uint32_t value, unsigned psm, uint64_t texa);
 uint32_t gs_palette(const Gs *g, uint64_t tex0, unsigned index);
 void gs_write(Gs *g, unsigned reg, uint64_t value);

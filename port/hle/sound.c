@@ -1379,13 +1379,11 @@ static void sound_wait(void)
     host_sound_wait();
     while (sound_dead) { void *p = sound_dead; sound_dead = *(void **)p; free(p); }
 }
-int sound_busy(void) { return host_sound_busy(); }
 void sound_tick(void)
 {
     static int alone = -1;
-    static unsigned ticks, fill;
-    if (++ticks % 8 == 0) fill = streams_loading;   /* 8 ticks play some 15 KB */
-    if (fill && (ticks % 8 >= 4 || !host_sound_busy())) { fill = 0; sound_wait(); streams_fill(); }
+    static unsigned ticks;
+    if (++ticks % 8 == 0 && streams_loading) { sound_wait(); streams_fill(); }   /* 8 ticks play some 15 KB */
     if (alone < 0 && snd_debug_started)
         alone = snd_report_path || snd_gain || snd_voice_trace || snd_wav || getenv("DHD_STATE_TRACE") || getenv("DHD_BENCH");
     if (!alone && !host_service_movie_playing() &&
@@ -1396,7 +1394,6 @@ void sound_tick(void)
 }
 #else
 static void sound_wait(void) {}
-int sound_busy(void) { return 0; }
 void sound_tick(void) { sound_tick_now(); }
 #endif
 

@@ -85,6 +85,11 @@ static void wake(_Atomic uint32_t *flag, SDL_Semaphore *event)
 {
     uint32_t sleepers = relaxed(flag);
     if (!sleepers || (sleepers & SIGNALLED) || (atomic_fetch_or(flag, SIGNALLED) & SIGNALLED)) return;
+#ifdef GRAPHICS_QUEUE_TEST
+    static _Atomic unsigned signals;   /* test_split_graphics.py: every so many signals one is lost */
+    const char *lose = getenv("DHD_TEST_LOSE_SIGNAL");
+    if (lose && atomic_fetch_add(&signals, 1) % (unsigned)atoi(lose) == 0) return;
+#endif
     SDL_SignalSemaphore(event);
 }
 
@@ -101,9 +106,10 @@ static void flush_sent(void)
 
 #include "graphics_timeline.h"
 
+enum { CONSUMER_NAP = 8 };   /* ms a worker sleeps before it looks at its queue again, signalled or not */
+
 /* Spin briefly before sleeping until *p moves away from at. *flag announces the sleep;
-   the atomic increment and reread pair with the other side's publish-then-read. timeout: ms,
-   -1 for none. */
+   the atomic increment and reread pair with the other side's publish-then-read. timeout: ms. */
 static void idle_wait(_Atomic uint32_t *p, uint32_t at, _Atomic uint32_t *flag, SDL_Semaphore *event, Sint32 timeout,
                       unsigned *budget)
 {
@@ -173,7 +179,13 @@ static void idle_wait(_Atomic uint32_t *p, uint32_t at, _Atomic uint32_t *flag, 
         int64_t park_start = tl_begin();
 #endif
         bool woken = SDL_WaitSemaphoreTimeout(event, timeout);
-        if (woken) atomic_fetch_and(flag, ~SIGNALLED);  /* before the caller looks at *p again */
+        /* Before the caller looks at *p again. After a timeout too: a signal the system lost would keep every later
+           one from being sent, and both queues asleep for good (a console did that in a race, finding 299). */
+        atomic_fetch_and(flag, ~SIGNALLED);
+        if (budget && !woken && position(p) != at) {
+            static _Atomic unsigned lost;
+            if (atomic_fetch_add(&lost, 1) < 20) fprintf(stderr, "graphics: a queue's wakeup was lost\n");
+        }
 #if !defined(GRAPHICS_QUEUE_TEST) || defined(GS_QUEUE_TEST)
         tl_add(TL_EE_PARK + 2 * tl_role, park_start);
 #endif
@@ -307,7 +319,7 @@ static int SDLCALL consume(void *unused)
         if (at == position(&written)) {
             if (position(&stopping)) return 0;
             int64_t idle = tl_begin();
-            idle_wait(&written, at, &sleeping, available, -1, &idle_budget);
+            idle_wait(&written, at, &sleeping, available, CONSUMER_NAP, &idle_budget);
             tl_add(TL_VU_IDLE, idle);
             continue;
         }
@@ -426,6 +438,7 @@ static void copy_words(uint32_t *to, const uint32_t *from, uint32_t count)
 {
     for (; count >= 16; count -= 16, to += 16, from += 16) {
         __builtin_prefetch(from + 64); __builtin_prefetch(from + 72);   /* the A9 has lines of 32 bytes */
+        __builtin_prefetch(to + 32, 1); __builtin_prefetch(to + 40, 1);   /* half of this loop's time was its stores' wait (finding 299) */
         const uint32x4_t a = vld1q_u32(from), b = vld1q_u32(from + 4), c = vld1q_u32(from + 8), d = vld1q_u32(from + 12);
         vst1q_u32(to, a); vst1q_u32(to + 4, b); vst1q_u32(to + 8, c); vst1q_u32(to + 12, d);
     }

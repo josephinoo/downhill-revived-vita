@@ -204,6 +204,12 @@ static SDL_SpinLock slot_lock;
 static char discard_file;  /* the slot's FILE for a discarding handle */
 #define DISCARD ((FILE *)&discard_file)
 
+#ifdef __vita__
+/* host_vita.c: a file opened for reading only is read by position, its next piece ahead of the game */
+int64_t vita_file_read(FILE *f, uint64_t at, void *dst, size_t size);
+static struct { uint64_t at; int read_only; } file_read[FILE_SLOTS + 1];
+#endif
+
 static FILE *file_of(HostFile h) { return h > 0 && h <= FILE_SLOTS ? file_slot[h] : NULL; }
 
 /* The game's own files (the memory card's saves\cardN folders, mc.c) are named with Windows
@@ -241,7 +247,13 @@ HostFile host_file_open(const char *path, unsigned mode)
     SDL_LockSpinlock(&slot_lock);
     for (slot = 1; slot <= FILE_SLOTS && file_slot[slot]; slot++)
         ;
-    if (slot <= FILE_SLOTS) file_slot[slot] = f;
+    if (slot <= FILE_SLOTS) {
+        file_slot[slot] = f;
+#ifdef __vita__
+        file_read[slot].at = 0;
+        file_read[slot].read_only = f != DISCARD && !(mode & HOST_FILE_WRITE);
+#endif
+    }
     SDL_UnlockSpinlock(&slot_lock);
     if (slot > FILE_SLOTS) {
         if (f != DISCARD) fclose(f);
@@ -267,6 +279,13 @@ int64_t host_file_read(HostFile h, void *dst, size_t size)
     size_t n;
     if (!f) return -1;
     if (f == DISCARD) return 0;
+#ifdef __vita__
+    if (file_read[h].read_only) {
+        const int64_t got = vita_file_read(f, file_read[h].at, dst, size);
+        if (got > 0) file_read[h].at += (uint64_t)got;
+        return got;
+    }
+#endif
     static int profile = -1;
     if (profile < 0) profile = getenv("DHD_SPIKES") != NULL;
     double start = profile ? host_wall_seconds() : 0;
@@ -291,6 +310,9 @@ int host_file_flush(HostFile h)
 int host_file_seek(HostFile h, uint64_t offset)
 {
     FILE *f = file_of(h);
+#ifdef __vita__
+    if (f && file_read[h].read_only) { file_read[h].at = offset; return 0; }
+#endif
     return !f ? -1 : f == DISCARD ? 0 : host_fseek(f, (int64_t)offset, SEEK_SET);
 }
 

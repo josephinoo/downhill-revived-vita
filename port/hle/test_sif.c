@@ -9,8 +9,6 @@ extern int func_0025CDB8(Client *, uint32_t, int);
 extern int func_0025CF88(Client *, int, int, void *, int, void *, int, void (*)(uint32_t), uint32_t);
 static double now;
 static int calls, callbacks, waits, live_sema, signaled;
-static int mixing;
-int sound_busy(void) { return mixing; }
 static Client *callback_client;
 static int *callback_reply;
 int hle_verbose;
@@ -79,19 +77,6 @@ int main(void)
     assert(sif_poll() && calls == 34);
     for (int i = 0; i < 33; i++) assert(!busy(&clients[i]));
     assert(!sif_poll() && sif_next_event() > 1e50);
-    /* a sound command waits for the mixing without holding the game up, but not for ever */
-    Client snd = {{0}};
-    for (int late = 0; late < 2; late++) {
-        int before = calls;
-        mixing = 1;
-        assert(!func_0025CDB8(&snd, 0x00123456, 0));
-        assert(!func_0025CF88(&snd, 3, 1, &request, 4, &response, 4, 0, 0));
-        now += 0.002;
-        assert(!sif_poll() && busy(&snd) && calls == before && sif_next_event() > now && sif_next_event() < now + 0.001);
-        if (late) now += 0.030;
-        else { mixing = 0; now += 0.001; }
-        assert(sif_poll() && !busy(&snd) && calls == before + 1);
-    }
     puts("SIF deferred replies, busy packets, synchronous waits and queue limits passed");
     return 0;
 }

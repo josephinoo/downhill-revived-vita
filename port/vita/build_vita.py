@@ -7,6 +7,7 @@ Needs VITASDK, WABT_DIR, SIMDE_DIR, CLANG (LLVM's, 22) and ninja. The game's dis
 """
 import os
 import pathlib
+import struct
 import subprocess
 import sys
 
@@ -21,7 +22,8 @@ ScePower_stub SceIofilemgr_stub SceProcessmgr_stub SceKernelThreadMgr_stub SceRt
 SceNetCtl_stub ScePspnetAdhoc_stub SceVshBridge_stub SceLibKernel_stub""".split()
 
 
-# what the race spends its time in: clang, with the profile, as one (build_arm.py does the same with the core)
+# what the race spends its time in: clang, as one (build_arm.py does the same with the core). Without the profile, which
+# is Vita3K's: the renderer's console paths never run there, so it made them cold
 HOT_HOST = ("port/hle/vif.c", "port/hle/graphics_queue.c", "port/gs/gs.c", "port/gs/gpu_rust.c", "port/gs/memory.c",
             "port/vita/gl_render.c", "port/vita/vu0_native.c", "port/vita/vu1_native.c")
 
@@ -31,12 +33,21 @@ def own_picture(path):
     return own if own.is_file() else path
 
 
+def code_gap(elf):
+    """The bytes free between the code segment's end and the data segment."""
+    data = elf.read_bytes()
+    at, size, count = struct.unpack_from("<I", data, 28)[0], *struct.unpack_from("<HH", data, 42)
+    loads = [struct.unpack_from("<8I", data, at + i * size) for i in range(count)]
+    code, rest = [h for h in loads if h[0] == 1][:2]
+    return rest[2] - code[2] - code[5]
+
+
 def pack(tools):
     """game.elf -> game.vpk. ATTRIBUTE2=12: the extended memory budget, which the guest's memory needs."""
     for command in (["vita-elf-create", "game.elf", "game.velf"], ["vita-make-fself", "-c", "game.velf", "eboot.bin"],
                     ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "Downhill Revived", "param.sfo"],
                     ["vita-pack-vpk", "-s", "param.sfo", "-b", "eboot.bin",
-                     *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "mesh_opaque_f.gxp", "skin_v.gxp", "smooth_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
+                     *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "mesh_opaque_f.gxp", "skin_v.gxp", "flat_v.gxp", "flat_f.gxp", "smooth_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
                      # the LiveArea: made from port/res/icon.png; the console takes only 8-bit indexed PNGs
                      *(a for s in sorted((ROOT / "port/vita/sce_sys").rglob("*.*")) if s.suffix in (".png", ".xml")
                        for a in ("-a", f"{own_picture(s)}={s.relative_to(ROOT / 'port/vita').as_posix()}")), "game.vpk"]):
@@ -53,6 +64,9 @@ def main():
     arm = ROOT / "build/vita/arm"
     subprocess.run([sys.executable, str(ROOT / "port/vita/build_arm.py")], check=True)
     from build_arm import ARM, profile_flags
+    sys.path.insert(0, str(ROOT / "port/tools"))
+    import vu1c
+    vu1c.generate(ROOT / "build/wasm/vu1c.inc")   # beside vu0_aot.inc
     wabt = pathlib.Path(env["WABT_DIR"])
     runtime = wabt / "share/wabt/wasm2c"
     includes = [prepared, wabt / "include", runtime, *(ROOT / d for d in (
@@ -83,19 +97,19 @@ def main():
              "rule chunk", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out && $objcopy --weaken $out", "  depfile = $out.d", "  deps = gcc",
              f"rule merge", f"  command = {llvm}/llvm-link $in -o $out.bc && {llvm}/opt '-passes=lto<O2>' -mcpu=cortex-a9 -mattr=+neon $out.bc -o $out.bc && "
              f"$cc {' '.join(ARM)} -O2 -femulated-tls -Xclang -disable-llvm-passes -x ir -c $out.bc -o $out",
-             f"rule link", f"  command = $cc{link_extra} -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,--wrap=memcmp,--wrap=getenv,--wrap=setenv,--wrap=unsetenv,-Map=$out.map @$out.rsp -o $out",
+             f"rule link", f"  command = $cc{link_extra} -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,--wrap=sceGxmShaderPatcherCreateVertexProgram,--wrap=sceGxmShaderPatcherCreateFragmentProgram,--wrap=memcmp,--wrap=getenv,--wrap=setenv,--wrap=unsetenv,-Map=$out.map @$out.rsp -o $out",
              "  rspfile = $out.rsp", "  rspfile_content = $in $libs"]
     objects, hot = [], []
     for source, opt in sources:
         o = OUT / "obj" / ((str(source.relative_to(ROOT)) if source.is_relative_to(ROOT) else source.name).replace("/", "_") + ".o")
         merged = source.is_relative_to(ROOT) and str(source.relative_to(ROOT)) in HOT_HOST
         (hot if merged else objects).append(str(o))
-        lines += [f"build {o}: {'chunk' if source.parent.name == 'chunks' else 'cc'} {source}", f"  opt = {opt}"]
+        lines += [f"build {o}: {'chunk' if source.parent.name == 'chunks' else 'cc'} {source}{f' | {ROOT}/build/wasm/vu1c.inc' if source.name == 'vu1_native.c' else ''}", f"  opt = {opt}"]
         if merged or source.name == "vu0_interp.c":
             # vu1_aot.inc stays at -O1 in vu0_interp.c (compile time); vu0_native and vu1_native compile at -O2
             opt_level = "-O1 -DPS2_VU1_NATIVE_EXTERNAL" if source.name == "vu0_interp.c" else "-O2 -flto -emit-llvm"
             lines += [f"  cc = {env['CLANG']}", f"  opt = {opt_level} -fno-math-errno --target=armv7a-none-eabihf -fno-short-enums -femulated-tls -D__vita__ -include stdint.h "
-                      f"-isystem {env['VITASDK']}/arm-vita-eabi/include -idirafter {ROOT}/build/wasm " + " ".join(profile_flags())]   # vu0_aot.inc
+                      f"-isystem {env['VITASDK']}/arm-vita-eabi/include -idirafter {ROOT}/build/wasm " + " ".join(profile_flags() if pgo == "generate" else [])]   # vu0_aot.inc
     lines += [f"build {OUT}/hot.o: merge {' '.join(hot)}", f"  cc = {env['CLANG']}"]
     objects.append(f"{OUT}/hot.o")
     objects += (arm / "objects.txt").read_text().split()
@@ -111,6 +125,9 @@ def main():
     lines += [f"build {OUT}/game.elf: link {' '.join(objects)} | {order}", f"  libs = {libs}", f"  order = {order}"]
     (OUT / "build.ninja").write_text("\n".join(lines) + "\n")
     subprocess.run(["ninja", "-C", str(OUT), *sys.argv[1:]], check=True)
+    if code_gap(OUT / "game.elf") < 0x2000:   # vita-elf-create puts the module's tables there; which build has room is chance
+        order.write_text(order.read_text().replace(".text : {\n", ".text : {\n  . += 0x4000;\n", 1))
+        subprocess.run(["ninja", "-C", str(OUT), *sys.argv[1:]], check=True)
     pack(f"{env['VITASDK']}/bin/")
 
 

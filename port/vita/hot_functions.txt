@@ -748,3 +748,6 @@ w2c_core_func_0010C4C0
 w2c_core_func_001556D8
 w2c_core_ps2x_7dfda80b487fd2ef
 w2c_core_func_00174920
+block_look
+graphics_feed
+__wrap_memcmp

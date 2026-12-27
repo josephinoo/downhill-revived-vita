@@ -1,0 +1,17 @@
+/* What is no mesh (particles, the HUD, the rest in GS pixels): a DhdrVertex as the GS thread leaves it, x y z s and t q fog, its colour's bytes
+   over 255 (gl_render.c draw_mesh; what draw() works out on the CPU without it). look: the alpha as the colour, textured, fogged. */
+void main(float4 position, float3 texcoord, float4 color, uniform float4 wvp[4], uniform float4 box, uniform float4 texmat, uniform float4 by,
+          uniform float4 add, uniform float4 look,
+          float4 out vPosition : POSITION, float2 out vTexcoord : TEXCOORD0, float out vFog : TEXCOORD1,
+          float4 out vColor : TEXCOORD2, float out left : CLP0, float out top : CLP1, float out right : CLP2, float out bottom : CLP3)
+{
+    float q = texcoord.y;
+    float w = look.y > 0.5f && q > 1e-20f ? 1.f / q : 1.f;
+    float4 at = float4(position.xyz * w, w);
+    left = at.x - box.x * w; top = at.y - box.y * w;   /* the scissor */
+    right = box.z * w - at.x; bottom = box.w * w - at.y;
+    vPosition = float4(dot(wvp[0], at), dot(wvp[1], at), dot(wvp[2], at), dot(wvp[3], at));
+    vTexcoord = float2(position.w, texcoord.x) * (look.y > 0.5f ? 1.f / max(q, 1e-30f) : 0.f) * texmat.xy + texmat.zw;
+    vFog = look.z > 0.5f ? texcoord.z : 1.f;
+    vColor = float4(look.x > 0.5f ? color.aaa : color.rgb, color.a) * by + add;
+}

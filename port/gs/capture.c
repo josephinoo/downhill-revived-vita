@@ -68,6 +68,7 @@ static void initial_state(Gs *g)
     u64(g->vertex.x | (uint64_t)g->vertex.y << 16 | (uint64_t)g->vertex.z << 32);
     u64(0); /* obsolete register */
     u32(0); u32(0); /* no partial host transfer at the capture boundary */
+    gs_settle_all((Gs *)g);
     bytes(g->vram, GS_VRAM_SIZE);
     for (unsigned i = 0; i < 4; i++) {
         if (i < 3) {

@@ -86,6 +86,8 @@ static void load_clut(Gs *g, uint64_t tex)
             g->sync_range(g, gs_pixel_address(cpsm, cbp, field(cl, 0, 63),
                           field(cl, 6, 63) * 16 + i, field(cl, 12, 1023)) / 8, 4);
     }
+    if (csm) gs_settle_all(g);
+    else for (unsigned at = 0; at <= 1023; at += 1023) gs_settle_page(g, (cbp * 256 + at) / 8192 & 511);
     start = (csa & ((cpsm & 2) ? 31 : 15)) * 16;
     if (!csm) {
         /* The same source words into the same entries as the last load, with no other load
@@ -195,6 +197,9 @@ static void image_data(Gs *g, const uint8_t *data, unsigned bytes)
         unsigned pixels = bits == 24 ? bytes / 3 : bytes * 8 / bits;
         if (pixels > total - g->transfer_count) pixels = total - g->transfer_count;
         if (bits == 4) pixels &= ~1u;
+#ifdef GS_KNOWN_UPLOADS
+        if (psm != GS_PSMCT32 || pixels != total || !gs_known_upload(g, bp, bw, field(pos, 32, 2047), field(pos, 48, 2047), width, height, data))
+#endif
         gs_write_pixels(g, psm, bp, bw, field(pos, 32, 2047), field(pos, 48, 2047), width, g->transfer_count, pixels,
                         data);
         g->transfer_count += pixels;
@@ -267,6 +272,7 @@ size_t gs_read_image(Gs *g, void *destination, size_t bytes)
     }
     if (g->read_image && !g->transfer_count && !g->transfer_have) g->read_image(g);
     Transfer t = {g->transfer_bits, g->transfer_count, g->transfer_have};
+    gs_settle_all(g);
     size_t written = pack_pixels(g->vram, blt, pos, size, &t, destination, bytes);
     g->transfer_bits = t.bits; g->transfer_count = t.count; g->transfer_have = t.have;
     trace_readback(blt, pos, size, destination, written);
@@ -319,6 +325,7 @@ size_t gs_defer_read_image(Gs *g, void *destination, size_t bytes)
     for (unsigned page = 0; page < 512; page++) {
         uint32_t bit = 1u << (page & 31);
         if (!(want[page / 32] & bit)) continue;
+        if (!(staged[page / 32] & bit)) gs_settle_page(g, page);
         if (!(staged[page / 32] & bit))
             memcpy((uint8_t *)deferred.image + page * 8192, (uint8_t *)g->vram + page * 8192, 8192);
         deferred.captured[page / 32] |= bit;
@@ -930,5 +937,6 @@ void host_service_gs_trace_pop(uint32_t address) {
 void host_service_gs_snapshot(uint32_t address, uint32_t bytes) {
     /* The prefix before native callbacks contains only fixed-width PS2 state. */
     if (bytes!=offsetof(Gs,sync)) abort();
+    gs_settle_all(&gs);
     memcpy(GUEST(address),&gs,bytes);
 }

@@ -114,7 +114,7 @@ static int SDLCALL gs_consume(void *unused)
             if (gs_position(&gs_stopping))
                 return 0;
             int64_t idle = tl_begin();
-            idle_wait(&gs_written, at, &gs_sleeping, gs_available, -1, &idle_budget);
+            idle_wait(&gs_written, at, &gs_sleeping, gs_available, CONSUMER_NAP, &idle_budget);
             tl_add(TL_GS_IDLE, idle);
             continue;
         }

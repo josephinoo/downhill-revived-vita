@@ -15,6 +15,7 @@ def main():
         for adaptive in ('0', '1'):
             env = {'DHD_GS_WORKER': '1', 'DHD_FIFO_ADAPTIVE': adaptive}
             testprog.run(exe, env=env, timeout=60)
+            testprog.run(exe, env=env | {'DHD_TEST_LOSE_SIGNAL': '50'}, timeout=60)  # a lost wakeup only delays (finding 299)
             if name == 'queue':
                 testprog.run(exe, 'negative', env=env, expect=1, timeout=60, quiet=True)  # full-state control
 

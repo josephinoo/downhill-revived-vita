@@ -329,6 +329,10 @@ static void block_ran(const Vif *v)
     for (unsigned q = base; q < base + 1 + 3 * n; q++) if (block_record.fields[q & 1023] != 15) block_record.ok = 0;
     if (!pose) for (unsigned k = 0; k < n; k++)
         if ((block_record.fields[(181 + (m[base + 1 + 3 * k].w[3] & 0xFFFF)) & 1023] & 7) != 7) block_record.ok = 0;
+    if (pose) for (unsigned k = 0; k < n; k++) {   /* entries of a part before (mesh_reach): this block's too, or not kept */
+        const unsigned at = m[base + 1 + 3 * k].w[3] & 0xFFFF;
+        if (at >= pose->entries && ((block_record.fields[(181 + at) & 1023] & 7) != 7 || (block_record.fields[(373 + at) & 1023] & 7) != 7)) block_record.ok = 0;
+    }
     if ((m[base].w[3] & 0x7FFF) + 151 >= BLOCK_LOW) block_record.ok = 0;
     r->base = (uint16_t)base; r->batch = e;
     memcpy(r->header, m[base].w, 16);

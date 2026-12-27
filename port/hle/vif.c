@@ -390,8 +390,10 @@ static void kick_trace(unsigned pc, unsigned clip, unsigned qword)
 
 /* Optional local snapshots for interpreter regression work; contains game data,
    so the output directory must stay outside version control. */
+unsigned vita_direct_words;   /* textures, mostly: gl_render.c's log */
 static void direct_gif(const uint32_t *words, unsigned count)
 {
+    vita_direct_words += count;
     if (!vu_profile_enabled()) { graphics_gif_feed(2, words, count); return; }
     double start = host_wall_seconds();
     graphics_gif_feed(2, words, count);
@@ -556,6 +558,104 @@ __attribute__((noinline)) static void vu1_diag_init(void)
 }
 #endif
 
+#ifdef __vita__
+/* What the VU1 programs that nothing replaces cost, by address: gl_render.c's log. */
+struct { uint32_t key, runs, us; } vita_vu_programs[64];
+static void vita_vu_ran(uint32_t addr, int mscnt, uint32_t loop, uint32_t us)
+{
+    const uint32_t key = 1u << 31 | (uint32_t)mesh_overlay_b() << 17 | (uint32_t)mscnt << 16 | (addr & 0xFFFF) | (uint32_t)(mesh_overlay_b() && mscnt ? loop & 0x7FF : 0) << 18;
+    unsigned i = (key * 0x9E3779B1u) >> 26;
+    for (unsigned k = 0; k < 64 && vita_vu_programs[i].key && vita_vu_programs[i].key != key; k++) i = (i + 1) & 63;
+    vita_vu_programs[i].key = key; vita_vu_programs[i].runs++; vita_vu_programs[i].us += us;
+}
+#endif
+#ifdef __vita__
+/* The programs no mesh item replaces, compiled straight to ARM (../vita/vu1c.h). DHD_VU1C=0: the translated blocks as before;
+   DHD_VU1C_CHECK=1: both, the blocks' result kept, and what differs said. */
+int vita_vu1c_run(int b, unsigned addr, ps2_cpu *c, unsigned top, unsigned itop, ps2_vu_kick_fn kick, void *opaque);
+static uint32_t vu1c_kicked[2][64], vu1c_kicks[2];
+static const ps2_q128 *vu1c_memory;
+static void vu1c_note(unsigned which, unsigned qword)
+{
+    uint32_t h = 2166136261u ^ qword;
+    for (unsigned i = 0; i < 4096; i++) h = (h ^ ((const uint32_t *)vu1c_memory)[i]) * 16777619u;
+    if (vu1c_kicks[which] < 64) vu1c_kicked[which][vu1c_kicks[which]] = h;
+    vu1c_kicks[which]++;
+}
+static int vu1c_kick(void *opaque, unsigned qword) { vu1c_note(1, qword); return 0; }
+static int vu1c_kick_real(void *opaque, unsigned qword) { vu1c_note(0, qword); return kick(opaque, qword); }
+static int vu1c_checked(const Vif *v, int b, uint32_t addr)
+{
+    static ps2_cpu mine, before;
+    static ps2_q128 memory[1024] __attribute__((aligned(16))), memory_before[1024];
+    static struct { uint32_t addr, runs, bad; } seen[64];
+    const uint32_t vi13 = vu1.vi[13];
+    memcpy(&mine, &vu1, sizeof mine); memcpy(memory, vu1.vu0_mem, sizeof memory);
+    before = mine; memcpy(memory_before, memory, sizeof memory);
+    mine.vu0_mem = (void *)memory;
+    vu1c_kicks[0] = vu1c_kicks[1] = 0;
+    vu1c_memory = memory;
+    const int ran = vita_vu1c_run(b, addr, &mine, v->top, v->itop, vu1c_kick, NULL);
+    vu1c_memory = (const ps2_q128 *)vu1.vu0_mem;
+    const int failed = ps2_vu1_run(&vu1, addr, v->top, v->itop, vu1c_kick_real, NULL);
+    unsigned k = 0;
+    addr |= (uint32_t)b << 16;
+    if (addr == 0x11040 || addr == 0x11CB0) addr |= vi13 << 20;
+    while (k < 63 && seen[k].runs && seen[k].addr != addr) k++;
+    seen[k].addr = addr; seen[k].runs++;
+    if (ran) {
+        unsigned vf = 0, vi = 0, mem = 0, at = 0;
+        for (unsigned r = 1; r < 32; r++) vf |= (memcmp(&mine.vf[r], &vu1.vf[r], 16) != 0) << r;
+        for (unsigned r = 1; r < 16; r++) vi |= (mine.vi[r] != vu1.vi[r]) << r;
+        for (unsigned q = 0; q < 1024; q++) if (memcmp(&memory[q], &((ps2_q128 *)vu1.vu0_mem)[q], 16) && !mem++) at = q;
+        const int kicks = vu1c_kicks[0] != vu1c_kicks[1] || memcmp(vu1c_kicked[0], vu1c_kicked[1], 4 * (vu1c_kicks[0] < 64 ? vu1c_kicks[0] : 64));
+        const int rest = memcmp(mine.vacc, vu1.vacc, 16) || memcmp(&mine.q, &vu1.q, 4) || memcmp(&mine.p, &vu1.p, 4) || mine.r != vu1.r ||
+                         memcmp(&mine.i, &vu1.i, 4) || mine.vu0_ctrl[10] != vu1.vu0_ctrl[10] || mine.vu0_ctrl[2] != vu1.vu0_ctrl[2];
+        if ((vf | vi | mem) || kicks || rest) {
+            if (seen[k].bad < 4)
+                for (unsigned r = 1; r < 32; r++) if (vf >> r & 1)
+                    hle_log("vu1c %04X vf%u: %08X %08X %08X %08X, wanted %08X %08X %08X %08X\n", addr, r, mine.vf[r].w[0], mine.vf[r].w[1], mine.vf[r].w[2], mine.vf[r].w[3],
+                            vu1.vf[r].w[0], vu1.vf[r].w[1], vu1.vf[r].w[2], vu1.vf[r].w[3]);
+            if (seen[k].bad < 4)
+                for (unsigned q = 0; q < 1024; q++) {
+                    const uint32_t *x = memory[q].w, *y = ((ps2_q128 *)vu1.vu0_mem)[q].w;
+                    if (memcmp(x, y, 16)) hle_log("vu1c %04X memory %u: %08X %08X %08X %08X, wanted %08X %08X %08X %08X\n", addr, q, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]);
+                }
+            if (seen[k].bad == 0 && getenv("DHD_VU1C_SAVE")) {   /* the first one's input, as DHD_VU_CAPTURE writes them */
+                char path[128];
+                snprintf(path, sizeof path, "%s/vu1-%s-bad%X.bin", getenv("DHD_VU1C_SAVE"), b ? "549024FA" : "5A797B54", addr);
+                FILE *f = fopen(path, "wb");
+                const unsigned header[4] = {addr & 0xFFFF, v->top, v->itop, sizeof before};
+                if (f) { fwrite(header, 16, 1, f); fwrite(&before, sizeof before, 1, f); fwrite(vu1.vu0_code, 0x4000, 1, f); fwrite(memory_before, 0x4000, 1, f); fclose(f); }
+            }
+            if (seen[k].bad++ < 4)
+                hle_log("vu1c %04X differs: vf %08X vi %04X memory %u from %u, kicks %u/%u %d, rest %d, end %X/%X\n", addr, vf, vi, mem, at,
+                        vu1c_kicks[0], vu1c_kicks[1], kicks, rest, mine.vu0_ctrl[10], vu1.vu0_ctrl[10]);
+        }
+    }
+    if (!(seen[k].runs & (seen[k].runs - 1))) hle_log("vu1c check %04X: %s, %u runs, %u differ\n", addr, ran ? "compiled" : "not compiled", seen[k].runs, seen[k].bad);
+    return failed;
+}
+static int vu1c_overlay_a(void)
+{
+    static uint64_t version;
+    static int is;
+    if (version != ps2_vu1_code_version || !version) { version = ps2_vu1_code_version; is = !memcmp(micro(1), GUEST(PS2_RAM_BASE + 0x265C10), 32); }
+    return is;
+}
+static int vita_vu1_run(const Vif *v, uint32_t addr)
+{
+    static int on = -1, check;
+    if (on < 0) { const char *s = getenv("DHD_VU1C"); on = !s || atoi(s); check = getenv("DHD_VU1C_CHECK") != NULL; }
+    const int b = mesh_overlay_b();
+    if (on && (b || vu1c_overlay_a())) {
+        if (check) return vu1c_checked(v, b, addr);
+        const int ran = vita_vu1c_run(b, addr, &vu1, v->top, v->itop, kick, NULL);
+        if (ran) return ran < 0;
+    }
+    return ps2_vu1_run(&vu1, addr, v->top, v->itop, kick, NULL);
+}
+#endif
 static void run_micro(Vif *v, uint32_t addr)
 {
 #if !defined(_WIN64) && !defined(__x86_64__) && !defined(__aarch64__) && !defined(__arm__)
@@ -631,7 +731,15 @@ static void run_micro(Vif *v, uint32_t addr)
         if (is_mscnt) blocks_settle();   /* a batch that left it owed (block_apart) and runs after all */
 #endif
         if (mesh.state == MESH_ON && !mesh_batch) mesh_emulated(addr, is_mscnt);
+#ifdef __vita__
+        extern uint32_t vita_now(void);
+        const uint32_t ran_from = vita_now(), loop = vu1.vi[13];
+        const int failed = vita_vu1_run(v, addr);
+        vita_vu_ran(is_mscnt ? v->tpc * 8u : addr, is_mscnt, loop, vita_now() - ran_from);
+        if (failed) {
+#else
         if (ps2_vu1_run(&vu1, addr, v->top, v->itop, kick, NULL)) {
+#endif
             hle_log("vif1: microprogram at 0x%X failed\n", addr);
             if (vu1_diag_capture_failure) save_suspect("DHD_VU_CAPTURE_FAILURE", "failed");
         }

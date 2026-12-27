@@ -7,6 +7,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdio_ext.h>
 #include <stdlib.h>
@@ -275,7 +276,8 @@ int vita_idle(uint64_t us[4])
     return 1;
 }
 
-/* The sound's ticks (port/hle/sound.c), on the core the renderer mostly waits on, or the fourth. */
+/* The sound's ticks (port/hle/sound.c), on the core the renderer mostly waits on, or the fourth; before the GS and the
+   renderer there (0xF0), whom the game does not wait for in the middle of a picture. */
 static SceUID sound_asked = -1, sound_done = -1;
 static void (*sound_run)(void);
 static int sound_pending;   /* the game thread's alone: asked for and not waited for */
@@ -302,17 +304,12 @@ int vita_sound_start(void (*run)(void))
         sound_run = run;
         sound_asked = sceKernelCreateSema("sound asked", 0, 0, 1 << 20, NULL);
         sound_done = sceKernelCreateSema("sound done", 0, 0, 1 << 20, NULL);
-        SceUID thread = sceKernelCreateThread("sound", sound_thread, 0x10000100, 256 * 1024, 0, 0, NULL);
+        SceUID thread = sceKernelCreateThread("sound", sound_thread, 0x100000F0, 256 * 1024, 0, 0, NULL);
         fprintf(stderr, "vita: thread sound %s\n", thread >= 0 && sceKernelStartThread(thread, 0, NULL) >= 0 ? "started" : "did not start");
     }
     sound_pending++;
     sceKernelSignalSema(sound_asked, 1);
     return 1;
-}
-int host_sound_busy(void)
-{
-    if (sound_pending && sceKernelPollSema(sound_done, sound_pending) >= 0) sound_pending = 0;
-    return sound_pending != 0;
 }
 void host_sound_wait(void)
 {
@@ -321,6 +318,146 @@ void host_sound_wait(void)
     sceKernelWaitSema(sound_done, sound_pending, NULL);
     __atomic_add_fetch(&vita_sound_waited_us, (uint32_t)(sceKernelGetProcessTimeWide() - from), __ATOMIC_RELAXED);
     sound_pending = 0;
+}
+
+/* ---- files read by position; a song's next piece ahead ----
+   A song comes 32 KB at a time while it plays (sound.c STREAM_CHUNK), and each piece stopped the game's thread for the
+   card. After one, a thread of its own reads the piece that follows it. */
+enum { AHEAD_BYTES = 32 << 10, AHEAD_SLOTS = 4 };
+enum { AHEAD_FREE, AHEAD_WANTED, AHEAD_READING, AHEAD_READY };
+static struct { _Atomic int state; SceUID file; uint64_t at; int64_t got; uint8_t *bytes; } ahead[AHEAD_SLOTS];
+static SceUID ahead_asked = -1;
+uint32_t vita_reads, vita_reads_ahead, vita_reads_wrong, vita_read_us;   /* 32 KB pieces asked for, ready, not the file's (DHD_VITA_READ_CHECK=1), the wait */
+
+static int64_t read_at(SceUID file, uint64_t at, uint8_t *to, size_t size)
+{
+    size_t done = 0;
+    while (done < size) {
+        const int n = sceIoPread(file, to + done, size - done, (SceOff)(at + done));
+        if (n < 0) return -1;
+        if (!n) break;
+        done += (size_t)n;
+    }
+    return (int64_t)done;
+}
+static int ahead_thread(SceSize size, void *unused)
+{
+    (void)size; (void)unused;
+    const int id = sceKernelGetThreadId();
+    if (sceKernelChangeThreadCpuAffinityMask(id, CORE_THIRD | CORE_FOURTH) < 0) sceKernelChangeThreadCpuAffinityMask(id, CORE_THIRD);
+    for (;;) {
+        SceUInt wait = 100 * 1000;   /* a lost signal only delays */
+        sceKernelWaitSema(ahead_asked, 1, &wait);
+        for (int i = 0; i < AHEAD_SLOTS; i++) {
+            int wanted = AHEAD_WANTED;
+            if (!atomic_compare_exchange_strong(&ahead[i].state, &wanted, AHEAD_READING)) continue;
+            ahead[i].got = read_at(ahead[i].file, ahead[i].at, ahead[i].bytes, AHEAD_BYTES);
+            atomic_store(&ahead[i].state, AHEAD_READY);
+        }
+    }
+    return 0;
+}
+static void ahead_start(void)
+{
+    ahead_asked = sceKernelCreateSema("ahead", 0, 0, 1 << 20, NULL);
+    for (int i = 0; i < AHEAD_SLOTS; i++) if (!(ahead[i].bytes = malloc(AHEAD_BYTES))) return;
+    SceUID thread = sceKernelCreateThread("ahead", ahead_thread, 0x10000100, 16 * 1024, 0, 0, NULL);
+    if (thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0) ahead[0].bytes = NULL;
+}
+/* The disc's reads are the game thread's alone; a second reader at the same time goes to the card itself. */
+int64_t vita_file_read(FILE *f, uint64_t at, void *dst, size_t size)
+{
+    Descriptor *d = __vita_fd_grab(fileno(f));
+    if (!d) return -1;
+    const SceUID file = d->file;
+    __vita_fd_drop(d);
+    static atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (size != AHEAD_BYTES || atomic_flag_test_and_set(&busy)) return read_at(file, at, dst, size);
+    if (ahead_asked < 0) ahead_start();
+    const uint64_t from = sceKernelGetProcessTimeWide();
+    int64_t got = -2;
+    int use = -1, next = -1;
+    for (int i = 0; i < AHEAD_SLOTS; i++) {
+        if (atomic_load(&ahead[i].state) == AHEAD_FREE || ahead[i].file != file) continue;
+        if (ahead[i].at == at) use = i;
+        if (ahead[i].at == at + size) next = i;
+    }
+    if (use >= 0) {
+        int wanted = AHEAD_WANTED;
+        if (!atomic_compare_exchange_strong(&ahead[use].state, &wanted, AHEAD_FREE)) {   /* else its thread had not begun */
+            if (atomic_load(&ahead[use].state) == AHEAD_READY) vita_reads_ahead++;
+            while (atomic_load(&ahead[use].state) != AHEAD_READY) sceKernelDelayThread(300);
+            if ((got = ahead[use].got) >= 0) memcpy(dst, ahead[use].bytes, (size_t)got);
+            atomic_store(&ahead[use].state, AHEAD_FREE);
+            static uint8_t *check;
+            static int checks = -1;
+            if (checks < 0) checks = getenv("DHD_VITA_READ_CHECK") && (check = malloc(AHEAD_BYTES));
+            if (checks && got >= 0 && (read_at(file, at, check, size) != got || memcmp(check, dst, (size_t)got))) vita_reads_wrong++;
+        }
+    }
+    if (got < 0) got = read_at(file, at, dst, size);
+    vita_reads++;
+    vita_read_us += (uint32_t)(sceKernelGetProcessTimeWide() - from);
+    if (got == AHEAD_BYTES && next < 0 && ahead[0].bytes) {
+        static unsigned turn;
+        for (int k = 0; k < AHEAD_SLOTS && next < 0; k++) {   /* a free one, else one read in vain */
+            const int i = turn++ % AHEAD_SLOTS;
+            if (atomic_load(&ahead[i].state) == AHEAD_FREE) next = i;
+        }
+        for (int k = 0; k < AHEAD_SLOTS && next < 0; k++) {
+            const int i = turn++ % AHEAD_SLOTS;
+            if (atomic_load(&ahead[i].state) == AHEAD_READY) next = i;
+        }
+        if (next >= 0) {
+            ahead[next].file = file; ahead[next].at = at + size;
+            atomic_store(&ahead[next].state, AHEAD_WANTED);
+            sceKernelSignalSema(ahead_asked, 1);
+        }
+    }
+    atomic_flag_clear(&busy);
+    return got;
+}
+
+/* When no picture comes for six seconds, what each thread does goes to exit.log, straight to the card: running (its
+   CPU time moves) or waiting, and for what. A console that has stopped altogether writes nothing. */
+unsigned vita_pictures_shown;   /* gl_render.c */
+extern volatile unsigned vita_drawing_at;
+static int stall_thread(SceSize size, void *unused)
+{
+    (void)size; (void)unused;
+    static const char *const names[5] = {"game", "vu", "gs", "native", "sound"};
+    unsigned last = 0, still = 0;
+    uint64_t ran[5] = {0};
+    for (;;) {
+        sceKernelDelayThread(1000 * 1000);
+        const unsigned now = __atomic_load_n(&vita_pictures_shown, __ATOMIC_RELAXED);
+        still = now && now == last ? still + 1 : 0;
+        last = now;
+        if (still < 5 || still > 7) continue;
+        char line[640];
+        int n = snprintf(line, sizeof line, "vita stall: %u s without a picture after %u, drawing at %x:", still, now, vita_drawing_at);
+        for (int i = 0; i < 5; i++) {
+            const SceUID id = __atomic_load_n(&watched_threads[i], __ATOMIC_RELAXED);
+            SceKernelThreadInfo t = {.size = sizeof t};
+            if (id < 0 || sceKernelGetThreadInfo(id, &t) < 0) continue;
+            n += snprintf(line + n, sizeof line - n, " %s ran %u ms, status %x wait %x on %x;", names[i], (unsigned)((t.runClocks - ran[i]) / 1000),
+                          (unsigned)t.status, (unsigned)t.waitType, (unsigned)t.waitId);
+            ran[i] = t.runClocks;
+        }
+        SceKernelSemaInfo asked = {.size = sizeof asked}, done = {.size = sizeof done};
+        if (sound_asked >= 0 && sceKernelGetSemaInfo(sound_asked, &asked) >= 0 && sceKernelGetSemaInfo(sound_done, &done) >= 0)
+            n += snprintf(line + n, sizeof line - n, " sound: asked %x %d, done %x %d, pending %d", (unsigned)sound_asked, asked.currentCount,
+                          (unsigned)sound_done, done.currentCount, sound_pending);
+        line[n++] = '\n';
+        SceUID f = sceIoOpen(DATA "/exit.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+        if (f >= 0) { sceIoWrite(f, line, n); sceIoClose(f); }
+    }
+    return 0;
+}
+__attribute__((constructor)) static void stall_watch(void)
+{
+    SceUID thread = sceKernelCreateThread("stall", stall_thread, 64, 16 * 1024, 0, 0, NULL);
+    if (thread >= 0) sceKernelStartThread(thread, 0, NULL);
 }
 
 /* The most a retail console gives a game; an overclock plugin's own setting wins over it. */
@@ -336,3 +473,5 @@ void vita_clocks(int out[4])
     out[0] = scePowerGetArmClockFrequency(); out[1] = scePowerGetBusClockFrequency();
     out[2] = scePowerGetGpuClockFrequency(); out[3] = scePowerGetGpuXbarClockFrequency();
 }
+
+uint32_t vita_now(void) { return sceKernelGetProcessTimeLow(); }   /* us */

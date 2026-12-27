@@ -95,7 +95,7 @@ static const char *const mesh_why_names[MESH_WHYS] = {"no EOP", "count", "tag", 
    2DE8's; st: UV, UV + vf19 from vertex 1, UV + vf19, the environment map, 2DE8's projection. */
 enum { MESH_COLOUR_SCALED, MESH_COLOUR_RAW, MESH_COLOUR_LIT_D5, MESH_COLOUR_LIT, MESH_COLOUR_HIGHLIGHT,
        MESH_COLOUR_CONSTANT, MESH_COLOUR_LIGHT_ALPHA };
-enum { MESH_ST_UV, MESH_ST_OFFSET_AFTER_FIRST, MESH_ST_OFFSET, MESH_ST_ENVIRONMENT, MESH_ST_PROJECTED };
+enum { MESH_ST_UV, MESH_ST_OFFSET_AFTER_FIRST, MESH_ST_OFFSET, MESH_ST_ENVIRONMENT, MESH_ST_PROJECTED, MESH_ST_TREES };
 typedef struct {
     const char *name;
     uint16_t vi13;
@@ -116,6 +116,7 @@ static const MeshProgram mesh_programs[] = {
     {"0AA0", 0x154, 1, MESH_COLOUR_RAW, MESH_ST_ENVIRONMENT, 0, 0},
     {"0C30", 0x186, 0, MESH_COLOUR_SCALED, MESH_ST_ENVIRONMENT, 0, 1},
     {"2DE8", 0x5BD, 1, MESH_COLOUR_LIGHT_ALPHA, MESH_ST_PROJECTED, 0, 1, 0, 0x2E98},
+    {"28E0", 0x51C, 0, MESH_COLOUR_SCALED, MESH_ST_TREES, 0, 1},   /* mesh_build_trees */
 };
 enum { MESH_PROGRAMS = sizeof mesh_programs / sizeof *mesh_programs };
 _Static_assert(MESH_PROGRAMS == GS_MESH_LOOPS, "mesh_programs: one bit each in the setting, in GS_MESH_LOOP_NAMES' order");
@@ -725,6 +726,72 @@ static int mesh_header(MeshInput *in, const MeshProgram *prog, GsMeshHeader *h)
     return 1;
 }
 
+/* 28E0 (VI13 51C), the trees and bushes that always face the camera (finding 299). Four strip vertices come from
+   two points of the object, 12 qwords a quad: at 0 and 6 the point (x y z, w its half width), at 1 the one colour, at
+   2 and 8 (s t s' t'). Each point gives a left and a right vertex, 277 w q pixels beside it, which is 277 w in clip
+   space. The quad's first two vertices always have the ADC; its other two get it too when any of the four is off the
+   guard band or below the near bound: such a quad is not drawn, and nothing goes to the clipper. */
+static int mesh_build_trees(MeshInput *in, GsMeshHeader *h)
+{
+    const ps2_q128 *m = in->memory;
+    const unsigned n = m[in->base].w[0] & 0x7FFF;
+    const float *scale = in->vf[31].f, bound = h->clip[3] < 0 ? -h->clip[3] : h->clip[3];
+    GsMeshVertex *out = (GsMeshVertex *)(h + 1);
+    uint16_t list[GS_MESH_MAX_VERTICES / 4 * 6];
+    unsigned total = 0, triangles = 0;
+    float wide;
+    memcpy(&wide, (const uint8_t *)micro(1) + 0x2938, 4);   /* its LOI: 277, less when the picture is wider than 4:3 */
+    if (n & 3) return mesh_fail(in, MESH_WHY_COUNT);
+    for (unsigned k = 0; k < n; k += 4) {
+        const ps2_q128 *r = &m[in->base + 1 + 3 * k];
+        float cp[2][4], half[2];
+        int keep = 1;
+        for (unsigned e = 0; e < 2; e++) {
+            const float *p = r[6 * e].f;
+            mesh_transform(cp[e], &in->vf[1], p);
+            half[e] = p[3] * wide;
+            const float *c = cp[e], b = bound * c[3], x = c[0] + h->clip[0] * c[3], y = c[1] + h->clip[1] * c[3];
+            keep &= c[3] > 0 && c[3] + h->clip[2] >= -bound && x - half[e] >= -b && x - half[e] <= b &&
+                    x + half[e] >= -b && x + half[e] <= b && y >= -b && y <= b;
+        }
+        for (unsigned i = 0; i < 4; i++) in->join[k + i] = i < 2 || !keep;
+        if (!mesh.check) {
+            if (!keep) continue;
+            /* wholly beside the picture (mesh_positions_neon's bounds) */
+            const float right[2] = {(2048 + 328) * cp[0][3], (2048 + 328) * cp[1][3]}, left[2] = {(2048 - 328) * cp[0][3], (2048 - 328) * cp[1][3]};
+            if ((cp[0][0] - half[0] > right[0] && cp[0][0] + half[0] > right[0] && cp[1][0] - half[1] > right[1] && cp[1][0] + half[1] > right[1]) ||
+                (cp[0][0] - half[0] < left[0] && cp[0][0] + half[0] < left[0] && cp[1][0] - half[1] < left[1] && cp[1][0] + half[1] < left[1]) ||
+                (cp[0][1] > (2048 + 120) * cp[0][3] && cp[1][1] > (2048 + 120) * cp[1][3]) ||
+                (cp[0][1] < (2048 - 120) * cp[0][3] && cp[1][1] < (2048 - 120) * cp[1][3])) continue;
+        }
+        uint32_t rgba = 0;
+        for (unsigned i = 0; i < 4; i++) {
+            const float f = (float)r[1].sw[i] * scale[i];
+            if (!(f > -1.0f)) return mesh_fail(in, MESH_WHY_COLOUR);
+            rgba |= (uint32_t)(int)(f > 255 ? 255.0f : f) << (i * 8);
+        }
+        for (unsigned i = 0; i < 4; i++) {
+            const unsigned e = i >> 1, right = i & 1;
+            const int32_t *st = r[6 * e + 2].sw;
+            GsMeshVertex *o = &out[total + i];
+            o->x = right ? cp[e][0] + half[e] : cp[e][0] - half[e];
+            o->y = cp[e][1]; o->z = cp[e][2]; o->w = cp[e][3];
+            o->u = (float)st[right * 2] * (1.0f / 4096.0f); o->v = (float)st[right * 2 + 1] * (1.0f / 4096.0f); o->uz = 1.0f;
+            o->rgba = rgba;
+        }
+        if (keep) {
+            static const uint8_t corner[6] = {0, 1, 2, 1, 2, 3};
+            for (unsigned i = 0; i < 6; i++) list[triangles++] = (uint16_t)(total + corner[i]);
+        }
+        total += 4;
+    }
+    memcpy(out + total, list, triangles * sizeof *list);
+    h->vertices = total; h->indices = triangles;
+    in->words = (unsigned)((sizeof *h + total * sizeof *out + triangles * 2 + 3) / 4);
+    in->count->batches++; in->count->vertices += n; in->count->triangles += triangles / 3; in->count->joins += n / 2;
+    return 1;
+}
+
 /* The batch at VI2 as a mesh item in in->packet; 0 (and nothing built) for a form the
    translation does not know, which then runs on the VU. */
 static int mesh_build(MeshInput *in)
@@ -737,6 +804,7 @@ static int mesh_build(MeshInput *in)
     const unsigned n = hdr[0] & 0x7FFF;
     GsMeshHeader *h = (GsMeshHeader *)in->packet;
     if (!mesh_header(in, prog, h)) return 0;
+    if (prog->st == MESH_ST_TREES) return mesh_build_trees(in, h);
     const float *v19 = in->vf[19].f;
     const float *scale = in->vf[31].f;   /* MESH_COLOUR_SCALED: the colour scale (the setup's data 5) */
     const float uv[2] = {v19[0], v19[1]};
@@ -1092,6 +1160,7 @@ static int mesh_program_index(uint32_t vi13)
     case 0x154: return 9;
     case 0x186: return 10;
     case 0x5BD: return 11;
+    case 0x51C: return 12;
     default: return -1;
     }
 }
@@ -1133,6 +1202,8 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
     mesh.check_base = at; mesh.check_parity = vu1.vu0_mem[at].w[3] & 0x8000 ? 1.0f : -1.0f;
 #ifdef __vita__
     if (mesh_static_send(addr)) return *packet = NULL, 1;
+    vita_built[0]++; vita_built[1] += mesh.strip;
+    if (mesh_programs[mesh.object].colour == MESH_COLOUR_LIT_D5 || mesh_programs[mesh.object].colour == MESH_COLOUR_LIT) vita_built[2] += mesh.strip;
 #endif
     MeshInput in = {.vf = vu1.vf, .memory = vu1.vu0_mem, .base = at, .object = mesh.object, .packet = mesh.packet,
                     .stored = mesh.words_stored, .join = mesh.join, .count = &mesh.count[mesh.object]};

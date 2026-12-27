@@ -17,6 +17,9 @@ port/patches.py's PATCHES (same entry kinds, same checks).
   func_0022E9A0); off, it adds none. The heat haze's two 64 x 64 textures (VU1 program 0x29C0,
   packets made once by func_00237918) are drawn only for those emitters: off, the program's MSCAL
   and MSCNT words are VIF NOPs.
+- Particle density: fewer are born, so each still lives and fades as in retail. Both generic
+  emitters' rates are scaled (func_0022AA28's in patches_fps.py, which edits that line), and the
+  sprays' most sprites a puff (D_0029DCBC, 40), which the asm func_0023F138 reads too.
 """
 
 FX = 'extern int port_fx_shadows(void), port_fx_lens_flare(void), port_fx_particles(void);\n'
@@ -47,6 +50,10 @@ def add(PATCHES):
           '    Entry *entry = &D_0067DF90[obj->x2814];\n    int n;\n\n'
           '    port_fx_haze(port_fx_particles());\n'
           '    if (!port_fx_particles()) return p;\n'))
+    more('00228BE8.c',
+         ('text', 'int D_0029DB68 = 70;', 'extern float port_fx_density(void);\nextern int D_0029DCBC;\nint D_0029DB68 = 70;'),
+         ('text', 'obj->x2768 += obj->x272C * pt.f[3];',
+          'D_0029DCBC = (int)(40 * port_fx_density()) & ~3;\n        obj->x2768 += obj->x272C * pt.f[3];'))
     # The program runs in two parts: MSCAL 0x29C0 into the first target, then MSCNT (continue at
     # the address it stopped at) into the second. Both words become NOPs together: an MSCNT alone
     # would continue the program before it.
