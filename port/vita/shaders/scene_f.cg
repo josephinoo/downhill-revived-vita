@@ -1,5 +1,5 @@
 /* Texture times colour (texEnv 0), the texture alone (4) or its green as the alpha (8), the alpha test and per-vertex fog. alphaOp: 0 GEQUAL,
-   1 GREATER, 2 NOTEQUAL, 3 EQUAL, 4 LEQUAL, 5 LESS, 6 NEVER, 7 ALWAYS (vitaGL's numbers). */
+   1 GREATER, 2 NOTEQUAL, 3 EQUAL, 4 LEQUAL, 5 LESS, 6 NEVER, 7 ALWAYS. */
 float4 main(float2 vTexcoord : TEXCOORD0, float vFog : TEXCOORD1, float4 vColor : TEXCOORD2, uniform sampler2D tex,
             uniform float alphaCut, uniform float alphaOp, uniform float texEnv, uniform float4 fogColor)
 {

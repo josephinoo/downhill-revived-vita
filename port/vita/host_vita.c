@@ -17,7 +17,7 @@
 #include "host_os.h"
 
 #define DATA "ux0:data/downhill"
-int _newlib_heap_size_user = 160 * 1024 * 1024;   /* vitaGL takes what is left of the memory (gl_render.c start) */
+int _newlib_heap_size_user = 160 * 1024 * 1024;   /* the renderer takes what is left of the memory (gxm.inc gxm_start) */
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 /* newlib's descriptor (its vitadescriptor.h): the system's file comes first. */
@@ -216,15 +216,6 @@ void host_heartbeat_start(void (*beat)(void))
 void host_os_system(char *out, unsigned size) { snprintf(out, size, "PS Vita, Cortex-A9 (armv7)"); }
 FILE *host_os_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 
-/* vitaGL names its shader cache folder from 12 uninitialised bytes, and Vita3K's answer has no end: a
-   folder of garbage, or the emulator's end. build_vita.py links the call through here. */
-int __real_sceAppMgrAppParamGetString(int pid, int param, char *out, int size);
-__attribute__((used)) int __wrap_sceAppMgrAppParamGetString(int pid, int param, char *out, int size)
-{
-    if (param == 12) memset(out, 0, 12);
-    return __real_sceAppMgrAppParamGetString(pid, param, out, size);
-}
-
 #include "profile.inc"
 
 /* The game and the VU thread, the two longest, have a core each to themselves; the GS thread and the sound share the
@@ -281,7 +272,7 @@ int vita_idle(uint64_t us[4])
 static SceUID sound_asked = -1, sound_done = -1;
 static void (*sound_run)(void);
 static int sound_pending;   /* the game thread's alone: asked for and not waited for */
-uint32_t vita_sound_us, vita_sound_waited_us;   /* us the sound's ticks took, and the game waited for them, ever; for gl_render.c's timing */
+uint32_t vita_sound_us, vita_sound_waited_us;   /* us the sound's ticks took, and the game waited for them, ever; for gxm_render.c's timing */
 static int sound_thread(SceSize size, void *unused)
 {
     const int id = sceKernelGetThreadId();
@@ -420,7 +411,7 @@ int64_t vita_file_read(FILE *f, uint64_t at, void *dst, size_t size)
 
 /* When no picture comes for six seconds, what each thread does goes to exit.log, straight to the card: running (its
    CPU time moves) or waiting, and for what. A console that has stopped altogether writes nothing. */
-unsigned vita_pictures_shown;   /* gl_render.c */
+unsigned vita_pictures_shown;   /* gxm_render.c */
 extern volatile unsigned vita_drawing_at;
 static int stall_thread(SceSize size, void *unused)
 {

@@ -1,6 +1,6 @@
 /* A posed or lit object's vertices (GsMeshSkinVertex): the pool as the game sends it, one to three bones a vertex and
    the light, as overlay B's programs 0000, 0010, 0020 and 0040 leave them, and the colours the loops 1110, 13A0 and
-   1510 make of that (gl_render.c draw_mesh, a GsMeshSkin's numbers). The rest is mesh_v.cg's. */
+   1510 make of that (gxm_render.c draw_mesh, a GsMeshSkin's numbers). The rest is mesh_v.cg's. */
 void main(float3 position, float4 bone, float2 weight, float3 normal, float3 texcoord, float4 color,
           uniform float4 wvp[4], uniform float4 box, uniform float4 texmat, uniform float4 place, uniform float4 fog,
           uniform float4 by, uniform float4 add, uniform float2 look, uniform float4 object[4], uniform float2 shift,

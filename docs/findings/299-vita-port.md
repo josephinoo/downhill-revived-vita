@@ -72,7 +72,9 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 
 - 30 FPS locked cap (owner's choice, 2026-12-05): a frame costs 33.3 ms; 60 was rejected with the
   budget numbers, per the "warn once, then proceed" rule.
-- Render path (owner, 2026-12-24, replacing 2026-12-05's native sceGxm): **vitaGL** behind the
+- Render path (owner, 2026-12-28): **sceGxm itself, no vitaGL** (below, "The renderer without vitaGL"). What
+  this list says of vitaGL before that date is history.
+- Render path from 2026-12-24 to 2026-12-28 (replacing 2026-12-05's native sceGxm): **vitaGL** behind the
   `dhd_render.h` C ABI. wgpu has no Vita backend, so this is a second implementation of that ABI, the
   Vita's only one. The owner wants a picture first and speed after.
 - Tests run in Vita3K; its speed says nothing about the console's. Its Vulkan renderer draws
@@ -713,6 +715,37 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   82 to 126 ms. L and R are L2 and R2, the rear panel's quarters L1, R1, L3 and R3; OPTIONS > CONTROLS and How to Play open a guide drawn by
   `port/vita/guide/draw.py`. In menus the game keeps one press a pad (`00220640.c`), so a finger resting on the panel would silence every
   button: the panel counts only while riding, and a finger for 2 s at most. Seen in Vita3K; the panel itself is not confirmed on the console.
+- The renderer without vitaGL (28 December 2026, the owner's order). `gl_render.c` is now `gxm_render.c` (the picture), `gxm.inc` (sceGxm's start,
+  scenes, fences, draws, the screen) and `gpu_memory.inc` (memory). vitaGL's source was read for the order of its start; no code of it was taken.
+  - Memory: all of CDRAM, the contiguous memory and the main memory but 32 MiB are taken once, as three pools; a block is found through
+    lists by size, in a time that does not grow with their number, and the system is not asked again in a race. What the GPU may still
+    read is given back when its scene is drawn: each scene writes its number (a notification) when it ends. `test_gpu_memory.c`.
+  - Textures go straight from the palette and bytes to the GPU's memory at their first draw, without a copy between. When memory is full, those not
+    drawn for longest leave it and come back at their next draw (`textures_evict`).
+  - Draws: only what changed is set, uniforms included, and a draw that goes on where the last one stopped joins it. With the console's way of the
+    vertices, forced in Vita3K, that joins 13 to 35 of 230 to 510 draws a picture (5 to 8 %): the GS thread already groups most.
+  - Shaders: the packaged GXPs, and one fragment program a blend and mask, made once (`blended`). Nothing compiles on the console.
+  - A Z surface has one buffer, not one for each colour surface drawn with it plus one a colour surface. The picture's buffers wait for the GPU before
+    they are written again, which vitaGL's way never checked.
+  - Gone: the way that worked out vertices on the CPU (`gather` and the rest, `DHD_VITA_FLAT=0`), `DHD_VITA_GL_TIMERS`, five of the linker's `--wrap`s,
+    and the vitaGL test programs `smoke.c` and `viewer.c` with `build_app.sh`.
+  - Checked in Vita3K against 0.1.1: the race pictures at 3,420 and 2,260 differ only as two runs of one version do, the state trace has 4,201 fields the
+    same, and with 60 MiB in place of 231 some 2,100 textures went out and came back with the same picture. Its first run on the console is below. The log's new line is `vita gxm:`.
+- Sharper textures from near (28 December 2026, the owner's order: HD, 30 fps, and not at the CPU's cost). `mesh_hd_f.cg` is all of it: for
+  the scene's opaque, filtered meshes the GPU makes the texture's edges steeper without passing the texels around, and gives a repeated texture
+  (ground, rock, snow) a finer grain out of itself. No texture is changed, sent or kept for it; the CPU sets one uniform more. It reads the
+  texture 5 times a pixel, not once: the cost is the GPU's.
+  - `hd_for_load` puts the plain shader back for 10 s, then twice as long each time, when a picture takes over 35 ms and the GPU is still at the
+    one before it (`gpu_late`); a late CPU does not count. It acts after 16 slow pictures, so it shortens a dip and does not prevent it.
+    `DHD_VITA_HD`: 0 never, 1 always, 2 as said (the default).
+  - The scale without a `vita.txt` is 1.5 now (it was 1), what the console was measured at. 2 has 78 % more pixels and looked nearly the same in Vita3K.
+  - Seen in Vita3K: snow and rock clearer, the rider nearly the same.
+  - The first build on the console: menus 26 to 27 fps, the race mostly 30 with windows of 25 to 28, but objects missing in both (next line), so
+    these are not the figures of a whole picture. The shader read the texture 8 times then and was taken away three times, off for most of the race.
+- Objects missing on the console, not in Vita3K: `sceGxmDraw` said 805b0011 (uniform buffer not reserved). What
+  `sceGxmReserveVertexDefaultUniformBuffer` gives was kept from one draw to the next, which the console refuses. The uniforms have memory of
+  their own now (`uniforms` in `gxm.inc`), its address set before every draw, and the `vita gxm:` line counts the calls refused, which
+  Vita3K may not show. **The build with this has not run on the console yet.**
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result

@@ -15,7 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 OUT = ROOT / "build/vita/game"
 # port/tools/build_host64.py's host units, less those port/vita replaces (host_posix.c, guest_memory.c)
 UNITS = (ROOT / "port/vita/units.txt").read_text().split()
-LIBS = """SDL3 vitaGL vitashark SceShaccCgExt SceShaccCg_stub mathneon taihen_stub SceKernelDmacMgr_stub
+LIBS = """SDL3 vitashark SceShaccCgExt SceShaccCg_stub taihen_stub
 SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceMotion_stub SceAudio_stub SceAudioIn_stub
 SceCamera_stub SceHid_stub SceIme_stub SceCommonDialog_stub SceAppMgr_stub SceAppUtil_stub SceSysmodule_stub
 ScePower_stub SceIofilemgr_stub SceProcessmgr_stub SceKernelThreadMgr_stub SceRtc_stub SceNet_stub
@@ -25,7 +25,7 @@ SceNetCtl_stub ScePspnetAdhoc_stub SceVshBridge_stub SceLibKernel_stub""".split(
 # what the race spends its time in: clang, as one (build_arm.py does the same with the core). Without the profile, which
 # is Vita3K's: the renderer's console paths never run there, so it made them cold
 HOT_HOST = ("port/hle/vif.c", "port/hle/graphics_queue.c", "port/gs/gs.c", "port/gs/gpu_rust.c", "port/gs/memory.c",
-            "port/vita/gl_render.c", "port/vita/vu0_native.c", "port/vita/vu1_native.c")
+            "port/vita/gxm_render.c", "port/vita/vu0_native.c", "port/vita/vu1_native.c")
 
 def own_picture(path):
     """The builder's own LiveArea picture of the same name in build/vita/sce_sys (never committed), or ours."""
@@ -51,7 +51,7 @@ def pack(tools):
     for command in (["vita-elf-create", "game.elf", "game.velf"], ["vita-make-fself", "-c", "game.velf", "eboot.bin"],
                     ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "-s", f"APP_VER={shown}", "-s", f"VERSION={shown}", "Downhill Revived", "param.sfo"],
                     ["vita-pack-vpk", "-s", "param.sfo", "-b", "eboot.bin",
-                     *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "mesh_opaque_f.gxp", "skin_v.gxp", "flat_v.gxp", "flat_f.gxp", "smooth_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
+                     *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "mesh_opaque_f.gxp", "mesh_hd_f.gxp", "skin_v.gxp", "flat_v.gxp", "flat_f.gxp", "smooth_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
                      *(a for s in sorted((ROOT / "port/vita/guide/pages").glob("*.png")) for a in ("-a", f"{s}=guide/{s.name}")),
                      # the LiveArea: made from port/res/icon.png; the console takes only 8-bit indexed PNGs
                      *(a for s in sorted((ROOT / "port/vita/sce_sys").rglob("*.*")) if s.suffix in (".png", ".xml")
@@ -103,7 +103,7 @@ def main():
              "rule chunk", "  command = $cc -c $flags $opt -MMD -MF $out.d $in -o $out && $objcopy --weaken $out", "  depfile = $out.d", "  deps = gcc",
              f"rule merge", f"  command = {llvm}/llvm-link $in -o $out.bc && {llvm}/opt '-passes=lto<O2>' -mcpu=cortex-a9 -mattr=+neon $out.bc -o $out.bc && "
              f"$cc {' '.join(ARM)} -O2 -femulated-tls -Xclang -disable-llvm-passes -x ir -c $out.bc -o $out",
-             f"rule link", f"  command = $cc{link_extra} -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=sceAppMgrAppParamGetString,--wrap=_lseek_r,--wrap=_exit,--wrap=sceGxmBeginScene,--wrap=sceGxmShaderPatcherCreateVertexProgram,--wrap=sceGxmShaderPatcherCreateFragmentProgram,--wrap=memcmp,--wrap=vgl_memalign,--wrap=getenv,--wrap=setenv,--wrap=unsetenv,-Map=$out.map @$out.rsp -o $out",
+             f"rule link", f"  command = $cc{link_extra} -Wl,-q,--gc-sections,--section-ordering-file=$order,--wrap=_lseek_r,--wrap=_exit,--wrap=memcmp,--wrap=getenv,--wrap=setenv,--wrap=unsetenv,-Map=$out.map @$out.rsp -o $out",
              "  rspfile = $out.rsp", "  rspfile_content = $in $libs"]
     objects, hot = [], []
     for source, opt in sources:
@@ -126,7 +126,7 @@ def main():
     order = OUT / "order.ld"
     names = (ROOT / "port/vita/hot_functions.txt").read_text().split()
     order.write_text(".text : {\n" + "".join(
-        f"  *port_vita_gl_render.c.o(.text.draw)\n" if n == "draw" else f"  *(.text.{n} .text.hot.{n})\n" for n in names
+        f"  *port_vita_gxm_render.c.o(.text.draw)\n" if n == "draw" else f"  *(.text.{n} .text.hot.{n})\n" for n in names
     ) + "  *(.text.hot.*)\n}\n")
     lines += [f"build {OUT}/game.elf: link {' '.join(objects)} | {order}", f"  libs = {libs}", f"  order = {order}"]
     (OUT / "build.ninja").write_text("\n".join(lines) + "\n")

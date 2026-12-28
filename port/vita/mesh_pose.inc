@@ -16,7 +16,7 @@ static MeshPose *mesh_posed;   /* the pose of the pass that ran last, for its ba
 static uint32_t mesh_posed_skin;
 static unsigned mesh_reach;    /* A model of more vertices than a pool holds comes in parts, and the last part's strips use what the parts
                                   before left behind it: the entries lit alike since the first part (POSE_NONE only), 0 when the VU ran a pass */
-GsMeshSkin *vita_skins;        /* gl_render.c reads them */
+GsMeshSkin *vita_skins;        /* gxm_render.c reads them */
 static MeshPose *block_pose;   /* mesh_blocks.inc: the pose when already known */
 
 /* The pose of the pool in VU1's memory; NULL for one the shader does not have. */

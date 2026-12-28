@@ -1,5 +1,5 @@
 /* A mesh's vertices as the VU thread leaves them: clip-space x y z w, then u v and the Q factor, the colour's
-   bytes over 255 (gl_render.c draw_mesh; native.wgsl native_mesh_vertex is the reference). */
+   bytes over 255 (gxm_render.c draw_mesh; native.wgsl native_mesh_vertex is the reference). */
 void main(float4 position, float3 texcoord, float4 color, uniform float4 wvp[4], uniform float4 box, uniform float4 texmat,
           uniform float4 place, uniform float4 fog, uniform float4 by, uniform float4 add, uniform float2 look,
           uniform float4 object[4], uniform float4 tint, uniform float2 shift,

@@ -1,7 +1,7 @@
 """One turn of the Vita3K loop: install a VPK, run it, wait for its log's ready line, take a picture,
 close it (finding 299). Says nothing about speed: only a console's timing counts.
 
-    python port/vita/run_vita3k.py build/vita/smoke/smoke.vpk --log smoke.log --out build/vita/run
+    python port/vita/run_vita3k.py build/vita/game/game.vpk --log dhd.log --ready "vita time" --out build/vita/run
 
 macOS only (the window's picture is screencapture's). Closes only the emulator it started, and runs it
 on files of its own (DHD_DEVCACHES/vita3k: the installed firmware cloned, the settings copied), so
@@ -28,7 +28,7 @@ FS = HOME / 'fs'
 WINDOW = r'''import CoreGraphics
 import Foundation
 let pid = Int(CommandLine.arguments[1])!
-let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
+let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as! [[String: Any]]
 var best = (0.0, 0)
 for w in all where w["kCGWindowOwnerPID"] as? Int == pid {
     let name = w["kCGWindowName"] as? String ?? ""

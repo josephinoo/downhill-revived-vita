@@ -1,0 +1,22 @@
+/* mesh_opaque_f.cg for a texture seen from near, where the GPU's own filter only blurs it: its edges made steeper, little past the texels
+   around, and, where it repeats (ground, rock, snow: size.z), a finer grain out of itself, four times smaller. The grain is the
+   difference of two texels, so that the colour stays the same on the whole. Both fade where the texels are as small as the screen's
+   pixels, which would glitter. Five reads a pixel: with eight the console's GPU was late. size: the texture's in texels. */
+float4 main(float2 vTexcoord : TEXCOORD0, float vFog : TEXCOORD1, float4 vColor : TEXCOORD2, uniform sampler2D tex,
+            uniform float4 fogColor, uniform float3 size)
+{
+    float2 texel = 1.f / size.xy;
+    float2 across = fwidth(vTexcoord * size.xy);
+    float foot = max(across.x, across.y);                    /* texels a pixel */
+    half4 c = tex2D(tex, vTexcoord);
+    half3 a = tex2D(tex, vTexcoord + texel * float2(-0.75f, -0.45f)).rgb, b = tex2D(tex, vTexcoord + texel * float2(0.75f, 0.45f)).rgb;
+    half3 low = min(c.rgb, min(a, b)), high = max(c.rgb, max(a, b)), room = (high - low) * 0.15h;
+    half3 steep = clamp(c.rgb + (c.rgb * 2.h - a - b) * 1.5h, low - room, high + room);
+    c.rgb = lerp(c.rgb, steep, (half)saturate(2.f - 2.f * foot));
+    float2 fine = vTexcoord * 4.f + 0.37f;
+    half3 grain = tex2D(tex, fine).rgb - tex2D(tex, fine + texel * float2(1.7f, 1.1f)).rgb;
+    c.rgb *= 1.h + dot(grain, half3(0.6h, 1.2h, 0.2h)) * (half)(size.z * saturate(2.f - 6.f * foot));
+    float4 o = c * vColor;
+    o.rgb = lerp(fogColor.rgb, o.rgb, vFog);
+    return o;
+}

@@ -99,7 +99,7 @@ static void window_target(void *unused)
     target.kind = GS_WINDOW_METAL_LAYER;
     target.a = (uintptr_t)(metal_view ? SDL_Metal_GetLayer(metal_view) : NULL);
 #elif defined(__vita__)
-    target.a = 1;  /* the one screen: port/vita/gl_render.c has it */
+    target.a = 1;  /* the one screen: port/vita/gxm_render.c has it */
 #else  /* Linux and the BSDs: X11 or Wayland, whichever SDL's video driver is */
     if (!strcmp(SDL_GetCurrentVideoDriver(), "wayland")) {
         target.kind = GS_WINDOW_WAYLAND;

@@ -34,7 +34,7 @@ int vif_block_by_address;               /* the words are the game's own memory, 
 unsigned vita_block_counts[10];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys,
                                            words that came by address, blocks that changed under their address */
 #include "block_source.inc"
-unsigned vita_texture_words;   /* of textures sent by address: gl_render.c's log */
+unsigned vita_texture_words;   /* of textures sent by address: gxm_render.c's log */
 
 static inline void vif_state_save(VifState *s, const Vif *v)
 {

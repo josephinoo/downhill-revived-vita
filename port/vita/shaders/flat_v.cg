@@ -1,5 +1,5 @@
 /* What is no mesh (particles, the HUD, the rest in GS pixels): a DhdrVertex as the GS thread leaves it, x y z s and t q fog, its colour's bytes
-   over 255 (gl_render.c draw_mesh; what draw() works out on the CPU without it). look: the alpha as the colour, textured, fogged. */
+   over 255 (gxm_render.c draw_mesh; what draw() works out on the CPU without it). look: the alpha as the colour, textured, fogged. */
 void main(float4 position, float3 texcoord, float4 color, uniform float4 wvp[4], uniform float4 box, uniform float4 texmat, uniform float4 by,
           uniform float4 add, uniform float4 look,
           float4 out vPosition : POSITION, float2 out vTexcoord : TEXCOORD0, float out vFog : TEXCOORD1,

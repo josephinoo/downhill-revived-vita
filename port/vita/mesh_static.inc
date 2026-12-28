@@ -14,11 +14,11 @@ typedef struct {
 } MeshStatic;
 static MeshStatic *mesh_statics;
 
-unsigned vita_static_counts[7];            /* sent, kept, unseen, times emptied; poses sent, kept, given up: gl_render.c's log */
+unsigned vita_static_counts[7];            /* sent, kept, unseen, times emptied; poses sent, kept, given up: gxm_render.c's log */
 unsigned vita_built[3];                    /* batches the CPU builds, their vertices, those of the lit loops */
 
 #include "mesh_pose.inc"
-extern GsMeshVertex *vita_static_vertices;   /* gl_render.c, once it has them */
+extern GsMeshVertex *vita_static_vertices;   /* gxm_render.c, once it has them */
 uint16_t *vita_static_indices;
 
 static int block_owes_any(unsigned first, unsigned count);

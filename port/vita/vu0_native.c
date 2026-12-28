@@ -50,7 +50,7 @@ static void leave_out_tiny(ps2_cpu *cpu)
 
 /* Program 0x7B8 is the scene walk's alone too: the squared distance (vf6.x) by which an object's detail is chosen, and past
    its last one it is not drawn. Times this it is the game's own scale (D_0029DAA8, 1 in a race): 4 halves every distance.
-   gl_render.c's detail_for_load sets it. The true one stays in vf6.y, and in vf6.z the square of the
+   gxm_render.c's detail_for_load sets it. The true one stays in vf6.y, and in vf6.z the square of the
    radius (DHD_VITA_BIG pixels of the screen there) from which an object keeps its farthest detail instead of going. */
 float vita_detail = 1;
 static void nearer_detail(ps2_cpu *cpu)

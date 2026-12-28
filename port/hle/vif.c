@@ -390,7 +390,7 @@ static void kick_trace(unsigned pc, unsigned clip, unsigned qword)
 
 /* Optional local snapshots for interpreter regression work; contains game data,
    so the output directory must stay outside version control. */
-unsigned vita_direct_words;   /* textures, mostly: gl_render.c's log */
+unsigned vita_direct_words;   /* textures, mostly: gxm_render.c's log */
 static void direct_gif(const uint32_t *words, unsigned count)
 {
     vita_direct_words += count;
@@ -559,7 +559,7 @@ __attribute__((noinline)) static void vu1_diag_init(void)
 #endif
 
 #ifdef __vita__
-/* What the VU1 programs that nothing replaces cost, by address: gl_render.c's log. */
+/* What the VU1 programs that nothing replaces cost, by address: gxm_render.c's log. */
 struct { uint32_t key, runs, us; } vita_vu_programs[64];
 static void vita_vu_ran(uint32_t addr, int mscnt, uint32_t loop, uint32_t us)
 {

@@ -3616,7 +3616,7 @@ void gs_native_vsync_handed(Gs *g, unsigned *width, unsigned *height, int resize
     while (!n->free_count) native_cond_wait(&n->queue_changed, &n->queue_lock);
     if (handoff) perf_wait_self(host_wall_seconds() - handoff);
 #ifdef __vita__
-    extern uint32_t vita_handoff_us;   /* gl_render.c's log */
+    extern uint32_t vita_handoff_us;   /* gxm_render.c's log */
     if (full) __atomic_add_fetch(&vita_handoff_us, (uint32_t)((host_wall_seconds() - f->waiting_at) * 1e6), __ATOMIC_RELAXED);
 #endif
     n->pending[n->pending_count++] = f;

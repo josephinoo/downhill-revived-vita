@@ -1,6 +1,6 @@
 /* DHD_PICTURE_DUMP=prefix: every DHD_PICTURE_DUMP_EVERY-th picture (300 unless set) the native renderer
    is given, in one file (prefix-N.dhdp), and what the renderer made of it (prefix-N.ppm), for
-   port/vita/viewer.c to draw on the Vita (finding 299). Little-endian, in order: the header's words,
+   a program of one's own to draw (finding 299). Little-endian, in order: the header's words,
    vertices, indices, commands (each up to its first pointer, then its texture's number or -1),
    conversions, surfaces, textures (w, h, RGBA8), each IMPORT's and ALPHA_UPLOAD's pixels, the movie.
    These files hold game data: never commit one. Included by gpu_rust_shared.inc. */

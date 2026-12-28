@@ -601,7 +601,7 @@ void host_service_graphics_wait(void)
 uint32_t host_service_gs_store_image(uint32_t packet, uint32_t destination, uint32_t bytes)
 {
 #ifdef __vita__
-    extern void vita_depth_answer(const uint32_t *packet, uint32_t *to, uint32_t bytes);   /* ../vita/gl_render.c */
+    extern void vita_depth_answer(const uint32_t *packet, uint32_t *to, uint32_t bytes);   /* ../vita/gxm_render.c */
     if (bytes & 1) { vita_depth_answer(GUEST(packet), GUEST(destination), bytes & ~1u); return 1; }
 #endif
     if (!worker || !graphics_deferred() || !bytes || bytes > STORE_BYTES || stores_sent - stores_settled == STORE_SLOTS)

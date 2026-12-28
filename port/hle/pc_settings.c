@@ -488,7 +488,7 @@ static void picture_reset(void)
 
 /* ---- the page ---- */
 
-/* How to Play (the Vita): the host shows its page over the whole picture (port/vita/gl_render.c guide_draw); here is
+/* How to Play (the Vita): the host shows its page over the whole picture (port/vita/gxm_render.c guide_draw); here is
    the one row under it, whose left and right turn the pages. */
 static int how_to_page;
 static int how_to_only;   /* opened by OPTIONS > CONTROLS: Back closes the page */

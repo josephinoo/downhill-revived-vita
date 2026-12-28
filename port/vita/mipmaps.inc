@@ -1,8 +1,8 @@
-/* Smaller copies of an indexed picture (gl_render.c bind_view), for the GPU to draw from afar without glitter.
+/* Smaller copies of an indexed picture (gxm_render.c view_send), for the GPU to draw from afar without glitter.
    All levels share one palette: the colours in between go into entries no pixel uses, the rest become the nearest. */
 #include <arm_neon.h>
 
-/* The levels under a w x h one that vitaGL can lay out: both sides a power of two, none under 8 (a row's alignment). */
+/* The levels under a w x h one that the GPU has rows for: both sides a power of two, none under 8 (a row's alignment). */
 static unsigned mip_levels(uint32_t w, uint32_t h)
 {
     unsigned n = 0;

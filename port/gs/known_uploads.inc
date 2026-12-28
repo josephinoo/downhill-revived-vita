@@ -10,7 +10,7 @@ static Known known[KNOWN];
 static uint32_t known_turn, known_bytes;
 GsPage *gs_page_at[512];
 unsigned gs_waiting_pages;
-unsigned gs_known_counts[4];   /* KB that came again, KB written, pages written after all, textures kept: gl_render.c's log */
+unsigned gs_known_counts[4];   /* KB that came again, KB written, pages written after all, textures kept: gxm_render.c's log */
 const uint32_t *gs_known_key;
 int gs_known_on = -1;          /* DHD_GS_KNOWN=0: off */
 

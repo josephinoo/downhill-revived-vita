@@ -1,7 +1,7 @@
 # Downhill Revived for PS Vita
 
 A work-in-progress PS Vita port of *Downhill Domination* (PlayStation 2, Incognito Entertainment /
-SCEA, 2003), drawn with [vitaGL](https://github.com/Rinnegatamante/vitaGL).
+SCEA, 2003), drawn straight with the console's own graphics library, sceGxm.
 
 It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived), the PC port made from
 a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
@@ -75,7 +75,7 @@ The Vita code is in [`port/vita`](port/vita):
 |---|---|
 | `build_vita.py` | Compiles everything with [vitasdk](https://vitasdk.org) and makes `game.vpk` |
 | `build_arm.py`, `arm_pass.cpp` | Compile the game's own code straight to ARM, without the recompiled core in between |
-| `gl_render.c`, `shaders/` | The renderer on vitaGL |
+| `gxm_render.c`, `gxm.inc`, `gpu_memory.inc`, `shaders/` | The renderer on sceGxm: the picture, the GPU's scenes and draws, its memory |
 | `mesh_static.inc` | Keeps the geometry that comes again in GPU memory |
 | `mesh_blocks.inc` | Sends the geometry that comes again without unpacking it |
 | `vu0_native.c`, `../runtime/vu1_native_pass.h` | The physics' and the riders' vector programs, native |
@@ -122,8 +122,8 @@ This is the PC project's decompilation, which this port uses. A function counts 
 
 The decompilation and the port this one is built on are
 [Downhill Revived](https://github.com/skuza-oss/downhill-revived)'s. The Vita version also uses
-vitaGL and its precompiled shaders (LGPL-3.0, [port/vita/shaders](port/vita/shaders/README.md)),
-vitasdk and SDL. The full list for the rest is in [docs/CREDITS.md](docs/CREDITS.md).
+vitasdk, vitaShaRK (only to compile [its shaders](port/vita/shaders/README.md) on the builder's side) and SDL. How
+`gxm.inc` sets sceGxm up was learnt from vitaGL (LGPL-3.0), which drew this port until 0.1.1. The full list for the rest is in [docs/CREDITS.md](docs/CREDITS.md).
 
 [GPL-3.0-or-later](LICENSE). The original game, its data, names and trademarks belong to their
 owners and are not covered by this licence. Code adapted from other projects keeps its own

@@ -139,7 +139,7 @@ int sceGsExecStoreImage(uint32_t packet, uint32_t destination)
         queue = !option || strcmp(option, "0");
     }
 #ifdef PS2_VITA_ARM
-    /* The lens flare's Z probe: the renderer answers with the Z that the GPU stored last (gl_render.c), a picture or two
+    /* The lens flare's Z probe: the renderer answers with the Z that the GPU stored last (gxm_render.c), a picture or two
        old, and nothing waits for the VU and GS threads. */
     static int skip_z = -1;
     if (skip_z < 0) skip_z = !getenv("DHD_STATE_TRACE") && !getenv("DHD_EXACT_PROBE") && !getenv("DHD_SYNC_STRICT");
