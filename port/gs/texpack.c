@@ -141,8 +141,11 @@ static int hex_field(const char *s, size_t length, uint64_t *out)
 static int pack_parse(const char *name, uint64_t *tex0_hash, uint64_t *clut_hash, uint32_t *bits)
 {
     size_t length = strlen(name);
-    if (length < 5 || SDL_strcasecmp(name + length - 4, ".png")) return 0;
-    length -= 4;
+    if (length > 4 && !SDL_strcasecmp(name + length - 4, ".png")) length -= 4;
+#ifdef __vita__
+    else if (length > 3 && !strcmp(name + length - 3, ".p8")) length -= 3;   /* port/vita/make_textures.py's */
+#endif
+    else return 0;
     const char *part[3];
     size_t size[3], parts = 0, start = 0;
     for (size_t i = 0; i <= length; i++)
@@ -318,8 +321,23 @@ uint8_t *texpack_image(TexPackEntry *e, unsigned *w, unsigned *h)
     return pixels;
 }
 
+#ifdef __vita__
+void *vita_texture_create_made(const uint8_t *file, size_t size);   /* gxm_render.c */
+#endif
 static int pack_load(TexPackEntry *e)
 {
+#ifdef __vita__
+    if (!strcmp(e->path + strlen(e->path) - 3, ".p8")) {   /* as the GPU wants it: nothing to decode or to halve */
+        char path[PACK_PATH * 2];
+        size_t size = 0;
+        snprintf(path, sizeof path, "%s/%s", pack.root, e->path);
+        uint8_t *file = pack_read(path, &size);
+        if (file) e->view = vita_texture_create_made(file, size);
+        free(file);
+        e->bytes = (uint32_t)size;
+        return e->view != NULL;
+    }
+#endif
     uint8_t *pixels;
     uint32_t w = 0, h = 0;
     unsigned levels = 1;
@@ -386,14 +404,22 @@ static int pack_switch(const char *v)
                           !SDL_strcasecmp(v, "no"));
 }
 
+/* DHD_TEXTURE_DUMP=folder (there already): each texture once, as the game has it, to make a pack from: <name>.tex, its width and height,
+   then its pixels (RGBA, alpha in GS units). */
+static const char *pack_dump_folder(void)
+{
+    const char *folder = host_getenv("DHD_TEXTURE_DUMP");
+    return folder && *folder ? folder : NULL;
+}
+
 int texpack_open(const ReplaceDevice *device, uint64_t video_memory)
 {
     if (!pack_switch(host_getenv("DHD_TEXTURES"))) return 0;
-    if (!pack_find_root(pack.root, 0)) return 0;
+    if (!pack_find_root(pack.root, 0) && !pack_dump_folder()) return 0;
     uint64_t t0 = SDL_GetTicksNS();
-    pack_scan("", 0);
+    if (pack.root[0]) pack_scan("", 0);
     double index_ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
-    if (!pack.count) {
+    if (!pack.count && !pack_dump_folder()) {
         fprintf(stderr, "textures: no replacement textures in %s\n", pack.root);
         return 0;
     }
@@ -488,9 +514,8 @@ static size_t pack_level(const Gs *g, unsigned psm, unsigned tbp, unsigned tbw, 
 }
 
 /* GSClut's 32-bit palette (Read32): CT32/CT24 entries as stored, CT16 expanded with TEXA. */
-static uint64_t pack_clut_hash(const Gs *g, uint64_t tex0, unsigned entries)
+static void pack_palette(const Gs *g, uint64_t tex0, unsigned entries, uint32_t palette[256])
 {
-    uint32_t palette[256];
     unsigned cpsm = (unsigned)(tex0 >> 51) & 15, csa = (unsigned)(tex0 >> 56) & 31;
     uint64_t texa = g->reg[GS_TEXA];
     for (unsigned i = 0; i < entries; i++) {
@@ -505,16 +530,21 @@ static uint64_t pack_clut_hash(const Gs *g, uint64_t tex0, unsigned entries)
             palette[i] = g->clut[at & 255] | (uint32_t)g->clut[(at & 255) + 256] << 16;
         }
     }
+}
+static uint64_t pack_clut_hash(const Gs *g, uint64_t tex0, unsigned entries)
+{
+    uint32_t palette[256];
+    pack_palette(g, tex0, entries, palette);
     return XXH3_64bits(palette, entries * 4);
 }
 
-static void pack_count(unsigned psm, unsigned tw, unsigned th, uint64_t tex0_hash, uint64_t clut_hash, uint32_t bits,
+static int pack_count(unsigned psm, unsigned tw, unsigned th, uint64_t tex0_hash, uint64_t clut_hash, uint32_t bits,
                        int found, int mips, uint64_t field)
 {
     uint64_t key = pack_key(tex0_hash, clut_hash, bits) | 1;
     unsigned i = (unsigned)(key >> 32) & pack.seen_mask;
     while (pack.seen[i] && pack.seen[i] != key) i = (i + 1) & pack.seen_mask;
-    if (pack.seen[i] || pack.seen_count >= pack.seen_mask / 2) return;
+    if (pack.seen[i] || pack.seen_count >= pack.seen_mask / 2) return 0;
     pack.seen[i] = key;
     pack.seen_count++;
     pack.psm_seen[psm & 63]++;
@@ -527,6 +557,29 @@ static void pack_count(unsigned psm, unsigned tw, unsigned th, uint64_t tex0_has
             fprintf(pack.log, "%llu,%u,%u,%u,%llx-%08x,%d,%d\n", (unsigned long long)field, psm, 1u << tw, 1u << th,
                     (unsigned long long)tex0_hash, bits, found, mips);
     }
+    return 1;
+}
+
+static void pack_dump(const Gs *g, uint64_t tex0, const char *name)
+{
+    unsigned psm = (unsigned)(tex0 >> 20) & 63, tbp = (unsigned)tex0 & 0x3FFF, tbw = (unsigned)(tex0 >> 14) & 63;
+    const uint32_t size[2] = {1u << ((tex0 >> 26) & 15), 1u << ((tex0 >> 30) & 15)};
+    const unsigned entries = pack_palette_size(psm);
+    uint32_t palette[256], row[1024];
+    char path[PACK_PATH];
+    snprintf(path, sizeof path, "%s/%s.tex", pack_dump_folder(), name);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    if (entries) pack_palette(g, tex0, entries, palette);
+    fwrite(size, sizeof size, 1, f);
+    for (unsigned y = 0; y < size[1]; y++) {
+        for (unsigned x = 0; x < size[0]; x++) {
+            const uint32_t v = gs_image_pixel(g->vram, psm, tbp, tbw, x, y);
+            row[x] = entries ? palette[v & (entries - 1)] : gs_color(v, psm, g->reg[GS_TEXA]);
+        }
+        fwrite(row, 4, size[0], f);
+    }
+    fclose(f);
 }
 
 static uint64_t pack_field;
@@ -570,7 +623,13 @@ TexPackEntry *texpack_find(const Gs *g, unsigned ctxt)
         if (mipmapped && (e = pack_lookup(mip_hash, clut_hash, plain))) with_mips = 1;
         if (!e) e = pack_lookup(base_hash, clut_hash, plain);
     }
-    pack_count(psm, tw, th, mipmapped ? mip_hash : base_hash, clut_hash, bits, e != NULL, with_mips, pack_field);
+    if (pack_count(psm, tw, th, mipmapped ? mip_hash : base_hash, clut_hash, bits, e != NULL, with_mips, pack_field) && pack_dump_folder()) {
+        char name[64];
+        int n = snprintf(name, sizeof name, "%llx-", (unsigned long long)base_hash);
+        if (entries) n += snprintf(name + n, sizeof name - n, "%llx-", (unsigned long long)clut_hash);
+        snprintf(name + n, sizeof name - n, "%08x", bits);
+        pack_dump(g, tex0, name);
+    }
     return e;
 }
 

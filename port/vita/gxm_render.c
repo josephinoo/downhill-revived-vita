@@ -60,7 +60,7 @@ typedef struct View {
     uint8_t mips;                           /* asked for: 1; as made: 1 + its smaller levels (mipmaps.inc) */
 } View;
 /* A picture of at most 256 colours keeps a byte a pixel after its palette (nearly all of the game's), another its pixels. */
-struct DhdrTexture { int references, indexed; uint32_t w, h; View *views; uint32_t pixels[]; };
+struct DhdrTexture { int references, indexed; unsigned levels;   /* its smaller ones that follow (make_textures.py's) */ uint32_t w, h; View *views; uint32_t pixels[]; };
 typedef struct Picture { Block *memory; SceGxmTexture tex; } Picture;   /* pixels as they come, drawn as they are */
 struct DhdrNative { Surface surface[SURFACES]; int display; uint32_t shown[12]; Picture movie; };
 struct DhdrSurface { int unused; };
@@ -70,9 +70,9 @@ typedef struct Corner { float x, y, z, w, u, v, f, r, g, b, a; } Corner;
    TBDR HSR; flat_*.cg for what is no mesh), and rectangles of a picture (scene_*.cg; smooth_f.cg: the race's on the screen,
    DHD_VITA_SMOOTH=0: not). */
 static struct Shader mesh, mesh_opaque, mesh_hd, skin, skin_opaque, skin_hd, flat, plain, smooth;
-/* The scene's textures sharper from near (mesh_hd_f.cg): the GPU's time alone, none of the CPU's. hd_for_load takes it away while the GPU
-   is what 30 fps wait for. DHD_VITA_HD: 0 never, 1 always, 2 (unless said) while there is time. */
-static int hd_on, hd_asked = 2;
+/* The scene's textures sharper from near (mesh_hd_f.cg): the GPU's time alone, none of the CPU's. DHD_VITA_HD: 0 (unless said) never, each try
+   made the console's GPU late; 1 always; 2 while there is time (hd_for_load). */
+static int hd_on, hd_asked;
 static float hd_size[3];       /* the texture's of the draw at hand, and its grain; 0: not for this one */
 static int smooth_on;
 static Picture white;
@@ -186,13 +186,16 @@ static void hd_for_load(void)
 
 static void timing(void)
 {
-    static uint64_t since, before[3];
+    static uint64_t since, before[3], last;
+    static unsigned slowest, rings_before;   /* of these pictures, us; draws that read their target */
     static double waited[3];
     static unsigned pictures;
     static int mem_stats = -1;
     detail_for_load();
     hd_for_load();
     uint64_t now = now_us();
+    if (last && now - last > slowest) slowest = (unsigned)(now - last);
+    last = now;
     pictures++;
     extern unsigned vita_pictures_shown;
     __atomic_add_fetch(&vita_pictures_shown, 1, __ATOMIC_RELAXED);
@@ -213,11 +216,13 @@ static void timing(void)
     const unsigned gpu_total = gpu_mib(0), gpu_used = gpu_mib(1), gpu_free = gpu_total - gpu_used;
     const unsigned heap_mb = mem_stats ? (unsigned)(mallinfo().uordblks >> 20) : 0;
     if (since)
-        say("vita time: %.1f fps, ms a picture: whole %.1f, game %.1f, vu %.1f, gs %.1f, gxm draw %.1f, present %.1f, swap %.1f; draws %u; MiB in use: heap %u, GPU %u of %u; MHz %d %d %d %d",
-            pictures * 1e3 / wall, wall / pictures, (wall - (wait[0] - waited[0]) * 1e3) / pictures,
+        say("vita time: %.1f fps, ms a picture: whole %.1f (slowest %.1f, %u speed rings), game %.1f, vu %.1f, gs %.1f, gxm draw %.1f, present %.1f, swap %.1f; draws %u; MiB in use: heap %u, GPU %u of %u; MHz %d %d %d %d",
+            pictures * 1e3 / wall, wall / pictures, slowest / 1e3, counts.bound_self - rings_before, (wall - (wait[0] - waited[0]) * 1e3) / pictures,
             (wall - (wait[1] - waited[1]) * 1e3) / pictures, (wall - (wait[2] - waited[2]) * 1e3) / pictures,
             (spent[0] - before[0]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
             (unsigned)counts.draws, heap_mb, gpu_used, gpu_total, mhz[0], mhz[1], mhz[2], mhz[3]);
+    slowest = 0;
+    rings_before = counts.bound_self;
     extern uint32_t vita_sound_us, vita_sound_waited_us;
     extern int vita_idle(uint64_t us[4]);
     extern int vita_thread_cpu(uint64_t us[5], int cpu[5]);
@@ -466,7 +471,7 @@ DhdrTexture *dhdr_texture_create(const uint32_t *rgba, uint32_t w, uint32_t h)
         if ((t = malloc(sizeof *t + count * 4))) { t->indexed = 0; memcpy(t->pixels, rgba, count * 4); }
     }
     if (!t) { dhdr_memory_report("texture", (uint64_t)count * 4); return NULL; }
-    t->references = 1; t->w = w; t->h = h; t->views = NULL;
+    t->references = 1; t->w = w; t->h = h; t->views = NULL; t->levels = 0;
     return t;
 }
 /* Direct indexed texture upload from GS palette + uint32 index array (skips RGBA expand and index_colours). */
@@ -484,7 +489,22 @@ DhdrTexture *vita_texture_create_indexed_u32(const uint32_t palette[256], const 
         vst1_u8(dst + i, vmovn_u16(vcombine_u16(lo, hi)));
     }
     for (; i < count; i++) dst[i] = (uint8_t)indices[i];
-    t->indexed = 1; t->references = 1; t->w = w; t->h = h; t->views = NULL;
+    t->indexed = 1; t->references = 1; t->w = w; t->h = h; t->views = NULL; t->levels = 0;
+    return t;
+}
+/* A file of make_textures.py: "DHP8", width, height, levels, 256 colours, each level's bytes. Any thread; NULL for another one. */
+void *vita_texture_create_made(const uint8_t *file, size_t size)
+{
+    uint32_t head[4];
+    if (size < sizeof head + 1024) return NULL;
+    memcpy(head, file, sizeof head);
+    const uint32_t w = head[1], h = head[2], levels = head[3];
+    if (memcmp(file, "DHP8", 4) || w < 8 || h < 8 || w > 1024 || h > 1024 || w & (w - 1) || h & (h - 1) || levels != mip_levels(w, h) + 1 ||
+        size != sizeof head + 1024 + w * h + mip_bytes(w, h, levels - 1)) { say("vita textures: a made one of %u x %u, %u levels, is not right", (unsigned)w, (unsigned)h, (unsigned)levels); return NULL; }
+    DhdrTexture *t = malloc(sizeof *t + size - sizeof head);
+    if (!t) { dhdr_memory_report("texture", size); return NULL; }
+    memcpy(t->pixels, file + sizeof head, size - sizeof head);
+    t->indexed = 1; t->references = 1; t->w = w; t->h = h; t->views = NULL; t->levels = levels - 1;
     return t;
 }
 DhdrTexture *dhdr_replace_create(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t levels)
@@ -587,15 +607,17 @@ static uint32_t looked(uint32_t rgba, int look)
 /* v's pixels into the GPU's memory: 256 colours and a byte a pixel, or the pixels; rows of a multiple of 8. */
 static int view_send(const DhdrTexture *t, View *v)
 {
+    const int ready = v->mips && t->levels;
     const unsigned levels = v->mips && t->indexed ? mip_levels(v->w, v->h) : 0;
     const uint32_t row = (v->w + 7) & ~7u, size = t->indexed ? 1024 + row * v->h + mip_bytes(v->w, v->h, levels) : row * v->h * 4;
     if (!(v->memory = gpu_take(0, size))) return 0;
-    uint32_t *made = levels ? malloc(size) : NULL;   /* the smaller levels are read back while they are made */
+    uint32_t *made = levels && !ready ? malloc(size) : NULL;   /* the smaller levels are read back while they are made */
     uint32_t *const to = made ? made : (uint32_t *)v->memory->at;
     if (t->indexed) {
         const uint8_t *const from = (const uint8_t *)(t->pixels + 256) + (size_t)v->y * t->w + v->x;
         for (int i = 0; i < 256; i++) to[i] = looked(t->pixels[i], v->look);
-        if (row == t->w) memcpy(to + 256, from, (size_t)row * v->h);
+        if (ready) memcpy(to + 256, from, size - 1024);
+        else if (row == t->w) memcpy(to + 256, from, (size_t)row * v->h);
         else for (uint32_t y = 0; y < v->h; y++) memcpy((uint8_t *)(to + 256) + (size_t)y * row, from + (size_t)y * t->w, v->w);
     } else for (uint32_t y = 0; y < v->h; y++) {
         const uint32_t *const from = t->pixels + (size_t)(y + v->y) * t->w + v->x;
@@ -603,7 +625,7 @@ static int view_send(const DhdrTexture *t, View *v)
         if (v->look == LOOK_PLAIN) memcpy(out, from, (size_t)v->w * 4);
         else for (uint32_t x = 0; x < v->w; x++) out[x] = looked(from[x], v->look);
     }
-    v->mips = v->mips != 0;
+    v->mips = ready ? (uint8_t)(1 + levels) : v->mips != 0;
     if (made) {
         const uint64_t began = now_us();
         if (mip_make(made, v->w, v->h, levels)) v->mips = (uint8_t)(1 + levels);
@@ -628,7 +650,7 @@ static void bind_view(DhdrTexture *t, const View *wanted)
     View *v = t->views;
     while (v && !(v->x == wanted->x && v->y == wanted->y && v->w == wanted->w && v->h == wanted->h && v->look == wanted->look &&
                   !v->mips == !wanted->mips)) v = v->next;
-    if ((!v || !v->memory) && wanted->mips && mips_now >= MIPS_US) {   /* many new ones at once: the rest get theirs in the next pictures */
+    if ((!v || !v->memory) && wanted->mips && !t->levels && mips_now >= MIPS_US) {   /* many new ones at once: the rest get theirs in the next pictures */
         View one = *wanted;
         one.mips = 0;
         bind_view(t, &one);
@@ -1171,7 +1193,17 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
 
     /* the texture */
     int self = 0;
-    if (textured && c->texture_surface == c->target) { hud_settle(c->target); self = spare_copy(s); counts.bound_self++; }
+    const Surface *before = NULL;
+    if (textured && c->texture_surface == c->target) {   /* the ring of the speed power-up; the HUD comes after it */
+        if (hud_of(c->target) >= 0) hud_settle(c->target);
+        /* It bends what is behind it. The picture on the screen, one older, does for that: a copy of this one would end its
+           scene halfway, and the GPU was late in every ring. */
+        const int shown = drawing->display;
+        if (shown >= 0 && shown != c->target && scene_begun >> shown & 1 && !(scene_surfaces >> shown & 1)) before = &drawing->surface[shown];
+        if (before && (!before->memory || before->depth || before->w != s->w || before->h != s->h)) before = NULL;
+        if (!before) self = spare_copy(s);
+        counts.bound_self++;
+    }
     aim(c->target, c->depth);
     int hud = hud_draw(c);
     if (hud && (c->texture_surface >= 0 || skin_of(k) || (flags & (F_FOG | F_MESH)) == F_FOG || (key & 1 && (src == D3D_DA || src == D3D_IDA || dst == D3D_DA || dst == D3D_IDA)))) {
@@ -1206,7 +1238,7 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         if (skip) return;
     }
     if (textured && c->texture_surface >= 0) {
-        const Surface *from = &drawing->surface[c->texture_surface];
+        const Surface *from = before ? before : &drawing->surface[c->texture_surface];
         if (!from->memory || from->depth) { counts.zreads++; return; }
         want.tex = self ? spare.tex : from->tex;
         sampler(1, 1, (flags & F_LINEAR) != 0, 0);
@@ -1220,15 +1252,18 @@ static void draw(const DhdrPicture *p, const DhdrCommand *c, const uint32_t *ind
         axis(k->wrap[0], k->region[0], k->region[1], w, &v.x, &v.w, &v.wrap_u);
         axis(k->wrap[1], k->region[2], k->region[3], h, &v.y, &v.h, &v.wrap_v);
         su = (float)k->tex_size[0] / v.w; sv = (float)k->tex_size[1] / v.h;
-        const DhdrTexture *sharp = c->replacement;   /* the font's (font_sharp.c), the same picture some times larger */
+        const DhdrTexture *sharp = c->replacement;   /* the font's (font_sharp.c) or a pack's (texpack.c), the same picture some times larger */
+        uint32_t finer = 1;
         const uint32_t larger = sharp ? sharp->w / t->w : 0;
         if (larger && sharp->w == t->w * larger && sharp->h == t->h * larger) {
             const View big = {.x = v.x * larger, .y = v.y * larger, .w = v.w * larger, .h = v.h * larger, .look = v.look,
-                              .wrap_u = v.wrap_u, .wrap_v = v.wrap_v, .linear = 1};
+                              .wrap_u = v.wrap_u, .wrap_v = v.wrap_v, .linear = 1,
+                              .mips = sharp->levels && v.w * larger == sharp->w && v.h * larger == sharp->h};
             bind_view(c->replacement, &big);
+            finer = larger;
         } else bind_view(t, &v);
         if (hd_on && !hud && flags & F_MESH && flags & F_LINEAR && (c->depth_key & 3) >= 2) {
-            hd_size[0] = v.w; hd_size[1] = v.h;
+            hd_size[0] = v.w * finer; hd_size[1] = v.h * finer;
             hd_size[2] = !v.wrap_u && !v.wrap_v && !skin_of(k);
         }
         if (v.wrap_u) tu = -(float)v.x / v.w;

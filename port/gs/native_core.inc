@@ -1114,6 +1114,7 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
         n->tex_memo[memo_slot].texa == texa && n->tex_memo[memo_slot].icon_style == icon_style) {
         c->texture = n->tex_memo[memo_slot].texture;
         n->stats.cache_hits++;
+        if (c->texture->pack || c->texture->sharp) native_replace(n, g, ctxt, c);
         return;
     }
     uint32_t pages[16] = {0};
@@ -1162,7 +1163,7 @@ static void native_texture(Native *n, Gs *g, unsigned ctxt, NativeCommand *c)
     }
     c->texture = native_decode(n, g, ctxt, tex0, w, h, key);
     if (c->texture && (n->texpack || c->texture->sharp)) native_replace(n, g, ctxt, c);
-    if (!gpu_pages && owner < 0 && c->texture && !c->replacement) {
+    if (!gpu_pages && owner < 0 && c->texture) {
         n->tex_memo[memo_slot].tex0 = tex0;
         n->tex_memo[memo_slot].texa = texa;
         n->tex_memo[memo_slot].owner_state = owner_state;

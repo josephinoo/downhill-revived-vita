@@ -1,5 +1,6 @@
 /* The scene, before the HUD goes over it, with its stair-stepped edges softened, after the idea of FXAA (Timothy Lottes, public
-   domain): where the brightness around a pixel differs, it is averaged along the edge. Flat parts stay as they are.
+   domain): where the brightness around a pixel differs, it is averaged along the edge. The other parts are made
+   clearer from the same reads (their brightness against its neighbours').
    texel: one pixel of the picture, in texture coordinates. */
 float4 main(float2 at : TEXCOORD0, uniform sampler2D tex, uniform float2 texel)
 {
@@ -18,5 +19,6 @@ float4 main(float2 at : TEXCOORD0, uniform sampler2D tex, uniform float2 texel)
     half3 wide = near * 0.5h + 0.25h * ((half3)tex2D(tex, at - step * 0.5f).rgb + (half3)tex2D(tex, at + step * 0.5f).rgb);
     half w = dot(wide, luma);
     half3 soft = (w < low || w > high) ? near : wide;
-    return float4(high - low < max(0.04h, high * 0.125h) ? m : soft, 1.f);
+    half3 clear = m + clamp((c - (nw + ne + sw + se) * 0.25h) * 1.6h, -0.07h, 0.07h);
+    return float4(saturate(high - low < max(0.04h, high * 0.125h) ? clear : soft), 1.f);
 }

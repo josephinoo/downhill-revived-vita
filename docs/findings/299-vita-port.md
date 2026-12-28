@@ -737,7 +737,7 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   texture 5 times a pixel, not once: the cost is the GPU's.
   - `hd_for_load` puts the plain shader back for 10 s, then twice as long each time, when a picture takes over 35 ms and the GPU is still at the
     one before it (`gpu_late`); a late CPU does not count. It acts after 16 slow pictures, so it shortens a dip and does not prevent it.
-    `DHD_VITA_HD`: 0 never, 1 always, 2 as said (the default).
+    `DHD_VITA_HD`: 0 never (the default since the console's figures below), 1 always, 2 as said.
   - The scale without a `vita.txt` is 1.5 now (it was 1), what the console was measured at. 2 has 78 % more pixels and looked nearly the same in Vita3K.
   - Seen in Vita3K: snow and rock clearer, the rider nearly the same.
   - The first build on the console: menus 26 to 27 fps, the race mostly 30 with windows of 25 to 28, but objects missing in both (next line), so
@@ -746,6 +746,23 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `sceGxmReserveVertexDefaultUniformBuffer` gives was kept from one draw to the next, which the console refuses. The uniforms have memory of
   their own now (`uniforms` in `gxm.inc`), its address set before every draw, and the `vita gxm:` line counts the calls refused, which
   Vita3K may not show. **The build with this has not run on the console yet.**
+- Larger textures, made on the computer (28 December 2026). `DHD_TEXTURE_DUMP=folder` writes the textures a run draws; `port/vita/make_textures.py`
+  enlarges them 2 or 4 times with Real-ESRGAN (its model is BSD-3-Clause; not in the repository), keeps the original's colours and writes `.p8` files:
+  256 colours and the smaller levels ready, so the console only copies them. They go in the texture pack's folder (`texpack.c`) and come from
+  the player's own disc: never in the repository or the package. 252 textures (the menus and one course) are 46 MB, from 8.
+  - `smooth_f.cg` also sharpens the inside of surfaces, from the reads it already had. It added contrast and colour at first: too
+    saturated on the console (the owner), so gone. Vita3K ignores the levels' bias, so its pictures were compared with the bias in the shaders.
+- The picture went blurred with the speed power-up (the owner, on the console). Its ring reads the picture it is drawn on, and `hud_settle` then
+  took the softened edges and the HUD at the screen's own size away for as long as the ring was there. Now only when a HUD already waits. The
+  recorded race never takes the power-up; the game's own code for it (117: Codes, then Adrenaline Boost) shows it at field 2,078. The slowdown with
+  it was the GPU's: the ring read a copy made halfway through the picture, and the wait for the GPU went from 0.2 to 5 to 9 ms a picture in most windows
+  with rings. It reads the picture on the screen now, one older. `vita time:` gives the slowest picture and the rings.
+- The console with the whole picture (28 December 2026, `hd6`): the race at 29.5 to 30.3 fps in most windows, 2.5 to 2.8 % of its pictures over 40 ms; no
+  call refused; the game's clock at 0.984 of real time. Each try of the HD shader cost a window at 28.7 to 29.5 fps, so `DHD_VITA_HD` is 0 now.
+  The game's thread takes some 28 of the 33 ms. **The build with the older picture in the ring and without the colour has not run on the console yet.**
+- `check.py quick` builds the wasm core again, and the Vita's build then mixes it with the C of the one before: a game that stops at its disc image. Run
+  `build_wasm.py`, `build_host64.py` and `build_vita.py` in that order after it.
+- One of five menu runs in Vita3K with the pack ended inside the emulator while two threads opened files; the four others did not. Cause not proven.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
