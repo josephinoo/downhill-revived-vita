@@ -583,6 +583,7 @@ PATCHES['unsorted/001EB1D8.cpp'] = PATCHES.get('unsorted/001EB1D8.cpp', []) + [
 PATCHES['unsorted/001EB1D8.cpp'] += [
     ('text', 'void func_001F0160(void) {\n',
      'extern "C" void port_pc_settings(void);\n'
+     'extern "C" int port_controls_guide(void);\n'
      'extern "C" char *port_options_label(char *label, int index);\n'
      '/* the row to come back to from a sub-page (the game itself puts the cursor on CONTROLS) */\n'
      'static int port_options_row;\n'
@@ -611,6 +612,12 @@ PATCHES['unsorted/001EB1D8.cpp'] += [
      '            func_001F57D0_M(9001,1);\n'
      '            break;\n'
      '        }\n'),
+    # CONTROLS on a console with a rear panel: the guide (pc_settings.c), then OPTIONS again
+    ('text', '        case 0:\n            D_0029DED8_M = 13;\n            func_001F1090_M();\n            D_004B25A0_M.x2070->x4 = 0;\n            break;\n        case 1: D_0029DED8_M = 19; break;',
+     '        case 0:\n            func_001F57D0_M(9001,0);\n            if (port_controls_guide()) {\n'
+     '                D_0029DEEC_M = D_0029DED8_M;\n                D_0029DED8_M = 2;\n                func_001F57D0_M(9001,1);\n                break;\n            }\n'
+     '            func_001F57D0_M(9001,1);\n'
+     '            D_0029DED8_M = 13;\n            func_001F1090_M();\n            D_004B25A0_M.x2070->x4 = 0;\n            break;\n        case 1: D_0029DED8_M = 19; break;'),
     ('text', 'if (D_004225A0_M.x12198 == 0) disabled[5] = 1;', 'if (D_004225A0_M.x12198 == 0) disabled[6] = 1;'),
     ('text', 'if (D_004225A0_M.x1219F == 0) disabled[4] = 1;', 'if (D_004225A0_M.x1219F == 0) disabled[5] = 1;'),
     ('text', 'switch (D_004C6D98_M.x10)', 'switch (D_004C6D98_M.x10 ? D_004C6D98_M.x10 - 1 : 9)'),

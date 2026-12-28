@@ -296,27 +296,33 @@ static void run_room_code_devices(void)
           "post-IME pad buttons and stick survive the shared layout", out.buttons, PAD_LEFT | PAD_CROSS);
 }
 
-/* The PS Vita's right stick as L2, R2, L3 and R3: each side its own, a diagonal two, the middle none. */
-static void run_right_stick(void)
+/* The PS Vita: L and R are L2 and R2, the rear panel L1, R1, L3 and R3; a finger that slides keeps its button, one that
+   lifts lets go; the right stick reaches the game. */
+static void run_rear_panel(void)
 {
-    static const struct { int16_t x, y; int l2, r2; uint16_t bits; } cases[] = {
-        {0, 0, 0, 0, 0}, {9000, -9000, 0, 0, 0}, {-32768, 0, 255, 0, 0x0100}, {32767, 0, 0, 255, 0x0200},
-        {0, 32767, 0, 0, 0x0002}, {0, -32768, 0, 0, 0x0004}, {-30000, 30000, 255, 0, 0x0102}};
-    for (int i = 0; i < (int)(sizeof cases / sizeof *cases); i++) {
-        GamepadRaw raw = {.axis = {1, 2, cases[i].x, cases[i].y}};
+    static const struct { int held, n; uint8_t ids[2]; float at[2][2]; uint16_t bits; int menu; uint32_t ms; } steps[] = {
+        {0, 0, {0}, {{0}}, 0},
+        {1, 0, {0}, {{0}}, 0x0100}, {2, 0, {0}, {{0}}, 0x0200}, {3, 0, {0}, {{0}}, 0x0300},              /* L, R, both */
+        {0, 1, {5}, {{0.2f, 0.2f}}, 0x0400}, {0, 1, {5}, {{0.2f, 0.9f}}, 0x0400},                        /* L1, slid down */
+        {2, 2, {5, 6}, {{0.2f, 0.9f}, {0.8f, 0.1f}}, 0x0E00}, {0, 1, {6}, {{0.8f, 0.1f}}, 0x0800},       /* and R1 and R; L1 lifts */
+        {0, 0, {0}, {{0}}, 0},
+        {0, 1, {5}, {{0.2f, 0.9f}}, 0x0002}, {0, 2, {5, 7}, {{0.2f, 0.9f}, {0.9f, 0.7f}}, 0x0006}, {0, 0, {0}, {{0}}, 0},   /* L3, R3 */
+        {0, 2, {5, 6}, {{0.2f, 0.5f}, {0.5f, 0.9f}}, 0}, {0, 1, {5}, {{0.2f, 0.1f}}, 0}, {0, 0, {0}, {{0}}, 0},         /* between them, slid out */
+        {1, 1, {5}, {{0.2f, 0.2f}}, 0x0100, 1}, {0, 1, {5}, {{0.2f, 0.2f}}, 0}, {0, 0, {0}, {{0}}, 0},           /* held since a menu */
+        {0, 1, {5}, {{0.2f, 0.2f}}, 0x0400, 0, 100}, {0, 1, {5}, {{0.2f, 0.2f}}, 0x0400, 0, 2100}, {0, 1, {5}, {{0.2f, 0.2f}}, 0, 0, 2200},   /* rests */
+        {0, 0, {0}, {{0}}, 0, 0, 2300}, {0, 1, {5}, {{0.2f, 0.2f}}, 0x0400, 0, 2400}, {0, 0, {0}, {{0}}, 0}};
+    for (int i = 0; i < (int)(sizeof steps / sizeof *steps); i++) {
+        GamepadRaw raw = {.buttons = (uint32_t)steps[i].held << 9, .axis = {0, 0, 32767, -32768}};   /* lb 9, rb 10 */
         HostPad pad = {0};
-        gamepad_right_stick_buttons(&raw);
+        gamepad_rear_panel(&raw, steps[i].n, steps[i].ids, steps[i].at, steps[i].menu ? 0 : 1, steps[i].ms);
         gamepad_apply(&control_defaults[CONTROL_PAD1], &raw, STICK_GAME, &pad);
-        if (raw.trigger[0] != cases[i].l2 || raw.trigger[1] != cases[i].r2 || pad.buttons != cases[i].bits || raw.axis[2] || raw.axis[3] || raw.axis[0] != 1) {
-            printf("test_gamepad: right stick case %d gives buttons %04X\n", i, pad.buttons);
-            exit(1);
-        }
+        check(pad.buttons == steps[i].bits && pad.right_x == 255 && pad.right_y == 0, "the Vita's shoulders and rear panel", pad.buttons, steps[i].bits);
     }
 }
 
 static int run_mapping(void)
 {
-    run_right_stick();
+    run_rear_panel();
     run_device_slots();
     run_room_code_devices();
     static const struct { const char *name; int type, label, want; } kinds[] = {

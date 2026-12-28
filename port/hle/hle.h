@@ -150,8 +150,9 @@ typedef struct {
     uint8_t trigger[2];
     int16_t axis[4];
 } GamepadRaw;  /* 16 bytes */
-void gamepad_right_stick_buttons(GamepadRaw *raw);   /* the PS Vita's L2, R2, L3, R3 */
+void gamepad_rear_panel(GamepadRaw *raw, int fingers, const uint8_t *ids, const float (*at)[2], int riding, uint32_t now);   /* the PS Vita's shoulders, L3 and R3 */
 int gamepad_start(void);
+void gamepad_set_riding(int riding);   /* the same: riding, not in a menu */
 void gamepad_set_multiplayer(int local_multiplayer); /* game thread publishes setup before reading pads */
 int gamepad_raw(int player, GamepadRaw *out);  /* 0: no controller for that player */
 /* The game's read once a field (host_pad_device): the same, with every button held at any moment

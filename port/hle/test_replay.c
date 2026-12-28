@@ -146,7 +146,10 @@ static int race(Recorder *rec, int wall, int seconds, int replay, double *race_s
             /* a replay holds its pictures for the recorded steps (the step just forced) */
             assert(fabs(port_frame_period()-port_step()/60.0)<1e-7);
         }
-        if (phase==1) assert(port_frame_period()==1.0/60 && port_step()==1);
+        if (phase==1) {
+            int fields=port_fps_max()<60 ? 2 : 1;
+            assert(port_frame_period()==fields/60.0 && port_step()==fields);
+        }
         fake_wall+=frame_time(wall,port_frame_period()<period ? period : port_frame_period());
         port_clock_wait(NULL);
         port_replay_frame(rec);

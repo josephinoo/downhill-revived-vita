@@ -343,9 +343,10 @@ static int locked(const Row *r)
 }
 
 static MenuPage page;
-enum { CONTROLS = 4, PICTURE = 5 };  /* the screens of controls_settings.c and Brightness & Color */
+enum { CONTROLS = 4, PICTURE = 5, HOW_TO = 6 };  /* the screens of controls_settings.c, Brightness & Color and How to Play */
 static int screen;          /* 0 the PC settings, 1-3 TOUCH CONTROLS, CONTROLS, PICTURE */
 static int picture_row = -1;  /* the Brightness & Color row on Display, -1 when not shown */
+static int how_to_row = -1;   /* the How to Play row on Display (DHD_REAR_PANEL), -1 when not shown */
 static int reset_row = -1;    /* PICTURE's Reset Picture row */
 static int touch_row = -1;  /* the Touch Controls row, -1 without touch */
 static int controls_row = -1;  /* the Controls row, -1 when the host doesn't offer it */
@@ -355,6 +356,7 @@ static const char *page_title(void)
     const char *touch = host_getenv("DHD_TOUCH");
     if (screen == CONTROLS) return controls_settings_title();
     if (screen == PICTURE) return "BRIGHTNESS & COLOR";
+    if (screen == HOW_TO) return "HOW TO PLAY";
     if (screen) return touch_settings_title(screen);
     return touch && !strcmp(touch, "android") ? "SETTINGS" : "REVIVED SETTINGS";
 }
@@ -486,6 +488,17 @@ static void picture_reset(void)
 
 /* ---- the page ---- */
 
+/* How to Play (the Vita): the host shows its page over the whole picture (port/vita/gl_render.c guide_draw); here is
+   the one row under it, whose left and right turn the pages. */
+static int how_to_page;
+static int how_to_only;   /* opened by OPTIONS > CONTROLS: Back closes the page */
+static void how_to_step(MenuPage *p, int step)
+{
+    if (!step) menu_page_value(p, "Page:", "", MENU_VALUE_ARROWS);
+    else menu_page_sound(step > 0);
+    how_to_page = host_service_guide_page(how_to_page + step);
+}
+
 static void page_build(MenuPage *p)
 {
     p->title = page_title();
@@ -495,6 +508,7 @@ static void page_build(MenuPage *p)
     p->rows_last = screen ? 0 : 166;
     p->footer = NULL;
     if (screen == CONTROLS) { controls_settings_build(p); return; }
+    if (screen == HOW_TO) { how_to_step(p, 0); return; }
     if (screen && screen != PICTURE) { touch_settings_build(p, screen); return; }
     shown_count = 0;
     int pictures = 0;
@@ -517,13 +531,14 @@ static void page_build(MenuPage *p)
         menu_of_row[shown[i]] = at;
         format(&rows[shown[i]]);
     }
-    picture_row = reset_row = -1;
+    picture_row = reset_row = how_to_row = -1;
     if (screen == PICTURE) {
         reset_row = menu_page_row(p, "Reset Picture", 1);
         controls_row = touch_row = -1;
         return;
     }
     if (tabs[tab] == TAB_DISPLAY && pictures) picture_row = menu_page_row(p, "Brightness & Color", 1);
+    if (tabs[tab] == TAB_DISPLAY && host_getenv("DHD_REAR_PANEL")) how_to_row = menu_page_row(p, "How to Play", 1);
     const char *list = host_getenv("DHD_PC_SETTINGS_ROWS");
     controls_row = tabs[tab] == TAB_CONTROLS && (!list || listed(list, "DHD_KEYBOARD")) ? menu_page_row(p, "Controls", 1) : -1;
     const char *touch = host_getenv("DHD_TOUCH");
@@ -533,6 +548,7 @@ static void page_build(MenuPage *p)
 static void page_update(MenuPage *p, int cursor)  /* the hint for the row (the legend stays) */
 {
     if (screen == CONTROLS) { controls_settings_update(p, cursor); return; }
+    if (screen == HOW_TO) { p->hint = NULL; return; }
     if (screen && screen != PICTURE) { touch_settings_update(p, screen, cursor); return; }
     unsigned held = 0;
     for (int player = 0; player < 2; player++) {
@@ -542,8 +558,10 @@ static void page_update(MenuPage *p, int cursor)  /* the hint for the row (the l
     }
     unsigned pressed = held & ~held_before;
     held_before = held;
-    if (!screen && p->armed && tab_count > 1 && (pressed & (PAD_L1 | PAD_R1))) {
-        int step = pressed & PAD_R1 ? 1 : -1;
+    const unsigned rear = host_getenv("DHD_REAR_PANEL") != NULL;   /* the Vita: its L and R are L2 and R2 */
+    const unsigned previous = rear ? PAD_L2 : PAD_L1, next = rear ? PAD_R2 : PAD_R1;
+    if (!screen && p->armed && tab_count > 1 && (pressed & (previous | next))) {
+        int step = pressed & next ? 1 : -1;
         tab = settings_tab_step(tab, step, tab_count);
         menu_page_sound(step > 0);
         menu_page_rebuild_at(p, 0);
@@ -553,6 +571,7 @@ static void page_update(MenuPage *p, int cursor)  /* the hint for the row (the l
     p->hint = NULL;
     if (cursor >= 0 && cursor == controls_row) p->hint = "Your keys and controller buttons";
     if (cursor >= 0 && cursor == picture_row) p->hint = "Brightness, contrast, saturation and gamma";
+    if (cursor >= 0 && cursor == how_to_row) p->hint = "The buttons and the moves, shown";
     if (cursor >= 0 && cursor == reset_row) p->hint = "All four back to normal";
     if (r && locked(r)) {
         snprintf(hint, sizeof hint, "Set by %s outside the game", r == &rows[SIZE] ? "DHD_WINDOW_WIDTH" : r->env);
@@ -599,7 +618,9 @@ static int picture_entry(void)
 static void page_back(MenuPage *p)  /* Triangle: the values the page opened with, close */
 {
     if (screen) {  /* TOUCH CONTROLS, CONTROLS and PICTURE save as they go: back to the PC settings, on their row */
-        int row = screen == CONTROLS ? controls_row : screen == PICTURE ? picture_entry() : touch_row;
+        if (screen == HOW_TO && how_to_only) { menu_page_cancel(p); return; }
+        if (screen == HOW_TO) host_service_guide_page(-2);
+        int row = screen == CONTROLS ? controls_row : screen == PICTURE ? picture_entry() : screen == HOW_TO ? how_to_row : touch_row;
         screen = 0;
         menu_play("S_BACK");
         menu_page_rebuild_at(p, row >= 0 ? row : 0);
@@ -625,6 +646,7 @@ static void page_back(MenuPage *p)  /* Triangle: the values the page opened with
 static void page_step(MenuPage *p, int index, int step)
 {
     if (screen == CONTROLS) controls_settings_change(p, index, step);
+    else if (screen == HOW_TO) how_to_step(p, step);
     else if (screen && screen != PICTURE) touch_settings_change(p, screen, index, step);
     else change(index, step);  /* the PC settings and Brightness & Color: rows[] */
 }
@@ -635,6 +657,7 @@ static void page_right(MenuPage *p, int index) { page_step(p, index, 1); }
 static void page_accept(MenuPage *p, int index)
 {
     if (screen == CONTROLS) { controls_settings_accept(p, index); return; }
+    if (screen == HOW_TO) { how_to_step(p, 1); return; }
     if (screen == PICTURE) {  /* Reset Picture; elsewhere keep: back to Display, on Brightness & Color */
         menu_play("S_SELECT");
         if (index == reset_row) {
@@ -648,6 +671,13 @@ static void page_accept(MenuPage *p, int index)
     if (!screen && picture_row >= 0 && index == picture_row) {
         menu_play("S_SELECT");
         screen = PICTURE;
+        menu_page_rebuild_at(p, 0);
+        return;
+    }
+    if (!screen && how_to_row >= 0 && index == how_to_row) {
+        menu_play("S_SELECT");
+        how_to_page = 0;
+        screen = HOW_TO;
         menu_page_rebuild_at(p, 0);
         return;
     }
@@ -705,6 +735,7 @@ static void page_draw(MenuPage *p)
        where touch controls are on: a phone, or a desktop whose mouse is a finger (checks only). */
     const char *touch = host_getenv("DHD_TOUCH");
     if (pad <= 0 && touch && *touch) snprintf(legend, sizeof legend, "Tap a tab");
+    else if (host_getenv("DHD_REAR_PANEL")) snprintf(legend, sizeof legend, "L / R  Tabs");
     else snprintf(legend, sizeof legend, "%s / %s  Tabs", words[0], words[1]);
     menu_draw_text(MENU_CENTRE, 256, 180, legend, &style);
 }
@@ -726,9 +757,10 @@ static int page_header_mouse(MenuPage *p, int x, int y)
 }
 
 /* OPTIONS, first item (patched func_001F0160): run the page until it closes. */
-void port_pc_settings(void)
+static void run(int first)
 {
-    screen = 0;
+    screen = first;
+    how_to_only = first == HOW_TO;
     held_before = 0xFFFF;
     page.title = page_title();
     page.build = page_build;
@@ -760,6 +792,18 @@ void port_pc_settings(void)
     }
     for (int i = 0; i < ROWS; i++) rows[i].opened = rows[i].selected;
     menu_page_run(&page);
+}
+void port_pc_settings(void) { run(0); }
+
+/* OPTIONS > CONTROLS (patched func_001F0160): with a rear panel, How to Play in place of the game's page, whose
+   picture is the PS2's pad; else 0, and the game's own opens. */
+int port_controls_guide(void)
+{
+    if (!host_getenv("DHD_REAR_PANEL")) return 0;
+    how_to_page = 0;
+    run(HOW_TO);
+    host_service_guide_page(-2);
+    return 1;
 }
 
 /* OPTIONS' rows (patched func_001F0160): row 0 is this page; the game's table has an unused

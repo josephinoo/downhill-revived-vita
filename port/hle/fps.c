@@ -206,7 +206,8 @@ void port_fps_race_step(void)
 
 /* The field grid of an offline race (finding 142; port/hle/replay.c says why). The race asks for
    it every update (port_clock_grid), and the next step follows it:
-   GRID_WHOLE   from the load to GO: one field a step, pictures every 1/60 s;
+   GRID_WHOLE   from the load to GO: one field a step, pictures every 1/60 s (two and 1/30 s
+                where DHD_FPS_MAX is under 60, the Vita);
    GRID_RECORD  from GO: the step is chosen when a field ends, as a code in 1/120 field, and kept
                 until the next field ends; the wall time not stepped stays owed (time conserved);
    GRID_PLAY    a replay: each step is the recorded code (port_clock_force), and the pictures
@@ -217,6 +218,7 @@ void port_fps_race_step(void)
 #define CODE_FIELD 120
 #define CODE_MOST 240  /* two fields */
 static int grid, grid_asked, grid_seen;
+static int whole_step(void) { return port_fps_max()<60 ? 2 : 1; }  /* GRID_WHOLE's fields */
 static int grid_code=CODE_FIELD, grid_phase, grid_phase_before, grid_anim, grid_ended;
 
 void port_clock_grid(int mode) { grid_asked=mode; grid_seen=1; }
@@ -262,7 +264,7 @@ static void grid_wait(void)
 {
     int code=grid_code;
     if (grid==GRID_WHOLE) {
-        code=CODE_FIELD;
+        code=whole_step()*CODE_FIELD;
         clock_rest();
     } else if (grid==GRID_PLAY) {
         clock_rest();  /* the recorded step comes before the update (port_clock_force) */
@@ -289,14 +291,14 @@ void port_clock_force(int code)
     D_0029E3D8+=whole;
 }
 
-/* The highest selectable rate: 240, or DHD_FPS_MAX when lower (the browser keeps 144). At 240 an
+/* The highest selectable rate: 240, or DHD_FPS_MAX when lower (the browser keeps 144, the Vita 30). At 240 an
    update is 256 animation subticks (port_animation_step); keep the cap far below 1024. */
 int port_fps_max(void)
 {
     static int most;
     if (!most) {
         const char *s = host_getenv("DHD_FPS_MAX");
-        most = s && atoi(s) >= 60 && atoi(s) < 240 ? atoi(s) : 240;
+        most = s && atoi(s) >= 30 && atoi(s) < 240 ? atoi(s) : 240;
     }
     return most;
 }
@@ -340,7 +342,7 @@ int port_fps_update_display(void)
    before GO, a recorded step in a replay. */
 double port_frame_period(void)
 {
-    if (grid == GRID_WHOLE) return 1.0 / 60;
+    if (grid == GRID_WHOLE) return whole_step() / 60.0;
     if (grid == GRID_PLAY) return grid_code / (60.0 * CODE_FIELD);
     int n = port_fps();
     return n == 60 ? 1001.0 / 60000.0 : 1.0 / n;

@@ -6,3 +6,4 @@ exe = testprog.guest('replay', [testprog.ROOT / 'port/hle/test_replay.c'], memor
 for rate in (30, 45, 60, 90, 144, 165, 240):
     testprog.run(exe, rate)
     testprog.run(exe, rate, 'wall')  # paced: uneven frames (finding 139's delta-time clock)
+testprog.run(exe, 30, 'wall', env={'DHD_FPS_MAX': '30'})  # the Vita: two fields a step before GO

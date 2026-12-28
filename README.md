@@ -7,10 +7,9 @@ It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived)
 a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
 hardware replaced by native code. It is not an emulator.
 
-**[Version 0.1.0](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the first release**, an early
-one. On a real PS Vita at 444 MHz the port shows its menus at about 30 fps and runs races at 29 fps at the middle, 25 in
-the slowest tenth and 21.8 at the lowest (two sessions, 27 December 2026). The goal, a steady 30 fps in a race, is not
-reached yet: the heaviest places still run at about 22 to 25.
+**[Version 0.1.1](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
+early one. On a real PS Vita at 444 MHz races run at 29.4 to 29.8 fps, with 1 to 2 % of the pictures late (over 40 ms; five
+stretches of 30 s of one session, 28 December 2026, a build with 0.1.1's drawing). Far detail goes down by itself where a picture would be late.
 
 ## State
 
@@ -19,7 +18,7 @@ reached yet: the heaviest places still run at about 22 to 25.
 | Menus, rider and bike selection | Work with the console's buttons |
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
-| Speed on a PS Vita | Menus about 30 fps; races about 25 to 30, about 22 in the heaviest places. Speed in Vita3K says nothing about the console's |
+| Speed on a PS Vita | Menus about 30 fps, less while they load; races 29 to 30, with 1 to 2 % of the pictures late. Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound | Works |
 | Memory card saves | Not tested |
@@ -30,19 +29,23 @@ Shadows are off, to save time on the console.
 
 ## Controls
 
-The buttons are the PS2 pad's. The right stick, which the game does not use, stands for the four that the
-Vita does not have:
+The buttons are the PS2 pad's. The Vita has four fewer, so L and R are L2 and R2 (the hop
+needs a real button) and the rear panel's quarters are the other four
+(its middle does nothing, nor does a finger that rests there, nor any of it in the menus):
 
 | PS Vita | PS2 pad | In a race |
 |---|---|---|
 | Cross | Cross | Pedal (twice: sprint), confirm |
 | Triangle | Triangle | Brake, tweak in the air, back |
-| Square / Circle | Square / Circle | Punch / kick |
-| L / R | L1 / R1 | Tricks |
-| Right stick left / right | L2 / R2 | Tricks (R2: bunny hop) |
-| Right stick down / up | L3 / R3 | Powerslide / sprint |
+| Square / Circle | Square / Circle | Combat, left / right |
+| L / R | L2 / R2 | Tricks (R2: bunny hop) |
+| Rear panel, top left / top right | L1 / R1 | Tricks |
+| Rear panel, bottom left / bottom right | L3 / R3 | Powerslide / sprint |
+| Right stick | The same | Up: pedal, down: brake, left / right: combat |
 | Left stick, D-pad | The same | Steer, lean |
 | START / SELECT | The same | Pause / camera (with up or down) |
+
+OPTIONS > CONTROLS shows them, move by move; so does OPTIONS > REVIVED SETTINGS > How to Play.
 
 ## Installing
 

@@ -1082,6 +1082,7 @@ void host_pad_device(int port, HostPad *out)
     /* D_004B25A0 + 0x288: local human count, set by the player-count screen and
        kept through split-screen setup/racing. Online races use one local human. */
     gamepad_set_multiplayer(*(volatile int32_t *)GUEST(0x084B2828) > 1);
+    gamepad_set_riding(*(volatile int32_t *)GUEST(0x0829E290) == 1);
     int connected = gamepad_start() && gamepad_raw_take(port, &raw);
     /* the sticks' dead zone (stick.h), followed here on the game thread, where PC SETTINGS sets it */
     if (connected) gamepad_apply(pad_layout(port), &raw, stick_dead_zone_of(getenv("DHD_STICK_DEAD_ZONE")), out);

@@ -208,6 +208,9 @@ void host_service_gs_window_close(void);
    graphics notice, hle/disc_notice.h, finding 262), the platform: 1 Windows, 2 macOS or iOS, 3
    another; else 0 (the browser: always 0). */
 int host_service_gs_scale(int asked);
+/* REVIVED SETTINGS > How to Play, only where DHD_REAR_PANEL is set (the Vita): shows a page of it over the picture, -2
+   none; a page past an end (-1 too) is the one at the other. Returns the page shown. */
+int host_service_guide_page(int page);
 /* The rooms this build offers, port/net/net.h's NET_OFFER_* bits: the one switch, the host's, so
    the core is the same on every platform (finding 143). Native builds (port/net/net.c), the
    desktop, Android and iOS: SFU and P2P rooms (finding 237). The browser (port/web/www/net.js):

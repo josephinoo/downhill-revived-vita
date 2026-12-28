@@ -33,10 +33,15 @@
 #include "../host/host_end.h"
 
 #include <SDL3/SDL.h>
+#ifdef __vita__
+#include <psp2/touch.h>
+#endif
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+enum { REAR_FINGERS = 8, NO_BUTTON = 4, REAR_REST = 2000 };
 enum { SLOTS = 4, PRESSED = 30 };  /* a trigger's byte past PRESSED is a press of its button */
 
 typedef struct {
@@ -80,6 +85,7 @@ static int present[SLOTS];      /* under lock */
 static SDL_AtomicInt kinds[SLOTS];  /* each slot's PAD_KIND_* (gamepad_kind) */
 static SDL_Mutex *lock;         /* made by gamepad_thread_start */
 static SDL_AtomicInt want_light[SLOTS], want_heavy[SLOTS];
+static SDL_AtomicInt riding_now;  /* published the same way: the game's controls are the riding ones */
 static SDL_AtomicInt multiplayer; /* published by the game thread, never read game memory on SDL */
 static int claimed;             /* player 1 has pressed; fixed order for the rest of this run */
 static SDL_AtomicInt running;   /* 1 once the pads are up, -1 if they couldn't start */
@@ -97,17 +103,60 @@ static int input_id(const char *name)
     return 0;
 }
 
-/* The PS Vita has no L2, R2, L3 and R3, and the game nothing on the right stick: its left, right, down
-   (powerslide) and up (sprint) are those buttons, two at once on a diagonal. */
-void gamepad_right_stick_buttons(GamepadRaw *raw)
+/* The PS Vita has no L2, R2, L3 and R3. Its L and R are L2 and R2, as the bunny hop is on R2 and wants a real button; the
+   rear panel's quarters are L1 and R1 above, for tricks in the air alone, and L3 and R3 below.
+   A finger keeps the button it came down on until it lifts. One that comes down in the fifth between two quarters, where
+   fingers rest, is none; nor is one that stays longer than REAR_REST ms, or that was there in a menu: the console is held
+   by its back, and the game's menus hear no button while another is down.
+   at: each finger's place on the panel, 0 to 1, as seen from the front. */
+void gamepad_rear_panel(GamepadRaw *raw, int fingers, const uint8_t *ids, const float (*at)[2], int riding, uint32_t now)
 {
-    enum { PUSHED = 16384 };
-    if (raw->axis[2] < -PUSHED) raw->trigger[0] = 255;
-    if (raw->axis[2] > PUSHED) raw->trigger[1] = 255;
-    if (raw->axis[3] > PUSHED) raw->buttons |= 1u << input_id("ls");
-    if (raw->axis[3] < -PUSHED) raw->buttons |= 1u << input_id("rs");
-    raw->axis[2] = raw->axis[3] = 0;
+    static struct { uint8_t id, quarter; uint32_t since; } down[REAR_FINGERS];
+    static int count;
+    static const char *const named[4] = {"lb", "rb", "ls", "rs"};
+    for (int i = 0; i < 2; i++) {
+        const uint32_t shoulder = 1u << input_id(named[i]);
+        if (raw->buttons & shoulder) raw->trigger[i] = 255;
+        raw->buttons &= ~shoulder;
+    }
+    if (fingers > REAR_FINGERS) fingers = REAR_FINGERS;
+    int quarter[REAR_FINGERS];
+    uint32_t since[REAR_FINGERS];
+    for (int i = 0; i < fingers; i++) {
+        quarter[i] = fabsf(at[i][0] - 0.5f) < 0.1f || fabsf(at[i][1] - 0.5f) < 0.1f ? NO_BUTTON : (at[i][0] >= 0.5f) + 2 * (at[i][1] >= 0.5f);
+        since[i] = now;
+        for (int k = 0; k < count; k++) if (down[k].id == ids[i]) quarter[i] = down[k].quarter, since[i] = down[k].since;
+        if (!riding || now - since[i] > REAR_REST) quarter[i] = NO_BUTTON;
+    }
+    for (int i = 0; i < fingers; i++) {
+        down[i].id = ids[i]; down[i].quarter = (uint8_t)quarter[i]; down[i].since = since[i];
+        if (quarter[i] != NO_BUTTON) raw->buttons |= 1u << input_id(named[quarter[i]]);
+    }
+    count = fingers;
 }
+
+#ifdef __vita__
+static void read_rear_panel(GamepadRaw *raw)
+{
+    static SceTouchPanelInfo panel;
+    static int ready;
+    uint8_t ids[REAR_FINGERS];
+    float at[REAR_FINGERS][2];
+    int n = 0;
+    if (!ready) {
+        ready = sceTouchGetPanelInfo(SCE_TOUCH_PORT_BACK, &panel) >= 0 && panel.maxAaX > panel.minAaX && panel.maxAaY > panel.minAaY ? 1 : -1;
+        sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
+    }
+    SceTouchData touch;
+    if (ready > 0 && sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch, 1) >= 0) n = (int)touch.reportNum < REAR_FINGERS ? (int)touch.reportNum : REAR_FINGERS;
+    for (int i = 0; i < n; i++) {
+        ids[i] = touch.report[i].id;
+        at[i][0] = (float)(touch.report[i].x - panel.minAaX) / (panel.maxAaX - panel.minAaX);
+        at[i][1] = (float)(touch.report[i].y - panel.minAaY) / (panel.maxAaY - panel.minAaY);
+    }
+    gamepad_rear_panel(raw, n, ids, at, SDL_GetAtomicInt(&riding_now), (uint32_t)SDL_GetTicks());
+}
+#endif
 
 static void read_gamepad(SDL_Gamepad *g, GamepadRaw *raw)
 {
@@ -122,7 +171,7 @@ static void read_gamepad(SDL_Gamepad *g, GamepadRaw *raw)
     raw->axis[2] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX);
     raw->axis[3] = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY);
 #ifdef __vita__
-    gamepad_right_stick_buttons(raw);
+    read_rear_panel(raw);
 #endif
 }
 
@@ -443,6 +492,7 @@ int gamepad_start(void)
     return SDL_GetAtomicInt(&running) > 0;
 }
 
+void gamepad_set_riding(int riding) { SDL_SetAtomicInt(&riding_now, riding != 0); }
 void gamepad_set_multiplayer(int local_multiplayer)
 {
     SDL_SetAtomicInt(&multiplayer, local_multiplayer != 0);

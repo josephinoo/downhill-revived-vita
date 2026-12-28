@@ -42,7 +42,7 @@ def code_gap(elf):
     return rest[2] - code[2] - code[5]
 
 
-VERSION = "0.1.0"   # the Vita port's own (port/include/version.h is the PC port's): the release's tag and the package's version
+VERSION = "0.1.1"   # the Vita port's own (port/include/version.h is the PC port's): the release's tag and the package's version
 
 def pack(tools):
     """game.elf -> game.vpk. ATTRIBUTE2=12: the extended memory budget, which the guest's memory needs."""
@@ -52,6 +52,7 @@ def pack(tools):
                     ["vita-mksfoex", "-d", "ATTRIBUTE2=12", "-s", "TITLE_ID=DHDV00003", "-s", f"APP_VER={shown}", "-s", f"VERSION={shown}", "Downhill Revived", "param.sfo"],
                     ["vita-pack-vpk", "-s", "param.sfo", "-b", "eboot.bin",
                      *(a for s in ("scene_v.gxp", "scene_f.gxp", "mesh_v.gxp", "mesh_f.gxp", "mesh_opaque_f.gxp", "skin_v.gxp", "flat_v.gxp", "flat_f.gxp", "smooth_f.gxp") for a in ("-a", f"{ROOT}/port/vita/shaders/{s}={s}")),
+                     *(a for s in sorted((ROOT / "port/vita/guide/pages").glob("*.png")) for a in ("-a", f"{s}=guide/{s.name}")),
                      # the LiveArea: made from port/res/icon.png; the console takes only 8-bit indexed PNGs
                      *(a for s in sorted((ROOT / "port/vita/sce_sys").rglob("*.*")) if s.suffix in (".png", ".xml")
                        for a in ("-a", f"{own_picture(s)}={s.relative_to(ROOT / 'port/vita').as_posix()}")), "game.vpk"]):
@@ -119,7 +120,7 @@ def main():
     objects.append(f"{OUT}/hot.o")
     objects += (arm / "objects.txt").read_text().split()
     libs = "-Wl,--start-group " + " ".join("-l" + l for l in LIBS) + \
-           " -Wl,--end-group -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lstdc++ -lm -lz"
+           " -lpng -Wl,--end-group -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -lstdc++ -lm -lz"
     # the functions a race runs, side by side: they were spread over 16 MB of code, on 693 of its 4 KiB pages. The
     # list is from the console's own profile (DHD_VITA_PROF=1), the busiest first
     order = OUT / "order.ld"

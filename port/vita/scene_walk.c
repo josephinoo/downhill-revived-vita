@@ -353,6 +353,22 @@ static int bone_node(uint32_t n, uint32_t model, uint32_t *bones)
     return 1;
 }
 
+/* Its radius over the root of that; a node that is turned or moved is as big as its first child, one of another kind is not. */
+static int is_big(uint32_t n, float squared)
+{
+    for (int i = 0; n && i < 4; i++) {
+        const uint32_t kind = U32(n, 0) & 0x3F;
+        if (kind == 3) n = U32(n, 0x1C);
+        else if (kind == 4) n = U32(n, 0x50);
+        else {
+            if (kind > 1) return 0;
+            const float radius = F32(n, 0x1C);
+            return radius * radius > squared;
+        }
+    }
+    return 0;
+}
+
 void rc_func_0021B8A8(void)
 {
     const uint32_t root = UW(4), camera = UW(5), view = UW(6);
@@ -401,10 +417,16 @@ void rc_func_0021B8A8(void)
             int32_t k = (int32_t)high - 1;
             if (k < 0) break;
             const uint32_t forced = U32(PAD, 0x20C), scale = U32(PAD, 0x1DC);
-            const float distance = rc_float_mul(forced ? as_float(forced) : VF(6).f[0], as_float(scale));
+            float distance = rc_float_mul(forced ? as_float(forced) : VF(6).f[0], as_float(scale));
             FPRW(3) = (int32_t)scale;
             uint32_t at = n + 0x20 + ((uint32_t)k << 4);
             while (k >= 0 && !(distance < F32(at, 4))) { at -= 16; k--; }
+            if (k <= 0 && !forced && VF(6).f[1] < VF(6).f[0] && is_big(U32(n, 0x28), VF(6).f[2])) {
+                /* nearer than vu0_native.c's vita_detail made it: something big keeps its farthest detail and does not go */
+                k = 0; at = n + 0x20;
+                distance = rc_float_mul(VF(6).f[1], as_float(scale));
+                if (!(distance < F32(at, 4))) break;
+            }
             if (k < 0) break;
             if (third) extra = third;
             const float from = F32(at, 0), to = F32(at, 4);

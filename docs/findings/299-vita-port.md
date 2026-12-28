@@ -708,6 +708,11 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   sound the same. No stall, no refused memory. With 950 scene nodes or more in view (4 windows against 6) nothing was gained: 22.8 fps
   against 23.1, game 34.9 ms, vu 36.0.
 - Release 0.1.0 is that code. The Vita port's version is `VERSION` in `build_vita.py`, apart from the PC port's.
+- Release 0.1.1 (28 December 2026): plain draws go to sceGxm directly, a governor takes far detail away near 33 ms a picture, and the
+  frame rate is held at 30. On the console, five race windows of one session: 29.4 to 29.8 fps, 1.1 to 2.2 % of the pictures over 40 ms, the worst
+  82 to 126 ms. L and R are L2 and R2, the rear panel's quarters L1, R1, L3 and R3; OPTIONS > CONTROLS and How to Play open a guide drawn by
+  `port/vita/guide/draw.py`. In menus the game keeps one press a pad (`00220640.c`), so a finger resting on the panel would silence every
+  button: the panel counts only while riding, and a finger for 2 s at most. Seen in Vita3K; the panel itself is not confirmed on the console.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 
 ## Result
