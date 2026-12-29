@@ -48,21 +48,6 @@ static void leave_out_tiny(ps2_cpu *cpu)
     if (radius > 0 && radius < limit * depth) { cpu->vi[2] = 1; vita_nodes[1]++; }
 }
 
-/* Program 0x7B8 is the scene walk's alone too: the squared distance (vf6.x) by which an object's detail is chosen, and past
-   its last one it is not drawn. Times this it is the game's own scale (D_0029DAA8, 1 in a race): 4 halves every distance.
-   gxm_render.c's detail_for_load sets it. The true one stays in vf6.y, and in vf6.z the square of the
-   radius (DHD_VITA_BIG pixels of the screen there) from which an object keeps its farthest detail instead of going. */
-float vita_detail = 1;
-static void nearer_detail(ps2_cpu *cpu)
-{
-    float by;
-    __atomic_load(&vita_detail, &by, __ATOMIC_RELAXED);
-    static float big = -1;
-    if (big < 0) { const char *v = getenv("DHD_VITA_BIG"); big = (v ? (float)atof(v) : 400) / 830; big *= big; }
-    cpu->vf[6].f[1] = cpu->vf[6].f[0]; cpu->vf[6].f[2] = cpu->vf[6].f[0] * big;
-    if (by > 1) cpu->vf[6].f[0] *= by;
-}
-
 /* The program at addr when ps2_vu0_run would do nothing but call it: its choice, made once for each content of micro
    memory. The steps from the game's instruction to its program took as long as many of the programs. */
 typedef void (*Vu0Program)(ps2_cpu *);
@@ -95,7 +80,6 @@ int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
     if (version == seen && at == last_at && addr < 4096 && alone[addr / 8] && !cached_cpu->vi[0]) {
         alone[addr / 8](cached_cpu);
         if (!addr) leave_out_tiny(cached_cpu);
-        else if (addr == 0x7b8) nearer_detail(cached_cpu);
         return 0;
     }
     ps2_cpu *cpu = at == last_at && cached_cpu ? cached_cpu : (last_at = at, cached_cpu = GUEST(at));
@@ -126,7 +110,6 @@ int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
             alone[addr / 8 & 511] = found;
     }
     if (!addr && !failed) leave_out_tiny(cpu);
-    else if (addr == 0x7b8 && !failed) nearer_detail(cpu);
     cpu->vu0_code = code; cpu->vu0_mem = memory;
     return failed;
 }

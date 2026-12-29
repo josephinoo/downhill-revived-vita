@@ -68,7 +68,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     arm = ROOT / "build/vita/arm"
     subprocess.run([sys.executable, str(ROOT / "port/vita/build_arm.py")], check=True)
-    from build_arm import ARM, profile_flags
+    from build_arm import ARM, profile_flags, profile_runs
     sys.path.insert(0, str(ROOT / "port/tools"))
     import vu1c
     vu1c.generate(ROOT / "build/wasm/vu1c.inc")   # beside vu0_aot.inc
@@ -125,6 +125,8 @@ def main():
     # list is from the console's own profile (DHD_VITA_PROF=1), the busiest first
     order = OUT / "order.ld"
     names = (ROOT / "port/vita/hot_functions.txt").read_text().split()
+    runs = profile_runs()   # then the rest of what the profile's races ran, the most called first: they lay among 14 MB
+    names += sorted((f"w2c_core_{n}" for n in runs if runs[n] and f"w2c_core_{n}" not in set(names)), key=lambda n: -runs[n.removeprefix("w2c_core_")])
     order.write_text(".text : {\n" + "".join(
         f"  *port_vita_gxm_render.c.o(.text.draw)\n" if n == "draw" else f"  *(.text.{n} .text.hot.{n})\n" for n in names
     ) + "  *(.text.hot.*)\n}\n")

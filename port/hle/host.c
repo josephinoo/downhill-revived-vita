@@ -1643,6 +1643,8 @@ static double display_period(double period)
     display.frames = frames;
     pacing_slack = frames ? 0.01 * display.refresh : 0;  /* display_steer's limit */
     return frames ? frames * display.refresh * (1 + 2e-5) : period;
+#elif defined(__vita__)
+    return period == 1.0 / 30 ? 1001.0 / 30000 : period;   /* two refreshes of its screen, 59.94 Hz (port/vita/gxm.inc screen_show) */
 #else
     return period;
 #endif

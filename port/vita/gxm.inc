@@ -222,12 +222,23 @@ static void memory_say(const char *when)
 
 /* ---- the screen ---- */
 
+/* At 30 fps a picture stays for two of the screen's 60 refreshes a second. One that comes sooner waits for that here, so a slow one is not
+   followed by one that flashes past; unless the next is there already: then the wait would only make the pad's answer later. */
+static unsigned screens_waiting;    /* given to the queue and not on the screen yet */
+static unsigned screen_kept[4];     /* pictures that stayed for 1, 2, 3 and more refreshes; for the log */
 static void screen_show(const void *data)   /* on sceGxm's own thread, when the GPU has drawn it */
 {
+    static int since;   /* the refresh the last one came with */
+    const int even = sceDisplayGetVcount() - since < 1 && __atomic_load_n(&screens_waiting, __ATOMIC_RELAXED) < 2;
+    if (even) sceDisplayWaitVblankStart();
     const SceDisplayFrameBuf f = {.size = sizeof f, .base = *(void *const *)data, .pitch = SCREEN_W, .pixelformat = SCE_DISPLAY_PIXELFORMAT_A8B8G8R8,
                                   .width = SCREEN_W, .height = SCREEN_H};
     sceDisplaySetFrameBuf(&f, SCE_DISPLAY_SETBUF_NEXTFRAME);
     sceDisplayWaitVblankStart();
+    const int now = sceDisplayGetVcount(), kept = now - since;
+    since = now;
+    __atomic_add_fetch(&screen_kept[kept < 1 ? 0 : kept > 4 ? 3 : kept - 1], 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&screens_waiting, 1, __ATOMIC_RELAXED);
 }
 static void screen_aim(void)
 {
@@ -241,6 +252,7 @@ static void screen_swap(void)
     scene.colour = NULL;
     sceGxmPadHeartbeat(&screens[screen_back].surface.colour, screens[screen_back].sync);
     void *const base = screens[screen_back].surface.memory->at;
+    __atomic_add_fetch(&screens_waiting, 1, __ATOMIC_RELAXED);
     gxm_said("swap", sceGxmDisplayQueueAddEntry(screens[screen_front].sync, screens[screen_back].sync, &base));
     screen_front = screen_back;
     screen_back = (screen_back + 1) % SCREENS;

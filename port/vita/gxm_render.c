@@ -111,59 +111,6 @@ static void limit(const double t[6], double sound, const double load[4], unsigne
 }
 
 uint32_t vita_handoff_us;   /* us the gs thread waited for this one to take a picture (native_core.inc) */
-static float detail_least = 1, detail_most = 1, detail_sum;   /* since the log's last line */
-/* 30 fps gives every thread 33.3 ms. When the longest of game, vu and gs comes near, objects take their far detail nearer (vu0_native.c
-   vita_detail), and get it back when there is time to spare. Eight pictures a look. Runs on the frame clock stay as they are;
-   DHD_VITA_DETAIL=1..16 keeps one value; DHD_VITA_LOAD=N takes the times N-fold, to see it work where the scene is no load. */
-static void detail_for_load(void)
-{
-    enum { LOOK = 8 };
-    static const float MOST = 9;
-    static int on = -1;
-    static float by = 1;
-    static unsigned at;
-    static uint64_t since;
-    static double before[3];
-    static uint32_t handoff_before;
-    static uint64_t ran;
-    static float load = 1;
-    extern int vita_thread_cpu(uint64_t us[5], int cpu[5]);
-    extern float vita_detail;
-    if (on < 0) {
-        const char *set = getenv("DHD_VITA_DETAIL"), *clock = getenv("DHD_FRAME_CLOCK");
-        on = !set && !(clock && atoi(clock));
-        if (getenv("DHD_VITA_LOAD")) load = atof(getenv("DHD_VITA_LOAD"));
-        if (set && atof(set) >= 1) { by = atof(set); __atomic_store(&vita_detail, &by, __ATOMIC_RELAXED); }
-    }
-    if (on && ++at >= LOOK) {
-        const uint64_t now = now_us();
-        const uint32_t handoff = __atomic_load_n(&vita_handoff_us, __ATOMIC_RELAXED);
-        double wait[3], longest = 0;
-        graphics_wait_seconds(wait);
-        uint64_t run[5];
-        int cpu[5];
-        vita_thread_cpu(run, cpu);
-        longest = (run[0] - ran) / 1e3 / LOOK;   /* the game's own work: what is no wait of its queues has the pause before a picture too */
-        ran = run[0];
-        for (int i = 1; i < 3; i++) {
-            double ms = (now - since) / 1e3 - (wait[i] - before[i]) * 1e3;
-            if (i == 2) ms -= (uint32_t)(handoff - handoff_before) / 1e3;
-            longest = fmax(longest, ms / LOOK);
-            before[i] = wait[i];
-        }
-        longest *= load;
-        handoff_before = handoff;
-        if (since && longest < 80) {   /* above: loading or a stall, not the scene */
-            if (longest > 30.5) by *= fmin(longest / 29.5 * (longest / 29.5), 1.6);
-            else if (longest < 27.5) by *= 0.95f;
-            by = fminf(fmaxf(by, 1), MOST);
-            __atomic_store(&vita_detail, &by, __ATOMIC_RELAXED);
-        }
-        since = now; at = 0;
-    }
-    detail_least = fminf(detail_least, by); detail_most = fmaxf(detail_most, by); detail_sum += by;
-}
-
 /* Eight pictures a look: over 30 fps' time, and at most of them the GPU still at the picture before (gpu_late), means the GPU is what is
    late; a late CPU gains nothing here. Then the textures are as they were for ten seconds, and twice as long each time it happens again. */
 static unsigned hd_taken;      /* times */
@@ -191,7 +138,6 @@ static void timing(void)
     static double waited[3];
     static unsigned pictures;
     static int mem_stats = -1;
-    detail_for_load();
     hd_for_load();
     uint64_t now = now_us();
     if (last && now - last > slowest) slowest = (unsigned)(now - last);
@@ -249,9 +195,14 @@ static void timing(void)
         extern uint32_t vita_reads, vita_reads_ahead, vita_reads_wrong, vita_read_us;   /* host_vita.c */
         static uint32_t read_us;
         const uint32_t us = vita_read_us;
-        say("vita songs: %u pieces read, %u of them ready ahead, %u wrong; the game waited %.1f ms for them since the last line",
+        say("vita pieces: %u pieces read, %u of them ready ahead, %u wrong; the game waited %.1f ms for them since the last line",
             (unsigned)vita_reads, (unsigned)vita_reads_ahead, (unsigned)vita_reads_wrong, (us - read_us) / 1e3);
         read_us = us;
+        extern uint32_t vita_disc_reads, vita_disc_kb, vita_disc_us, vita_disc_longest_us;
+        static uint32_t disc[3];
+        say("vita disc: %u reads, %u KB, %.1f ms a picture, the longest %.1f ms", (unsigned)(vita_disc_reads - disc[0]),
+            (unsigned)(vita_disc_kb - disc[1]), (vita_disc_us - disc[2]) / 1e3 / pictures, vita_disc_longest_us / 1e3);
+        disc[0] = vita_disc_reads; disc[1] = vita_disc_kb; disc[2] = vita_disc_us; vita_disc_longest_us = 0;
     }
     sounded = sound; sound_waited = sound_wait;
     memcpy(idled, idle, sizeof idled);
@@ -277,6 +228,9 @@ static void timing(void)
     if (since) say("vita gxm: %u scenes a picture, %u draws, %u more joined to the one before; textures: %u sent, %u KB, since the last line, %u put out; %u waits for the GPU; HD %s, taken away %u times; %u calls refused",
                    (unsigned)((gpu[0] - gpu_before[0]) / pictures), (unsigned)((gpu[1] - gpu_before[1]) / pictures), (unsigned)((gpu[2] - gpu_before[2]) / pictures),
                    (unsigned)(counts.sent - sent_before[0]), (unsigned)(counts.sent_kb - sent_before[1]), (unsigned)(gpu[3] - gpu_before[3]), (unsigned)(gpu[4] - gpu_before[4]), hd_on ? "on" : "off", hd_taken, (unsigned)gxm_counts.refused);
+    unsigned kept[4];
+    for (int i = 0; i < 4; i++) kept[i] = __atomic_exchange_n(&screen_kept[i], 0, __ATOMIC_RELAXED);
+    if (since) say("vita screen: pictures there for 1, 2, 3 and more refreshes: %u %u %u %u", kept[0], kept[1], kept[2], kept[3]);
     memcpy(gpu_before, gpu, sizeof gpu_before); sent_before[0] = counts.sent; sent_before[1] = counts.sent_kb;
     if (since) say("vita built: %u batches a picture by the CPU, %u vertices, %u of them lit; %u KB of textures sent again, %u KB by address", (vita_built[0] - built[0]) / pictures,
                    (vita_built[1] - built[1]) / pictures, (vita_built[2] - built[2]) / pictures, (vita_direct_words - built[3]) / pictures / 256,
@@ -304,9 +258,7 @@ static void timing(void)
     if (since && n) say("vita vu programs:%s", line);
     extern unsigned vita_nodes[2];
     static unsigned nodes[2];
-    if (since) say("vita nodes: %u a picture in view, %u of them left out as tiny; detail by %.2f (%.2f to %.2f)", (vita_nodes[0] - nodes[0]) / pictures,
-                   (vita_nodes[1] - nodes[1]) / pictures, detail_sum / pictures, detail_least, detail_most);
-    detail_least = 1e9f; detail_most = detail_sum = 0;
+    if (since) say("vita nodes: %u a picture in view, %u of them left out as tiny", (vita_nodes[0] - nodes[0]) / pictures, (vita_nodes[1] - nodes[1]) / pictures);
     memcpy(nodes, vita_nodes, sizeof nodes);
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
@@ -569,7 +521,7 @@ static int mips_wanted(void)
     if (wanted < 0) { const char *e = getenv("DHD_VITA_MIPS"); wanted = e && *e ? atoi(e) : 0; }
     return wanted;
 }
-/* DHD_VITA_MIP_BIAS, in eighths of a level: below 0 keeps the ground sharp, which this GPU cannot do by the angle. */
+/* DHD_VITA_MIP_BIAS, in eighths of a level: below 0 keeps the ground sharp (by the angle: DHD_VITA_ANISO). */
 static int mips_bias(void)
 {
     static int bias = 99;
@@ -584,7 +536,11 @@ static void sampler(int wrap_u, int wrap_v, int linear, int mips)
     sceGxmTextureSetUAddrMode(t, wrap_u ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
     sceGxmTextureSetVAddrMode(t, wrap_v ? SCE_GXM_TEXTURE_ADDR_CLAMP : SCE_GXM_TEXTURE_ADDR_REPEAT);
     const SceGxmTextureFilter how = linear ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT;
-    sceGxmTextureSetMinFilter(t, how);
+    /* 2 or 3 with smaller levels on: the chip's anisotropic filter, which vitasdk calls MIPMAP_* (Melee HD, GPL-3.0, uses it on
+       the console). Off until measured there. */
+    static int aniso = -1;
+    if (aniso < 0) { const char *v = getenv("DHD_VITA_ANISO"); aniso = v && (atoi(v) == 2 || atoi(v) == 3) ? atoi(v) : 0; }
+    sceGxmTextureSetMinFilter(t, aniso && linear && mips && mips_wanted() != 1 ? (SceGxmTextureFilter)aniso : how);
     sceGxmTextureSetMagFilter(t, how);
     sceGxmTextureSetMipFilter(t, linear && mips && mips_wanted() != 1 ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
 }

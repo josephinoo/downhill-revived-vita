@@ -760,10 +760,49 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - The console with the whole picture (28 December 2026, `hd6`): the race at 29.5 to 30.3 fps in most windows, 2.5 to 2.8 % of its pictures over 40 ms; no
   call refused; the game's clock at 0.984 of real time. Each try of the HD shader cost a window at 28.7 to 29.5 fps, so `DHD_VITA_HD` is 0 now.
   The game's thread takes some 28 of the 33 ms. **The build with the older picture in the ring and without the colour has not run on the console yet.**
+- Even pictures: the game's 30 a second knew nothing of the screen's refreshes, so a picture could stay for three and the next for one. `screen_show`
+  keeps each for two, unless the next waits already, and the period is two refreshes of 59.94 Hz. `vita screen:` in the log counts how long pictures
+  stayed. In Vita3K's menus none stayed for one. On the console, in one session's races: 4,448 of 4,822 pictures stayed two, 2 stayed one, 372
+  three or more. The pad's answer may come up to a refresh later.
+- The logo's three textures are left as the game has them: made larger, a thin line showed where they meet.
+- Loading, from the console's log: of 86 ms a picture the game's thread computes 68 and waits 19, so reading can win no more than those. A
+  course comes in chains of up to 58 pieces, mostly 128 KB, each unpacked before the next is asked for. The thread that read songs ahead
+  (`file_read`) reads these ahead too, and single sectors (195 of 813 reads) come from a 32 KB window. In Vita3K 256 of 283 pieces were ready
+  and none wrong (`DHD_VITA_READ_CHECK=1`). `vita disc:` in the log has all reads, the wait a picture and the longest. The idea is from
+  PS2RC-Vita (its licence is not GPL: no code taken); the game's calls and their order are as before. On the console
+  555 of 589 pieces were ready and none wrong; the load's length was not compared.
+- `order.ld` goes on after `hot_functions.txt` with all the profile's races ran, the most called first: the 1,340 functions with 100 calls or
+  more that were not listed went from 267 pages of 4 KiB to 141. The profile already makes the rarely run code small. Not timed on the console.
+- `DHD_VITA_ANISO=2` or `3`: the chip's anisotropic filter for textures with smaller levels, off by default (textures
+  not from the pack have those only with `DHD_VITA_MIPS=2`). Known from Melee HD
+  (github.com/CBOC-Vita-Lab/melee-hd, GPL-3.0), which calls it free on the console at 960x544. Not looked at there with this game.
+- The larger textures ran on the console once, on one course: the player found them worse and they were taken off it.
+- Hills and rocks were missing in races on the console: under load `vita_detail` (up to 9, a third of the distance; median 5.4 in one log) let every
+  object under 400 pixels of radius go past its last detail. In Vita3K at 9, one race picture: 207 draws instead of 405 and 5.91 % of the pixels off.
+  It chose the player's own rider too: on the console the rider turned thin and fat as the value rose and fell (1.80 to 7.63 in one log line), and
+  Vita3K at 9 shows the thin one at field 3,100.
+  With the objects kept in their farthest detail it was 406 draws, so nothing was won: the load governor is gone (`detail_for_load`,
+  `DHD_VITA_DETAIL`, `DHD_VITA_LOAD`, `DHD_VITA_BIG`), and each object's detail is the game's own choice. The figures measured with it (29 to
+  30 fps in a race) are not this version's. **Not timed on the console.**
 - `check.py quick` builds the wasm core again, and the Vita's build then mixes it with the C of the one before: a game that stops at its disc image. Run
   `build_wasm.py`, `build_host64.py` and `build_vita.py` in that order after it.
 - One of five menu runs in Vita3K with the pack ended inside the emulator while two threads opened files; the four others did not. Cause not proven.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
+- `check.py quick` needs `llvm-nm` and `wasm-ld` in the PATH.
+
+## Next
+
+The state on 2026-12-29, for whoever goes on:
+
+1. **Open:** on the console, with the load governor still in, a rock with trees hung in the sky and the player's rider was half sunk in the ground
+   (standing still, a course with green grass and a purple sky). Not reproduced, and not known to be the governor's. First see whether
+   it is gone without the governor, at the same place. If not, look at what only the console can show: `vita_skins` (1,024, shared by the VU's
+   and the renderer's threads), the two halves of the static vertices (`mesh_static_empty` does not wait for the GPU), `last_skin`.
+2. The version without the governor has not run on the console. With it, one session had 37 of 55 race windows at 29.5 fps or more, and 27.6 to
+   29.6 fps over each 30 s of race. `vita time`, `vita screen` and `vita disc` in the log give the new figures.
+3. When both are good: a release after 0.1.1, which has the governor and so the missing hills and the changing rider.
+4. Ideas not begun: the pad read 60 times a second at 30 fps, the disc's files kept in RAM, `DHD_VITA_ANISO` looked at on the console,
+   animation on another core.
 
 ## Result
 
