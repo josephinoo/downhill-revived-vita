@@ -16,7 +16,8 @@
 #define SQ(a, off, from) RC_STOREQR(a, off, &(from))
 #define VF(n) ps2.vf[n]
 #define PAD 0x70000000u
-#define ENTER(at) ps2_vcallms("vcallms " #at, at)
+extern int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version);
+#define ENTER(at) do { if (__builtin_expect(host_vu0_run((uint32_t)(uintptr_t)&ps2, (at), (uint32_t)ps2_vu0_code_version), 0)) ps2_vcallms("vcallms " #at, (at)); } while (0)
 #define MATRICES(i) (PAD + 0x400 + (i) * 64)        /* four sets of twenty: 400, 900, E00, 1300 */
 #define LOW(x) ((x) & 0xFFFF)
 #define ADDRESS 0x0FFFFFFFu

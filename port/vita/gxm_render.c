@@ -571,15 +571,28 @@ static int view_send(const DhdrTexture *t, View *v)
     uint32_t *const to = made ? made : (uint32_t *)v->memory->at;
     if (t->indexed) {
         const uint8_t *const from = (const uint8_t *)(t->pixels + 256) + (size_t)v->y * t->w + v->x;
-        for (int i = 0; i < 256; i++) to[i] = looked(t->pixels[i], v->look);
+        if (v->look == LOOK_PLAIN) memcpy(to, t->pixels, 1024);
+        else {
+            uint32_t pal[256];   /* build in cached RAM, burst-copy to uncached CDRAM */
+            for (int i = 0; i < 256; i++) pal[i] = looked(t->pixels[i], v->look);
+            memcpy(to, pal, 1024);
+        }
         if (ready) memcpy(to + 256, from, size - 1024);
         else if (row == t->w) memcpy(to + 256, from, (size_t)row * v->h);
         else for (uint32_t y = 0; y < v->h; y++) memcpy((uint8_t *)(to + 256) + (size_t)y * row, from + (size_t)y * t->w, v->w);
-    } else for (uint32_t y = 0; y < v->h; y++) {
-        const uint32_t *const from = t->pixels + (size_t)(y + v->y) * t->w + v->x;
-        uint32_t *const out = to + (size_t)y * row;
-        if (v->look == LOOK_PLAIN) memcpy(out, from, (size_t)v->w * 4);
-        else for (uint32_t x = 0; x < v->w; x++) out[x] = looked(from[x], v->look);
+    } else if (v->look == LOOK_PLAIN && row == t->w && v->x == 0) {
+        memcpy(to, t->pixels + (size_t)v->y * t->w, (size_t)v->h * row * 4);
+    } else {
+        uint32_t line[1024];
+        for (uint32_t y = 0; y < v->h; y++) {
+            const uint32_t *const from = t->pixels + (size_t)(y + v->y) * t->w + v->x;
+            uint32_t *const out = to + (size_t)y * row;
+            if (v->look == LOOK_PLAIN) memcpy(out, from, (size_t)v->w * 4);
+            else if (v->w <= 1024) {
+                for (uint32_t x = 0; x < v->w; x++) line[x] = looked(from[x], v->look);
+                memcpy(out, line, (size_t)v->w * 4);
+            } else for (uint32_t x = 0; x < v->w; x++) out[x] = looked(from[x], v->look);
+        }
     }
     v->mips = ready ? (uint8_t)(1 + levels) : v->mips != 0;
     if (made) {

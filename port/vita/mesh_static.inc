@@ -4,7 +4,7 @@
    box says whether it is seen, and the shader does the loop's maths, the cut at the near bound too (DHD_VITA_NEAR=0:
    mesh_build's). The lit loops and the highlight go with their passes, below (MeshPose). The environment loops and a
    batch that changes every picture stay with mesh_build. */
-enum { STATIC_SETS = 1024, STATIC_WAYS = 16, STATIC_INDICES = 1 << 20 };
+enum { STATIC_SETS = 1024, STATIC_WAYS = 16, STATIC_INDICES = 2 << 20 };
 typedef struct {
     uint32_t key[4];
     uint32_t vertex, index;

@@ -789,15 +789,24 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - One of five menu runs in Vita3K with the pack ended inside the emulator while two threads opened files; the four others did not. Cause not proven.
 - `test_runtime.py`'s `ps2asm` test exits 1 on this Mac, at commit 8b23ff89 as well as with Round 6. Cause unknown.
 - `check.py quick` needs `llvm-nm` and `wasm-ld` in the PATH.
+- Release 0.1.2 (29 December 2026): sceGxm renderer without vitaGL, full game detail restored (no load governor), even 30 fps
+  pacing, disc read-ahead, doubled static mesh pool (24 MiB vertices, 4 MiB indices, 2,048 skins; 0 mid-race empties, 89-91 of
+  156 MiB GPU used), and four profile-backed speedups (`prof.bin` on console): `load_clut` skips its 1 KiB `memcmp` when GS
+  VRAM `page_writes` are unchanged, `native_mesh` uses inline NEON 16-byte compares and XYZ early-reject, `scene_walk.c` calls
+  `host_vu0_run` directly without `ps2_vcallms`, and `view_send` builds palettes/rows in cached RAM before burst-copying to
+  uncached CDRAM. Pinning `gs` to Core 3 alone (`CORE_FOURTH`) was tried and reverted: OS work on Core 3 preempted `gs` by
+  10-12 ms/picture while Core 2 sat at 71 %. On the console (`hd15`): `gs` dropped ~2 ms/picture (0 `gs`-bound windows, down
+  from 16), `game` dropped ~1.1-1.2 ms/picture, 30 s race stretches reached 28.7-29.4 fps (30.1 fps median, 2.5 % over 40 ms,
+  max 98.2 ms). All 4,200 trace fields match in Vita3K.
 
 ## Next
 
-The state on 2026-12-29, for whoever goes on:
+The state on 2026-12-29, after release 0.1.2:
 
-1. **Open:** on the console, with the load governor still in, a rock with trees hung in the sky and the player's rider was half sunk in the ground
-   (standing still, a course with green grass and a purple sky). Not reproduced, and not known to be the governor's. First see whether
-   it is gone without the governor, at the same place. If not, look at what only the console can show: `vita_skins` (1,024, shared by the VU's
-   and the renderer's threads), the two halves of the static vertices (`mesh_static_empty` does not wait for the GPU), `last_skin`.
+1. **Resolved:** the floating rock/trees and half-sunk rider reported on the console with the load governor did not recur on
+   the console without it (owner confirmed).
+2. **Open:** measure `view_send` burst-copying on the console at race start, test `DHD_VITA_MIPS=2` + `DHD_VITA_ANISO=2`
+   on the console, and trim the remaining heavy-stretch spikes in `game` and `vu` at 444 MHz.
 2. The version without the governor has not run on the console. With it, one session had 37 of 55 race windows at 29.5 fps or more, and 27.6 to
    29.6 fps over each 30 s of race. `vita time`, `vita screen` and `vita disc` in the log give the new figures.
 3. When both are good: a release after 0.1.1, which has the governor and so the missing hills and the changing rider.

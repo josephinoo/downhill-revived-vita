@@ -7,9 +7,10 @@ It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived)
 a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
 hardware replaced by native code. It is not an emulator.
 
-**[Version 0.1.1](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
-early one. On a real PS Vita at 444 MHz races run at 29.4 to 29.8 fps, with 1 to 2 % of the pictures late (over 40 ms; five
-stretches of 30 s of one session, 28 December 2026, a build with 0.1.1's drawing). Far detail goes down by itself where a picture would be late.
+**[Version 0.1.2](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
+early one. Drawn directly with sceGxm (no vitaGL) at full game detail (the load-based detail drop from 0.1.1 is gone), with
+even 30 fps frame pacing and ahead-of-time disc reading. On a real PS Vita races run at 28.7 to 29.4 fps in 30 s stretches
+(30.1 fps median, 2.5 % of pictures over 40 ms; 29 December 2026).
 
 ## State
 
@@ -18,7 +19,7 @@ stretches of 30 s of one session, 28 December 2026, a build with 0.1.1's drawing
 | Menus, rider and bike selection | Work with the console's buttons |
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
-| Speed on a PS Vita | Menus about 30 fps, less while they load; races 29 to 30, with 1 to 2 % of the pictures late. Speed in Vita3K says nothing about the console's |
+| Speed on a PS Vita | Menus about 30 fps, less while they load; races 28.7 to 29.4 fps in 30 s stretches (30.1 fps median, 2.5 % of pictures over 40 ms). Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound | Works |
 | Memory card saves | Not tested |

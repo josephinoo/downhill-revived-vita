@@ -55,7 +55,7 @@ typedef struct {
     uint32_t skin;                 /* 0, or 1 + its GsMeshSkin's place in vita_skins: a posed or lit object */
     uint32_t vertex, index;        /* its first in vita_static_vertices, vita_static_indices */
 } GsMeshObject;
-enum { VITA_STATIC_VERTICES = 393216 };   /* 12 MiB */
+enum { VITA_STATIC_VERTICES = 786432 };   /* 24 MiB */
 /* A posed or lit object (a rider, a bike): its vertices as the pool and the strip give them, in the same memory... */
 typedef struct {
     float x, y, z;
@@ -66,7 +66,7 @@ typedef struct {
     uint32_t rgba;
 } GsMeshSkinVertex;
 /* ...and what shaders/skin_v.cg does to them, once an object. */
-enum { GS_MESH_BONES = 28, VITA_SKINS = 1024 };   /* (a rider's skeleton has 27; a race's picture up to 170 objects) */
+enum { GS_MESH_BONES = 28, VITA_SKINS = 2048 };   /* (a rider's skeleton has 27; a race's picture up to 170 objects) */
 typedef struct {
     float light[3][4], lamp[3][4], tint[4], base[4], shine[4];
     float bones[GS_MESH_BONES * 4][4];

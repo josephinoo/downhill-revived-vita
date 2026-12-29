@@ -2595,13 +2595,27 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
     const int gs_same = n->current_valid && n->mesh_open && n->state_version == g->state_version &&
                         n->state_ctxt == ctxt && n->state_prim == prim &&
                         !((prim & 16) && n->written != g->pixels_written) && n->current.convert < 0;
+#ifdef __vita__
+    int same = gs_same && k->mesh_offset[0] == offset[0] && k->mesh_offset[1] == offset[1] &&
+               !(k->flags & NATIVE_MESH_TWO_SIDED) == !(h->flags & GS_MESH_TWO_SIDED);
+    if (same) {
+        const uint32x4_t d = vorrq_u32(
+            veorq_u32(vld1q_u32((const uint32_t *)k->mesh_clip), vld1q_u32((const uint32_t *)h->clip)),
+            veorq_u32(vld1q_u32((const uint32_t *)k->mesh_fog), vld1q_u32((const uint32_t *)h->fog)));
+        const uint32x2_t f2 = vorr_u32(vget_low_u32(d), vget_high_u32(d));
+        same = (vget_lane_u32(f2, 0) | vget_lane_u32(f2, 1)) == 0;
+    }
+    const int fixed = (h->flags & GS_MESH_STATIC) != 0;
+    if (same) {
+        const float *o = (const float *)(h + 1);
+        same = !(k->flags & NATIVE_STATIC) == !fixed &&
+               (!fixed || (k->object[12] == o[12] && k->object[13] == o[13] && k->object[14] == o[14] &&
+                           !memcmp(k->object, o, sizeof k->object)));
+    }
+#else
     int same = gs_same && k->mesh_offset[0] == offset[0] && k->mesh_offset[1] == offset[1] &&
                !(k->flags & NATIVE_MESH_TWO_SIDED) == !(h->flags & GS_MESH_TWO_SIDED) &&
                !memcmp(k->mesh_clip, h->clip, sizeof k->mesh_clip) && !memcmp(k->mesh_fog, h->fog, sizeof k->mesh_fog);
-#ifdef __vita__
-    const int fixed = (h->flags & GS_MESH_STATIC) != 0;
-    same = same && !(k->flags & NATIVE_STATIC) == !fixed &&
-           (!fixed || (k->object[12] == ((const float *)(h + 1))[12] && !memcmp(k->object, h + 1, sizeof k->object)));
 #endif
     if (!same) {
         native_close(n, g);

@@ -96,14 +96,41 @@ static void load_clut(Gs *g, uint64_t tex)
            or 64 bytes (16 entries). */
         unsigned bytes = (cpsm & 2) ? (count == 256 ? 512 : 64) : count * 4, base = (cbp * 256) & (GS_VRAM_SIZE - 1);
         const uint8_t *source = (const uint8_t *)g->vram + base;
+#ifdef __vita__
+        static const Gs *memo_g;
+        static uint32_t memo_resets, memo_clut_writes, memo_w0, memo_w1;
+#endif
         if (base + bytes <= GS_VRAM_SIZE) {
+#ifdef __vita__
+            const unsigned p0 = (base / 8192) & 511, p1 = ((base + bytes - 1) / 8192) & 511;
+            const uint32_t w0 = g->page_writes[p0], w1 = g->page_writes[p1];
+            if (g->clut_memo.valid && g->clut_memo.cbp == cbp && g->clut_memo.cpsm == cpsm &&
+                g->clut_memo.count == count && g->clut_memo.start == start) {
+                if (memo_g == g && memo_resets == g->resets && memo_clut_writes == g->clut_writes &&
+                    memo_w0 == w0 && memo_w1 == w1)
+                    return;
+                if (!memcmp(g->clut_memo.source, source, bytes)) {
+                    memo_g = g; memo_resets = g->resets; memo_clut_writes = g->clut_writes;
+                    memo_w0 = w0; memo_w1 = w1;
+                    return;
+                }
+            }
+#else
             if (g->clut_memo.valid && g->clut_memo.cbp == cbp && g->clut_memo.cpsm == cpsm &&
                 g->clut_memo.count == count && g->clut_memo.start == start && !memcmp(g->clut_memo.source, source, bytes))
                 return;
+#endif
             g->clut_memo.valid = 1; g->clut_memo.cbp = cbp; g->clut_memo.cpsm = cpsm;
             g->clut_memo.count = count; g->clut_memo.start = start; g->clut_memo.bytes = bytes;
             memcpy(g->clut_memo.source, source, bytes);
-        } else g->clut_memo.valid = 0;
+#ifdef __vita__
+            memo_g = g; memo_resets = g->resets; memo_w0 = w0; memo_w1 = w1;
+#endif
+        } else { g->clut_memo.valid = 0;
+#ifdef __vita__
+            memo_g = NULL;
+#endif
+        }
         /* CSM1: the entries are distinct, so only the number of changed ones matters for
            state_version; counted without a branch per entry. */
         unsigned changed = 0;
@@ -136,6 +163,9 @@ static void load_clut(Gs *g, uint64_t tex)
         }
         g->state_version += changed;
         g->clut_writes += changed;
+#ifdef __vita__
+        if (memo_g == g) memo_clut_writes = g->clut_writes;
+#endif
         return;
     }
     g->clut_memo.valid = 0;
