@@ -95,7 +95,7 @@ static const char *const mesh_why_names[MESH_WHYS] = {"no EOP", "count", "tag", 
    2DE8's; st: UV, UV + vf19 from vertex 1, UV + vf19, the environment map, 2DE8's projection. */
 enum { MESH_COLOUR_SCALED, MESH_COLOUR_RAW, MESH_COLOUR_LIT_D5, MESH_COLOUR_LIT, MESH_COLOUR_HIGHLIGHT,
        MESH_COLOUR_CONSTANT, MESH_COLOUR_LIGHT_ALPHA };
-enum { MESH_ST_UV, MESH_ST_OFFSET_AFTER_FIRST, MESH_ST_OFFSET, MESH_ST_ENVIRONMENT, MESH_ST_PROJECTED, MESH_ST_TREES };
+enum { MESH_ST_UV, MESH_ST_OFFSET_AFTER_FIRST, MESH_ST_OFFSET, MESH_ST_ENVIRONMENT, MESH_ST_PROJECTED, MESH_ST_TREES, MESH_ST_SPRITES };
 typedef struct {
     const char *name;
     uint16_t vi13;
@@ -117,9 +117,19 @@ static const MeshProgram mesh_programs[] = {
     {"0C30", 0x186, 0, MESH_COLOUR_SCALED, MESH_ST_ENVIRONMENT, 0, 1},
     {"2DE8", 0x5BD, 1, MESH_COLOUR_LIGHT_ALPHA, MESH_ST_PROJECTED, 0, 1, 0, 0x2E98},
     {"28E0", 0x51C, 0, MESH_COLOUR_SCALED, MESH_ST_TREES, 0, 1},   /* mesh_build_trees */
+#ifdef __vita__   /* sprites that face the camera: kept meshes (mesh_static.inc) or the VU's */
+    {"2CE0", 0x586, 0, MESH_COLOUR_SCALED, MESH_ST_SPRITES, 0, 1},
+    {"2BC0", 0x564, 1, MESH_COLOUR_RAW, MESH_ST_SPRITES, 0, 0},
+    {"2748", 0x4E9, 1, MESH_COLOUR_RAW, MESH_ST_TREES, 0, 0},   /* the trees near and all in view; kept or the VU's too */
+#endif
 };
 enum { MESH_PROGRAMS = sizeof mesh_programs / sizeof *mesh_programs };
-_Static_assert(MESH_PROGRAMS == GS_MESH_LOOPS, "mesh_programs: one bit each in the setting, in GS_MESH_LOOP_NAMES' order");
+#ifdef __vita__
+enum { MESH_VITA = 3 };
+#else
+enum { MESH_VITA = 0 };
+#endif
+_Static_assert(MESH_PROGRAMS == GS_MESH_LOOPS + MESH_VITA, "mesh_programs: one bit each in the setting, in GS_MESH_LOOP_NAMES' order");
 
 typedef struct {
     uint64_t batches, fallbacks, vertices, triangles, joins, why[MESH_WHYS];
@@ -696,16 +706,17 @@ static int mesh_header(MeshInput *in, const MeshProgram *prog, GsMeshHeader *h)
     if (n < 1 || n > GS_MESH_MAX_VERTICES || base + 1 + 3 * n > 1024) return mesh_fail(in, MESH_WHY_COUNT);
     uint32_t tag1 = hdr[1];
     if (prog->tag_loi) memcpy(&tag1, micro(1) + prog->tag_loi, 4);   /* that LOI's I, stored over the header */
+    const unsigned sprites = prog->st == MESH_ST_SPRITES;   /* UV and two XYZF2 each, in 6 registers */
     /* PACKED, NREG 3: ST RGBAQ XYZF2, PRE */
-    if ((tag1 >> 26 & 3) || tag1 >> 28 != 3 || (hdr[2] & 0xFFF) != 0x412 || !(tag1 >> 14 & 1))
+    if ((tag1 >> 26 & 3) || tag1 >> 28 != (sprites ? 6 : 3) || (sprites ? (hdr[2] & 0xFFFFFF) != 0x4F3413 : (hdr[2] & 0xFFF) != 0x412) || !(tag1 >> 14 & 1))
         return mesh_fail(in, MESH_WHY_TAG);
     unsigned prim = tag1 >> 15 & 0x7FF;
-    if ((prim & 7) != 4 || (prim & 0x110) == 0x110) return mesh_fail(in, MESH_WHY_PRIM);   /* a strip, not textured by UV */
+    if ((prim & 7) != (sprites ? 6 : 4) || ((prim & 0x110) == 0x110) != sprites) return mesh_fail(in, MESH_WHY_PRIM);   /* a strip, not textured by UV */
     h->vertices = 0;
     h->indices = 0;
     h->magic = GS_MESH_MAGIC;
     h->flags = (mesh.mode == MESH_SHADOW ? GS_MESH_SHADOW : 0) | (prog->backface ? 0 : GS_MESH_TWO_SIDED);
-    h->prim = prim;
+    h->prim = sprites ? (prim & ~0x107u) | 4 : prim;
     unsigned t = prog->ortho ? 0 : hdr[3] & 0x7FFF;   /* 3140 sets no texture */
     if (t) {   /* 0FA8: an A+D tag (data 26), TEX0 TEX1 MIPTBP1 (149-151 + t) and TEXFLUSH (164) */
         const uint32_t *tag = m[26].w;
@@ -804,6 +815,7 @@ static int mesh_build(MeshInput *in)
     const unsigned n = hdr[0] & 0x7FFF;
     GsMeshHeader *h = (GsMeshHeader *)in->packet;
     if (!mesh_header(in, prog, h)) return 0;
+    if (prog->st == MESH_ST_SPRITES || prog->vi13 == 0x4E9) return mesh_fail(in, MESH_WHY_PRIM);
     if (prog->st == MESH_ST_TREES) return mesh_build_trees(in, h);
     const float *v19 = in->vf[19].f;
     const float *scale = in->vf[31].f;   /* MESH_COLOUR_SCALED: the colour scale (the setup's data 5) */
@@ -1161,6 +1173,11 @@ static int mesh_program_index(uint32_t vi13)
     case 0x186: return 10;
     case 0x5BD: return 11;
     case 0x51C: return 12;
+#ifdef __vita__
+    case 0x586: return 13;
+    case 0x564: return 14;
+    case 0x4E9: return 15;
+#endif
     default: return -1;
     }
 }
@@ -1173,7 +1190,7 @@ static int mesh_before(unsigned addr, int mscnt, uint32_t **packet)
                    addr != 0x3258))
         return 0;
     const int p = mesh_program_index(vu1.vi[13]);
-    if (p >= 0 && (mesh.enabled >> p & 1)) mesh.object = p;
+    if (p >= GS_MESH_LOOPS || (p >= 0 && (mesh.enabled >> p & 1))) mesh.object = p;
     if (mesh.object < 0 || !mesh_overlay_b()) return mesh.object = -1, 0;
 #ifdef __vita__
     const int pass_ran = !mesh_posed;   /* else the shader does it and the pool stays as it came (mesh_static.inc) */

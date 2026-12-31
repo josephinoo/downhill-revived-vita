@@ -87,7 +87,6 @@ static void forget_skins(void) { skin.last_skin = skin_opaque.last_skin = skin_h
 /* ---- where a picture's time goes: a line every 3 s, each thread's busy ms a picture ---- */
 
 extern void graphics_wait_seconds(double out[3]);
-extern void host_log_drain(void);
 extern void vita_clocks(int out[4]);   /* host_vita.c */
 static uint64_t spent[3];   /* us drawing, presenting, waiting for the GPU or the screen */
 /* What holds the frame rate back, in the words a reader looks for, and each core's load. t: ms a picture whole, of
@@ -95,15 +94,17 @@ static uint64_t spent[3];   /* us drawing, presenting, waiting for the GPU or th
 static void limit(const double t[6], double sound, const double load[4], unsigned gpu_free, unsigned heap)
 {
     static const char *const names[] = {"", "game", "vu", "gs", "drawing"};
-    const double budget = 1e3 / 30;
+    const char *asked = getenv("DHD_FPS");
+    const int fps = asked && atoi(asked) >= 30 ? atoi(asked) : 60;
+    const double budget = 1e3 / fps;
     int most = 1;
     for (int i = 2; i < 5; i++) if (t[i] > t[most]) most = i;
     char why[160];
-    if (t[0] <= budget * 1.05) snprintf(why, sizeof why, "[not bound: 30 fps reached]");
+    if (t[0] <= budget * 1.05) snprintf(why, sizeof why, "[not bound: %d fps reached]", fps);
     else if (gpu_free < 2) snprintf(why, sizeof why, "[VMEM-bound: %u MiB of graphics memory left]", gpu_free);
     else if (heap > 150) snprintf(why, sizeof why, "[RAM-bound: %u of the heap's 160 MiB used]", heap);
     else if (t[5] > t[0] / 4) snprintf(why, sizeof why, "[GPU-bound: %.1f ms waiting for it]", t[5]);
-    else if (t[most] > t[0] * 0.85) snprintf(why, sizeof why, "[CPU-bound: the %s thread takes %.1f ms, 30 fps gives it %.1f]", names[most], t[most], budget);
+    else if (t[most] > t[0] * 0.85) snprintf(why, sizeof why, "[CPU-bound: the %s thread takes %.1f ms, %d fps gives it %.1f]", names[most], t[most], fps, budget);
     else snprintf(why, sizeof why, "[CPU-bound: threads wait for each other, the %s one longest at %.1f ms]", names[most], t[most]);
     char cores[80] = "not known";
     if (load[0] >= 0) snprintf(cores, sizeof cores, "%.0f %.0f %.0f %.0f %%", load[0], load[1], load[2], load[3]);
@@ -134,15 +135,16 @@ static void hd_for_load(void)
 static void timing(void)
 {
     static uint64_t since, before[3], last;
-    static unsigned slowest, rings_before;   /* of these pictures, us; draws that read their target */
+    static unsigned slowest, slowest_at, long_ones, rings_before;   /* of these pictures, us; which; those over 50 ms; draws that read their target */
     static double waited[3];
     static unsigned pictures;
     static int mem_stats = -1;
     hd_for_load();
     uint64_t now = now_us();
-    if (last && now - last > slowest) slowest = (unsigned)(now - last);
-    last = now;
     pictures++;
+    if (last && now - last > slowest) { slowest = (unsigned)(now - last); slowest_at = pictures; }
+    if (last && now - last > 50000) long_ones++;
+    last = now;
     extern unsigned vita_pictures_shown;
     __atomic_add_fetch(&vita_pictures_shown, 1, __ATOMIC_RELAXED);
     if (since && now - since < 3000000) return;
@@ -162,12 +164,12 @@ static void timing(void)
     const unsigned gpu_total = gpu_mib(0), gpu_used = gpu_mib(1), gpu_free = gpu_total - gpu_used;
     const unsigned heap_mb = mem_stats ? (unsigned)(mallinfo().uordblks >> 20) : 0;
     if (since)
-        say("vita time: %.1f fps, ms a picture: whole %.1f (slowest %.1f, %u speed rings), game %.1f, vu %.1f, gs %.1f, gxm draw %.1f, present %.1f, swap %.1f; draws %u; MiB in use: heap %u, GPU %u of %u; MHz %d %d %d %d",
-            pictures * 1e3 / wall, wall / pictures, slowest / 1e3, counts.bound_self - rings_before, (wall - (wait[0] - waited[0]) * 1e3) / pictures,
+        say("vita time: %.1f fps, ms a picture: whole %.1f (slowest %.1f, %u speed rings, the slowest the picture %u, %u over 50 ms), game %.1f, vu %.1f, gs %.1f, gxm draw %.1f, present %.1f, swap %.1f; draws %u; MiB in use: heap %u, GPU %u of %u; MHz %d %d %d %d",
+            pictures * 1e3 / wall, wall / pictures, slowest / 1e3, counts.bound_self - rings_before, slowest_at, long_ones, (wall - (wait[0] - waited[0]) * 1e3) / pictures,
             (wall - (wait[1] - waited[1]) * 1e3) / pictures, (wall - (wait[2] - waited[2]) * 1e3) / pictures,
             (spent[0] - before[0]) / 1e3 / pictures, (spent[1] - before[1]) / 1e3 / pictures, (spent[2] - before[2]) / 1e3 / pictures,
             (unsigned)counts.draws, heap_mb, gpu_used, gpu_total, mhz[0], mhz[1], mhz[2], mhz[3]);
-    slowest = 0;
+    slowest = 0; long_ones = 0;
     rings_before = counts.bound_self;
     extern uint32_t vita_sound_us, vita_sound_waited_us;
     extern int vita_idle(uint64_t us[4]);
@@ -213,6 +215,17 @@ static void timing(void)
                    (vita_static_counts[0] - sent[0]) / pictures, (vita_static_counts[2] - sent[2]) / pictures, vita_static_counts[1], vita_static_counts[3],
                    (vita_static_counts[4] - sent[4]) / pictures, vita_static_counts[5], vita_static_counts[6]);
     memcpy(sent, vita_static_counts, sizeof sent);
+    extern unsigned vita_node_counts[4];
+    static unsigned node[3];
+    if (since) say("vita direct: %u nodes a picture without a packet, %u batches; %u as packets after all; %u meshes that cannot",
+                   (vita_node_counts[0] - node[0]) / pictures, (vita_node_counts[1] - node[1]) / pictures, (vita_node_counts[2] - node[2]) / pictures, vita_node_counts[3]);
+    memcpy(node, vita_node_counts, sizeof node);
+    extern unsigned vita_node_packets[12];
+    static unsigned packet[12];
+    unsigned went[12];
+    for (int i = 0; i < 12; i++) { went[i] = (vita_node_packets[i] - packet[i]) / pictures; packet[i] = vita_node_packets[i]; }
+    if (since) say("vita packets: nodes a picture that went as one: %u not kept, %u special, %u extra, %u textures, %u long, %u by 0021DE28",
+                   went[0], went[1], went[5], went[6], went[8], went[10]);
     extern unsigned vita_block_counts[10];
     static unsigned blocks[10];
     if (since) say("vita blocks: %u a picture sent whole, %u of %u words; %u made after all; %u changed, %u wrong; %u words by address, %u changed there; %u words looked at in vain, %u not looked at",
@@ -263,8 +276,7 @@ static void timing(void)
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     pictures = 0;
-    host_log_drain();
-    since = now_us();   /* after drain, so a slow log flush can never self-retrigger on the next frame */
+    since = now;
 }
 
 /* ---- start ---- */
@@ -818,7 +830,7 @@ static const GsMeshSkin *skin_of(const DhdrNativeConstants *k)
 {
     uint32_t at = 0;
     if (k->flags & F_STATIC) memcpy(&at, &k->object[22], 4);
-    return at ? &vita_skins[at - 1] : NULL;
+    return at && at != GS_MESH_LEAN ? &vita_skins[at - 1] : NULL;
 }
 
 /* Vita3K copies a draw's vertices, from the first to the last it names, into a ring that a picture's meshes
@@ -904,9 +916,13 @@ static void draw_mesh(const DhdrCommand *c, uint32_t base, const float box[4], c
     const float how[4] = {look[0], look[1], fogs && !alpha_colour};
     PUT(look, how, as_is ? 4 : 2);
     if (!as_is) {
-        static const float as_they_are[22] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
+        static const float as_they_are[23] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0};
         const float *object = k->flags & F_STATIC ? k->object : as_they_are;
-        PUT(object, object, 16); PUT(tint, posed ? posed->tint : object + 16, 4); PUT(shift, object + 20, 2);
+        PUT(object, object, 16); PUT(tint, posed ? posed->tint : object + 16, 4); 
+        uint32_t lean;
+        memcpy(&lean, &object[22], 4);
+        const float shift[3] = {object[20], object[21], k->flags & F_STATIC && lean == GS_MESH_LEAN};
+        PUT(shift, shift, posed ? 2 : 3);
     }
     if (posed && s->last_skin != posed) {
         PUT(light, posed->light[0], 12); PUT(lamp, posed->lamp[0], 12); PUT(base, posed->base, 4); PUT(shine, posed->shine, 4);
@@ -1413,15 +1429,16 @@ void dhdr_surface_present(DhdrSurface *s)
     uint64_t t = now_us();
     static uint32_t last;   /* the scene the picture before ended with */
     gpu_late += (int32_t)(gpu_drawn() - last) < 0;
+    static unsigned swaps;
+    static int hold = -1;   /* DHD_VITA_HOLD=n: the n-th picture stays, for the same scene drawn by two settings */
+    if (hold < 0) { const char *v = getenv("DHD_VITA_HOLD"); hold = v ? atoi(v) : 0; }
+    screen_quiet = (int)swaps + 4 < hold && swaps % 64;
     vita_drawing_at = 0x20000;
     screen_swap();
     last = scene_now - 1;
     vita_drawing_at = 0;
-    static unsigned swaps;
     if (++swaps == 8) test_read();
     look();
-    static int hold = -1;   /* DHD_VITA_HOLD=n: the n-th picture stays, for the same scene drawn by two settings */
-    if (hold < 0) { const char *v = getenv("DHD_VITA_HOLD"); hold = v ? atoi(v) : 0; }
     if (hold && swaps == (unsigned)hold) { say("vita hold: picture %d stays", hold); for (;;) sceKernelDelayThread(1000000); }
     spent[2] += now_us() - t;
     timing();

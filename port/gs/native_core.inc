@@ -2572,6 +2572,29 @@ static void native_mesh_constants(NativeConstants *k, const GsMeshHeader *h, con
 #endif
 }
 
+#ifdef __vita__
+/* A kept batch's indices, from its own first vertex, into the picture's. */
+static void native_static_indices(NativeFrame *f, uint32_t vbase, uint32_t index, unsigned n_idx)
+{
+    extern uint16_t *vita_static_indices;
+    const uint16_t *from = vita_static_indices + index;
+    uint32_t *to = f->indices + f->index_count;
+    const uint32x4_t base_v = vdupq_n_u32(vbase);
+    unsigned i = 0;
+    /* neither list is in the console's cache: a tenth of this thread's time was the wait for them */
+    for (unsigned ahead = 0; ahead < 64 && ahead < n_idx; ahead += 16) __builtin_prefetch(from + ahead);
+    for (; i + 8 <= n_idx; i += 8) {
+        if (!(i & 8)) __builtin_prefetch(from + i + 64);
+        __builtin_prefetch(to + i + 32, 1);
+        const uint16x8_t v = vld1q_u16(from + i);
+        vst1q_u32(to + i, vaddq_u32(vmovl_u16(vget_low_u16(v)), base_v));
+        vst1q_u32(to + i + 4, vaddq_u32(vmovl_u16(vget_high_u16(v)), base_v));
+    }
+    for (; i < n_idx; i++) to[i] = vbase + from[i];
+    f->index_count += n_idx;
+}
+#endif
+
 static void native_mesh(Gs *g, const uint32_t *words, size_t count)
 {
     NativeExact *gpu = g->backend;
@@ -2636,31 +2659,14 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
     native_reserve_indices(f, h->indices);
 #ifdef __vita__
     if (fixed) {
-        extern uint16_t *vita_static_indices;
         const GsMeshObject *object = (const GsMeshObject *)(h + 1);
-        const uint16_t *from = vita_static_indices + object->index;
-        const unsigned n_idx = h->indices;
-        const uint32_t vbase = object->vertex;
-        uint32_t *to = f->indices + f->index_count;
-        const uint32x4_t base_v = vdupq_n_u32(vbase);
-        unsigned i = 0;
-        /* neither list is in the console's cache: a tenth of this thread's time was the wait for them */
-        for (unsigned ahead = 0; ahead < 64 && ahead < n_idx; ahead += 16) __builtin_prefetch(from + ahead);
-        for (; i + 8 <= n_idx; i += 8) {
-            if (!(i & 8)) __builtin_prefetch(from + i + 64);
-            __builtin_prefetch(to + i + 32, 1);
-            uint16x8_t v = vld1q_u16(from + i);
-            uint32x4_t lo = vaddq_u32(vmovl_u16(vget_low_u16(v)), base_v);
-            uint32x4_t hi = vaddq_u32(vmovl_u16(vget_high_u16(v)), base_v);
-            vst1q_u32(to + i, lo);
-            vst1q_u32(to + i + 4, hi);
-        }
-        for (; i + 4 <= n_idx; i += 4)
-            vst1q_u32(to + i, vaddq_u32(vmovl_u16(vld1_u16(from + i)), base_v));
-        for (; i < n_idx; i++) to[i] = vbase + from[i];
-        f->index_count += n_idx;
-        f->path1 += n_idx / 3;
-        n->stats.primitives += n_idx / 3;
+        const GsMeshParts *parts = (const GsMeshParts *)(object + 1);
+        const GsMeshPart *part = (const GsMeshPart *)(parts + 1);
+        if (h->flags & GS_MESH_PARTS)
+            for (uint32_t i = 0; i < parts->count; i++) native_static_indices(f, part[i].vertex, part[i].index, part[i].indices);
+        else native_static_indices(f, object->vertex, object->index, h->indices);
+        f->path1 += h->indices / 3;
+        n->stats.primitives += h->indices / 3;
         n->stats.draws++;
         return;
     }
@@ -2671,6 +2677,14 @@ static void native_mesh(Gs *g, const uint32_t *words, size_t count)
     const unsigned n_idx = h->indices;
     uint32_t base = f->vertex_count, *o = f->indices + f->index_count;
     memcpy(f->vertices + base, v, h->vertices * sizeof *v);
+#ifdef __vita__
+    if (h->flags & GS_MESH_TEXELS) {
+        const uint64_t tex0 = g->reg[GS_TEX0_1 + ctxt];
+        const float across = 1.0f / (float)(16 << (tex0 >> 26 & 15)), down = 1.0f / (float)(16 << (tex0 >> 30 & 15));
+        GsMeshVertex *to = (GsMeshVertex *)(f->vertices + base);
+        for (unsigned i = 0; i < h->vertices; i++) { to[i].u = v[i].u * across; to[i].v = v[i].v * down; }
+    }
+#endif
     f->vertex_count += h->vertices;
 #ifdef __ARM_NEON
     {

@@ -799,6 +799,51 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   from 16), `game` dropped ~1.1-1.2 ms/picture, 30 s race stretches reached 28.7-29.4 fps (30.1 fps median, 2.5 % over 40 ms,
   max 98.2 ms). All 4,200 trace fields match in Vita3K.
 
+- Direct nodes (31 December 2026, the owner's order: the engine draws without the PS2's format, piece by piece). An unlit node of the scenery goes
+  from `scene_walk.c` (`mesh_direct`) into the queue as its mesh, matrix, colour and textures; `port/vita/draw_node.inc` draws it from the kept
+  meshes, one GS item for each texture. No VIF packet, no VU1 program. For the packets around it the node is one that was culled, so VU1's memory
+  and registers stay right. A mesh not kept yet, one with a pose or light, or one with an upload before it goes as a packet, as before.
+  In Vita3K, race picture 3,420: 121 nodes a picture direct, 106 blocks left as packets instead of 227. With and without
+  (`DHD_VITA_DIRECT=0`) that picture, 2,260 and 3,000 are the same in every pixel. `vita direct:` in the log counts them. **Not timed on the console.**
+- All of the scenery, the riders and the bikes since then (31 December 2026), each step compared in Vita3K with the same picture drawn from packets:
+  - Nodes with GS registers of their own (the blend and tests that they set for those after them too): the record brings them, sent whether the node is seen or not.
+  - Lit and turned nodes (1110, 13A0, 1510) bring their eight quads of light; the riders bring their bones too, and their parts go one behind another in one item.
+  - See-through nodes keep their place: the record waits in the sorted list behind a CALL tag marked `NODE_TAG`, by which `graphics_feed` knows it.
+  - Trees (28E0; 2748 when near, all in view and of one colour: raw colour, constant fog) and sprites that face the camera (2CE0, 2BC0): kept as quads whose
+    corners the vertex shader moves in clip space (`GS_MESH_LEAN`, `shift.z`). A sprite's texture coordinates are texels (FST), kept as parts of
+    its texture, whose size is kept with it (`MeshStatic.size`).
+  - A kept block may come again after another setup than the one it was kept with: 2738 leaves VI13 at 0x4E9, which was no native loop, and the VU
+    then ran a batch whose memory had never been filled and did not end (field 1,143, only with `DHD_VITA_DIRECT=0`). `block_loop` asks now.
+  - Meshes are looked at every time until they are kept (`block_place`), and one recorded again counts as seen.
+  In race pictures 2,260 / 3,000 / 3,420: 410 / 275 / 276 nodes a picture direct, 14 / 4 / 4 as packets (new in view: their first pictures teach the store), 0 that cannot be.
+  Pixels unlike the packets': 0 at 1,300, 2,260 and 2,600; 414 at 3,000 and 3,420, by 5 of 255 at most (the VU rounds a sprite's corner to 1/16).
+  The kept meshes themselves, direct or not, differ from the VU's by up to 60 at 1,300 and 2,600, as before this work (`DHD_VITA_NO_STATIC=1` with `DHD_VITA_BLOCKS=0`: none).
+  - Particles (`particles.inc`, `DHD_VITA_PARTICLES=0`: the VU's): the trails (2E48) and the clouds (0E10) are built from the program's data as mesh items, without VU1.
+    `test_particles.c` compares both with the programs themselves: within 0.2 of a pixel. 0E10 kicks 49 sprites at a time; when a packet's last one is hidden the
+    next gets a step twice and comes bigger and brighter, and so it does here. The bursts (29C0 with 2CE8) and 02D0's still run as C, and their packet of sprites
+    becomes a mesh item (`particles_packet`; w carries a sprite's fog).
+  - Posed nodes without light (`POSE_PLAIN`: the riders at the start and in the fly-by) and nodes of several bone transfers. Their pools bring no normals: what another
+    model left at 373 was in their keys, so each picture had a new pose and none was kept (1,345 poses at 2,600, now some 200).
+    At 1,300 the VU thread went from 2.5 to 1.2 ms a picture in Vita3K.
+  Pictures 1,300, 1,700, 2,260, 2,600, 3,000 and 3,420 against the build before the particles: 0 to 421 pixels unlike, by 8 of 255 at most, but for a trail seen from its
+  edge (3,000 and 3,420: 8,900 pixels, 669 of them by 16 to 63) and the snow at 2,260 (59,000 pixels by 1 or 2, 79 by 5 to 13: many see-through layers).
+  The HUD needed nothing: at 3,420 it is 1CB0's kept meshes. The GIF packets left there set registers (some 150 of 16 to 24 words, 0.08 ms), but for a few full sprites
+  (the glare's texture, the clear). Not seen in any of these pictures, so still packets: special nodes (`flags & 0xE`), nodes with extra words, and `func_0021DE28`'s.
+  `DHD_VITA_DIRECT=0` now leaves before the packet list is touched: until then it sent waiting uploads early, and the EE's memory differed from field 15. With it and
+  `DHD_VITA_PARTICLES=0`, against the build before the direct nodes, 3,000 fields of a race: memory, scratchpad, hardware registers, CPU, GS memory and sound equal; VU memory and the GS stream not.
+  The VU1 path stays: a mesh's first picture goes through it, and that is what fills the store. **None of it timed on the console.**
+- `DHD_VITA_HOLD=n` shows only every 64th picture on the way to n: the emulator's window waits for the Mac's screen, which fell to 9 a second when it was locked. A comparison takes 25 s.
+- The log has a thread of its own (`log_vita.inc`): the race waited for its file to be opened again every 3 s. Not confirmed on the console.
+- The state trace differs with direct nodes: at fields 666, 1,700 and 4,200, 53 to 214 words of the EE's memory, which are the two packet lists and
+  the pointers to them, the game's load meter (`D_0029E3E0` to `D_0029E3F8`) and the sound's two command buffers, whose turn follows the
+  frame clock's kernel calls. CPU, GS memory and sound are equal in all 4,200 fields; with `DHD_VITA_DIRECT=0` all columns are. The meter feeds
+  only the scene's own detail (`func_0020EE30`). So compare game changes with `DHD_VITA_DIRECT=0`.
+- No 30 fps limit any more (31 December 2026, the owner's order): `DHD_FPS` and `DHD_FPS_MAX` are 60, the screen's rate, and `screen_show` holds no
+  picture for a second refresh. The step follows real time, up to two fields, so under 30 the game still runs slow. The start of a race
+  keeps two fields a step (`whole_step`), or a console under 60 would count down in slow motion. In Vita3K a race at 58 to 59.5 fps, the
+  game's clock at 0.999 of real time and the sound at 1.002. `DHD_FPS=30` in `vita.txt` brings the even 30 back. **Not on the console yet:**
+  between 30 and 60 the pictures stay one or two refreshes in turn, which may look less even than a steady 30.
+
 ## Next
 
 The state on 2026-12-29, after release 0.1.2:

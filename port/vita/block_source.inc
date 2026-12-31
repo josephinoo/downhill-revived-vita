@@ -6,10 +6,19 @@
    Once every eighth has been seen the same, only one turn in BLOCK_REST compares: a race found one change in all.
    shortcut: a change of a few words shows up to BLOCK_PARTS * BLOCK_REST turns late (a second); DHD_VITA_BLOCKS=2 hashes everything. */
 enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001, BLOCK_PARTS = 8, BLOCK_REST = 4, BLOCK_GONE = 600 };
-typedef struct { uint32_t at, words, hash[2], part[BLOCK_PARTS], used; uint8_t known, turn, texture; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_* */
+typedef struct { uint32_t at, words, hash[2], part[BLOCK_PARTS], used, store; uint16_t kept; uint8_t known, turn, texture; _Atomic uint8_t direct; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_*; kept, store, direct: draw_node.inc's */
+enum { NODE_FITS = 1, NODE_NOT = 2, NODE_LIT = 3, NODE_BONES = 4, NODE_TREES = 5, NODE_SPRITES = 6 };
 static BlockSource block_sources[BLOCK_SOURCES];
 static uint32_t block_now;   /* pictures shown: a place not used for BLOCK_GONE of them is given to another block */
-static inline BlockSource *block_source(uint32_t at, uint32_t words) { return &block_sources[(at >> 4 ^ at >> 17 ^ words * 5) % BLOCK_SOURCES]; }
+/* Its own of two places, or the one it may have: the first, unless a block that still comes has that. */
+static inline BlockSource *block_source(uint32_t at, uint32_t words)
+{
+    const uint32_t place = (at >> 4 ^ at >> 17 ^ words * 5) % BLOCK_SOURCES;
+    BlockSource *const a = &block_sources[place], *const b = &block_sources[place ^ BLOCK_SOURCES / 2];
+    if (a->at == at && a->words == words) return a;
+    if (b->at == at && b->words == words) return b;
+    return atomic_load_explicit(&a->state, memory_order_relaxed) == SOURCE_READY && block_now - a->used < BLOCK_GONE ? b : a;
+}
 int vita_block_steady(uint32_t at, uint32_t words)
 {
     static int on = -1;
@@ -94,4 +103,5 @@ static void block_source_seen(uint32_t at, uint32_t words, const uint32_t hash[2
     }
     atomic_store_explicit(&s->state, 0, memory_order_release);
     s->at = at; s->words = words; s->hash[0] = hash[0]; s->hash[1] = hash[1]; s->known = 0; s->texture = 0;
+    atomic_store_explicit(&s->direct, 0, memory_order_release);
 }

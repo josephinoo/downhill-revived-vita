@@ -2,15 +2,19 @@
    bytes over 255 (gxm_render.c draw_mesh; native.wgsl native_mesh_vertex is the reference). */
 void main(float4 position, float3 texcoord, float4 color, uniform float4 wvp[4], uniform float4 box, uniform float4 texmat,
           uniform float4 place, uniform float4 fog, uniform float4 by, uniform float4 add, uniform float2 look,
-          uniform float4 object[4], uniform float4 tint, uniform float2 shift,
+          uniform float4 object[4], uniform float4 tint, uniform float3 shift,
           float4 out vPosition : POSITION, float2 out vTexcoord : TEXCOORD0, float out vFog : TEXCOORD1,
           float4 out vColor : TEXCOORD2, float out left : CLP0, float out top : CLP1, float out right : CLP2,
           float out bottom : CLP3, float out front : CLP4)
 {
-    /* a static mesh's pool position by its object's matrix; the identity for the others */
-    position = object[0] * position.x + object[1] * position.y + object[2] * position.z + object[3] * position.w;
+    /* a static mesh's pool position by its object's matrix; the identity for the others. shift.z: 1 for the quads
+       that face the camera, whose texcoord.z and position.w are the way from their point, in clip space */
+    float2 lean = shift.z * float2(texcoord.z, position.w);
+    position = object[0] * position.x + object[1] * position.y + object[2] * position.z + object[3] * (position.w + shift.z * (1.f - position.w));
+    position.xy += lean;
+    texcoord.z += shift.z - lean.x;
     color = min(color * tint, 1.f);
-    texcoord.xy += shift;
+    texcoord.xy += shift.xy;
     float w = position.w;
     /* pixels and depth, still times w. Before the near bound (fog.w; 0: the VU thread clipped there) the depth stays
        as it is, so that the cut at the bound gets the line's own */

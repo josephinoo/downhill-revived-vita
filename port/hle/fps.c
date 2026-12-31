@@ -207,7 +207,7 @@ void port_fps_race_step(void)
 /* The field grid of an offline race (finding 142; port/hle/replay.c says why). The race asks for
    it every update (port_clock_grid), and the next step follows it:
    GRID_WHOLE   from the load to GO: one field a step, pictures every 1/60 s (two and 1/30 s
-                where DHD_FPS_MAX is under 60, the Vita);
+                where DHD_FPS_MAX is under 60 or DHD_SOUND_WALL=1, the Vita);
    GRID_RECORD  from GO: the step is chosen when a field ends, as a code in 1/120 field, and kept
                 until the next field ends; the wall time not stepped stays owed (time conserved);
    GRID_PLAY    a replay: each step is the recorded code (port_clock_force), and the pictures
@@ -218,7 +218,8 @@ void port_fps_race_step(void)
 #define CODE_FIELD 120
 #define CODE_MOST 240  /* two fields */
 static int grid, grid_asked, grid_seen;
-static int whole_step(void) { return port_fps_max()<60 ? 2 : 1; }  /* GRID_WHOLE's fields */
+/* GRID_WHOLE's fields: these steps are no wall time, so a machine that can't hold 60 would start its races in slow motion */
+static int whole_step(void) { return port_fps_max()<60 || sound_most()>MOST_FIELDS/60 ? 2 : 1; }
 static int grid_code=CODE_FIELD, grid_phase, grid_phase_before, grid_anim, grid_ended;
 
 void port_clock_grid(int mode) { grid_asked=mode; grid_seen=1; }
@@ -291,7 +292,7 @@ void port_clock_force(int code)
     D_0029E3D8+=whole;
 }
 
-/* The highest selectable rate: 240, or DHD_FPS_MAX when lower (the browser keeps 144, the Vita 30). At 240 an
+/* The highest selectable rate: 240, or DHD_FPS_MAX when lower (the browser keeps 144, the Vita 60). At 240 an
    update is 256 animation subticks (port_animation_step); keep the cap far below 1024. */
 int port_fps_max(void)
 {

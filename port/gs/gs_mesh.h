@@ -24,6 +24,9 @@ enum {
     GS_MESH_TEXTURE = 2,           /* ad[] holds the batch's A+D texture qwords (TEX0, TEX1, MIPTBP1, TEXFLUSH) */
     GS_MESH_TWO_SIDED = 4,         /* no back-face culling (the loop draws both sides) */
     GS_MESH_STATIC = 8,            /* the Vita: no vertices, a GsMeshObject; they are in GPU memory (port/vita/mesh_static.inc) */
+    GS_MESH_PARTS = 16,            /* the Vita, with GS_MESH_STATIC: a GsMeshParts follows, a whole node's batches (port/vita/draw_node.inc) */
+    GS_MESH_KEEP_PRIM = 32,        /* the Vita: drawn with the PRIM that is there */
+    GS_MESH_TEXELS = 64,           /* the Vita: u and v in sixteenths of a texel, of the texture that is there */
     GS_MESH_MAX_VERTICES = 64,     /* a batch's strip */
     /* An item's vertices: the strip's, then those of the fans the loop's clipper makes of the
        triangles that cross the near bound (vu1_mesh.inc, finding 253): at most 9 a triangle. */
@@ -52,9 +55,12 @@ typedef struct {
 typedef struct {
     float matrix[16];              /* the loop's (vf1..vf4), column by column */
     float tint[4], shift[2];       /* the colour's scale, the texture's offset */
-    uint32_t skin;                 /* 0, or 1 + its GsMeshSkin's place in vita_skins: a posed or lit object */
+    uint32_t skin;                 /* 0, or 1 + its GsMeshSkin's place in vita_skins: a posed or lit object; GS_MESH_LEAN: the vertices' uz and w move them in clip space */
     uint32_t vertex, index;        /* its first in vita_static_vertices, vita_static_indices */
 } GsMeshObject;
+#define GS_MESH_LEAN 0x80000000u
+typedef struct { uint32_t clamp[4], count; } GsMeshParts;      /* CLAMP_1, as an A+D qword; then count GsMeshPart */
+typedef struct { uint32_t vertex, index, indices; } GsMeshPart;
 enum { VITA_STATIC_VERTICES = 786432 };   /* 24 MiB */
 /* A posed or lit object (a rider, a bike): its vertices as the pool and the strip give them, in the same memory... */
 typedef struct {

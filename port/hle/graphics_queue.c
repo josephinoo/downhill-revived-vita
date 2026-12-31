@@ -45,6 +45,7 @@ enum { RING_BYTES = 8 * 1024 * 1024 };
 #endif
 
 enum { UNIT_BY_ADDRESS = 0x100 };   /* the Vita: VIF1's, without its words: they are still at guest address padding */
+enum { UNIT_NODE = 4 };             /* the Vita: a node drawn direct (../vita/draw_node.inc) */
 typedef struct { uint32_t bytes, unit, words, padding; } Packet;
 static uint8_t *ring;
 static SDL_Thread *worker;
@@ -301,6 +302,9 @@ static void execute(unsigned unit, const uint32_t *words, unsigned count)
         gs_feed(&gs, 3, words, count);
 #endif
     }
+#ifdef __vita__
+    else if (unit == UNIT_NODE) { extern void vita_node(const uint32_t *item, uint32_t count); vita_node(words, count); }
+#endif
     else vif_feed((int)unit, words, count);
 #if !defined(GRAPHICS_QUEUE_TEST) || defined(GS_QUEUE_TEST)
     if (gs_worker) gs_batch_end();
@@ -430,6 +434,18 @@ void graphics_feed(int unit, uint32_t guest_words, uint32_t count)
 {
     const uint32_t *words = GUEST(guest_words);
     if (unit == 0) { vif_feed(unit, words, count); return; }
+#ifdef __vita__
+    if (unit == 1 && words[0] == 0x45444F4Eu && count > 6) {   /* a see-through one from its list (scene_walk.c, NODE_TAG), asked for before */
+        feed_words(UNIT_NODE, words + 2, 0, count - 6);
+        return;
+    }
+    if (unit == UNIT_NODE) {   /* its first four words only ask: the first is the answer; 0, the game sends it as a packet */
+        extern int vita_node_ready(uint32_t at, uint32_t words, uint32_t kind);
+        extern unsigned vita_node_packets[12];
+        if (!count) { vita_node_packets[guest_words]++; return; }
+        if (count == 4) { *(uint32_t *)GUEST(guest_words) = (uint32_t)vita_node_ready(words[1], words[2], words[3]); return; }
+    }
+#endif
     feed_words(unit, words, unit == 1 ? guest_words : 0, count);
 }
 
@@ -456,7 +472,7 @@ static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uin
     if (!worker) { execute((unsigned)unit, words, count); return; }
 #ifdef __vita__
     extern int vita_block_steady(uint32_t at, uint32_t words);   /* ../vita/mesh_blocks.inc: no copy of those */
-    const int by_address = unit == 1 && guest_addr && count >= 64 && vita_block_steady(guest_addr, count);
+    const int by_address = unit == 1 && guest_addr && count >= 16 && vita_block_steady(guest_addr, count);
 #else
     enum { by_address = 0 };
 #endif

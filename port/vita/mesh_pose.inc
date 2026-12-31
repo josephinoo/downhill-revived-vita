@@ -3,11 +3,12 @@
    never change, only the bones and the light: so the vertices are kept too, as the game sends them, and a picture
    sends the bones in use and the light (GsMeshSkin). The shader (shaders/skin_v.cg) does the pass and the loop, and
    the VU runs neither. DHD_VITA_SKINS=0: it does. */
-enum { POSES = 4096, POSE_NONE = 0, POSE_ONE = 1, POSE_THREE = 3, POSE_NO_BONE = 255 };
+enum { POSES = 4096, POSE_NONE = 0, POSE_ONE = 1, POSE_THREE = 3, POSE_PLAIN = 4 /* with one of those: no light, so the pool comes without normals */, POSE_NO_BONE = 255 };
 typedef struct {
     uint32_t key[4];           /* the pool's words, the kind and the count with them */
     uint8_t state;             /* 0 free, 1 good, 2 the VU's: a form the shader does not have */
     uint8_t kind, bones;       /* bones a vertex; bones in use */
+    uint8_t plain;             /* POSE_PLAIN or 0 */
     uint16_t entries;
     uint8_t from[GS_MESH_BONES], to[32];   /* a bone in use: its place in data 856 and up; and back (in fours of qwords) */
 } MeshPose;
@@ -22,6 +23,7 @@ static MeshPose *block_pose;   /* mesh_blocks.inc: the pose when already known *
 /* The pose of the pool in VU1's memory; NULL for one the shader does not have. */
 static MeshPose *mesh_pose_find(const ps2_q128 *m, unsigned kind)
 {
+    const unsigned plain = kind & POSE_PLAIN;   /* 373 and up then holds what another model left */
     const unsigned n = m[180].w[3] & 0xFFFF;   /* the passes count with it (03E8, 0638, 1260) */
     if (n < 1 || n > 192) return NULL;
     if (!mesh_poses) {
@@ -33,7 +35,7 @@ static MeshPose *mesh_pose_find(const ps2_q128 *m, unsigned kind)
     uint32x4_t a = {n, kind, 0, 1}, b = vdupq_n_u32(2);
     for (unsigned k = 0; k < n; k++) {
         a = vmlaq_u32(vandq_u32(vld1q_u32(m[181 + k].w), all), a, by);
-        b = vmlaq_u32(vandq_u32(vld1q_u32(m[373 + k].w), three), b, by);
+        if (!plain) b = vmlaq_u32(vandq_u32(vld1q_u32(m[373 + k].w), three), b, by);
     }
     a = vmlaq_u32(b, a, by);
     a = veorq_u32(a, vshrq_n_u32(a, 15));
@@ -45,7 +47,8 @@ static MeshPose *mesh_pose_find(const ps2_q128 *m, unsigned kind)
         if (!mesh_poses[at].state || !memcmp(mesh_poses[at].key, key, sizeof key)) e = &mesh_poses[at];
     if (!e) return NULL;
     if (e->state) return e;
-    *e = (MeshPose){.kind = (uint8_t)kind, .entries = (uint16_t)n, .state = 1};
+    kind &= ~POSE_PLAIN;
+    *e = (MeshPose){.kind = (uint8_t)kind, .plain = (uint8_t)plain, .entries = (uint16_t)n, .state = 1};
     memcpy(e->key, key, sizeof key);
     uint32_t used = 0;
     for (unsigned k = 0; k < n; k++) {
@@ -54,7 +57,7 @@ static MeshPose *mesh_pose_find(const ps2_q128 *m, unsigned kind)
             if (bone % 4) e->state = 2;
             used |= 1u << bone / 4;
         }
-        for (unsigned i = 0; i < 3; i++) if (m[373 + k].sw[i] != (int16_t)m[373 + k].sw[i]) e->state = 2;
+        for (unsigned i = 0; i < 3 && !plain; i++) if (m[373 + k].sw[i] != (int16_t)m[373 + k].sw[i]) e->state = 2;
     }
     for (unsigned i = 0; i < 32; i++) {
         if (!(used >> i & 1)) continue;
@@ -85,32 +88,42 @@ static void mesh_pose_vertex(GsMeshSkinVertex *v, const MeshPose *e, const ps2_q
         const uint32_t bone = k < 3 ? at->w[k] : m[181 + turned].w[0];
         v->bone[k] = k < e->kind || (k == 3 && e->kind) ? (uint8_t)(e->to[(bone & 0x7F) / 4] * 4) : 0;
         /* (0640 writes no light for the last but one: next to nothing in the place's whole numbers) */
-        v->normal[k] = k < 3 && !(e->kind == POSE_ONE && i + 2 == e->entries) ? (int16_t)m[373 + lit].sw[k] : 0;
+        v->normal[k] = k < 3 && !e->plain && !(e->kind == POSE_ONE && i + 2 == e->entries) ? (int16_t)m[373 + lit].sw[k] : 0;
     }
 }
 
-/* The bones in use, the light and the loop's colours, from VU1's memory, for the shader. */
-static void mesh_pose_take(MeshPose *e, const ps2_q128 *m)
+/* The bones in use (all of them: at bones), the light and the loop's colours, from VU1's memory, for the shader: their place in vita_skins.
+   loop: VI13's; scale: VF31. */
+static uint32_t mesh_pose_skin(const MeshPose *e, const ps2_q128 *m, unsigned loop, const float *scale, const ps2_q128 *bones)
 {
     static uint32_t turn;
     static const float ones[4] = {1, 1, 1, 1};
-    const unsigned loop = vu1.vi[13];
-    GsMeshSkin *s = &vita_skins[mesh_posed_skin = turn++ % VITA_SKINS];
+    const int lit = loop == 0x20C || loop == 0x260, plain = !lit && loop != 0x288;   /* plain: a prelit loop's, posed only */
+    const uint32_t place = turn++ % VITA_SKINS;
+    GsMeshSkin *s = &vita_skins[place];
     const float32x4_t fixed = vdupq_n_f32(1 / 4096.0f), byte = vdupq_n_f32(1 / 255.0f), d1015 = vld1q_f32(m[1015].f);
     for (unsigned i = 0; i < 3; i++) {
         vst1q_f32(s->light[i], vmulq_f32(vld1q_f32(m[6 + i].f), fixed));   /* the normals' ITOF12 is done here, once */
-        vst1q_f32(s->lamp[i], loop == 0x288 ? vdupq_n_f32(0) : vsetq_lane_f32(0, vmulq_lane_f32(vld1q_f32(m[17 + i].f), vget_high_f32(d1015), 1), 3));
+        vst1q_f32(s->lamp[i], !lit ? vdupq_n_f32(0) : vsetq_lane_f32(0, vmulq_lane_f32(vld1q_f32(m[17 + i].f), vget_high_f32(d1015), 1), 3));
     }
-    if (loop == 0x288) s->lamp[0][3] = s->lamp[1][3] = 1;   /* 1510: ^16, and the colour without the lamps */
-    vst1q_f32(s->tint, vld1q_f32(loop == 0x288 ? vu1.vf[31].f : loop == 0x20C ? m[5].f : ones));
-    vst1q_f32(s->base, loop == 0x288 ? vdupq_n_f32(0) : vsetq_lane_f32(0, vmulq_f32(d1015, byte), 3));
-    vst1q_f32(s->shine, vmulq_f32(vld1q_f32(m[20].f), byte));
-    for (unsigned i = 0; i < e->bones; i++) memcpy(s->bones[4 * i], m[856 + 4 * e->from[i]].f, 64);
+    if (!lit) s->lamp[0][3] = s->lamp[1][3] = 1;   /* 1510: ^16, and the colour without the lamps */
+    vst1q_f32(s->tint, vld1q_f32(plain ? (loop == 0x0E0 || loop == 0x2FE ? ones : scale) : loop == 0x288 ? scale : loop == 0x20C ? m[5].f : ones));
+    vst1q_f32(s->base, !lit ? vdupq_n_f32(0) : vsetq_lane_f32(0, vmulq_f32(d1015, byte), 3));
+    vst1q_f32(s->shine, plain ? vdupq_n_f32(0) : vmulq_f32(vld1q_f32(m[20].f), byte));
+    for (unsigned i = 0; i < e->bones; i++) memcpy(s->bones[4 * i], bones[4 * e->from[i]].f, 64);
     if (!e->bones) {
         static const float still[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
         memcpy(s->bones, still, sizeof still);
     }
     s->rows = e->bones ? 4 * e->bones : 4;
+    vita_static_counts[4]++;
+    return place;
+}
+
+/* The same for the pass that would have run: what its batches are drawn with. */
+static void mesh_pose_take(MeshPose *e, const ps2_q128 *m)
+{
+    const GsMeshSkin *s = &vita_skins[mesh_posed_skin = mesh_pose_skin(e, m, vu1.vi[13], vu1.vf[31].f, m + 856)];
     if (e->kind) mesh_reach = 0;
     else {
         static GsMeshSkin before;
@@ -120,6 +133,5 @@ static void mesh_pose_take(MeshPose *e, const ps2_q128 *m)
         if (!alike) memcpy(&before, s, lit_bytes);
     }
     mesh_posed = e;
-    vita_static_counts[4]++;
 }
 

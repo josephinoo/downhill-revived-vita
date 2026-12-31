@@ -369,9 +369,15 @@ static int mesh_kick_watch;   /* DHD_NATIVE_VU1_CHECK: a shadow batch runs (vu1_
 static uint64_t *mesh_emulated_kicks;   /* DHD_VU1_EMULATED: the running kind's kicks (vu1_mesh.inc) */
 static void mesh_kicked(unsigned qword);
 
+#ifdef __vita__
+static int particles_on(void), particles_packet(unsigned at);
+#endif
 static int kick(void *opaque, unsigned qword)
 {
     (void)opaque;
+#ifdef __vita__
+    if (particles_on() && particles_packet(qword & 1023)) return 0;
+#endif
     if (layout.run) layout_kick(qword);
     if (mesh_kick_watch) mesh_kicked(qword);
     if (mesh_emulated_kicks) ++*mesh_emulated_kicks;
@@ -655,6 +661,7 @@ static int vita_vu1_run(const Vif *v, uint32_t addr)
     }
     return ps2_vu1_run(&vu1, addr, v->top, v->itop, kick, NULL);
 }
+#include "../vita/particles.inc"
 #endif
 static void run_micro(Vif *v, uint32_t addr)
 {
@@ -717,6 +724,8 @@ static void run_micro(Vif *v, uint32_t addr)
 #ifdef __vita__
     if (posed) {
         /* a rider's or a bike's pass: the shader does it (mesh_static.inc) */
+    } else
+    if (particles_run(addr, is_mscnt)) {
     } else
 #endif
     if (packet_program(addr, is_mscnt, v->top, v->itop, vu1_diag_traced)) {
@@ -1211,6 +1220,7 @@ static uint32_t command(Vif *v, uint32_t code, int watched)
 
 #if defined(__vita__) && !defined(DHD_VIF0_ONLY)
 #include "../vita/mesh_blocks.inc"
+#include "../vita/draw_node.inc"
 #endif
 
 static void vif_words(Vif *v, const uint32_t *words, uint32_t n);

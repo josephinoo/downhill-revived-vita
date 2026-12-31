@@ -145,6 +145,8 @@ int host_fseek(FILE *f, long long offset, int whence)
     return seek64(f, offset, whence) < 0 ? -1 : 0;
 }
 
+#include "log_vita.inc"
+
 unsigned long host_last_error(void) { return (unsigned long)errno; }
 
 /* The data folder stands for the executable's: dhd.ini, saves and dhd.log go there. */
@@ -156,7 +158,6 @@ unsigned host_exe_path(char *out, unsigned size)
 
 void host_exit(int code)
 {
-    void host_log_drain(void);
     host_log_drain();
     fflush(NULL);
     sceKernelExitProcess(code);

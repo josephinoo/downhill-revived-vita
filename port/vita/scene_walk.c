@@ -46,61 +46,10 @@ PS2_INLINE uint32_t as_bits(float x) { rc_fpr f; f.f = x; return (uint32_t)f.w; 
 
 enum { UNPACK_1 = 0x6C010014, UNPACK_LIGHT = 0x6C0103F7, UNPACK_4 = 0x6C040000 };
 
-/* func_0021CC44: the packet of node n into list's buffer; what 0x94 of the scratchpad holds. */
-static uint32_t mesh_packet(uint32_t list, int fresh, uint32_t n, uint32_t matrix, uint32_t extra, int near_kind, float fade)
+/* Three quads at p: the VIF code of the two that follow, node n's texture offset and depth scale, its colour. 1: the colour is plain white. */
+static uint32_t mesh_colour(uint32_t p, uint32_t n, uint32_t model, float fade)
 {
-    const uint32_t head = U32(list, 8), flags = U32(n, 4), turned = flags & 0x2000, textures = flags >> 16 & 7;
-    const int32_t code = S16(n, 0x3C);
-    uint32_t p = head + 16;
-    I64(PAD, 0x80) = (uint64_t)(int64_t)(int32_t)head;
-    U32(head, 12) = 0;
-    if (turned || fresh) {
-        SQ(p, 0, VF(1)); SQ(p, 0x10, VF(2)); SQ(p, 0x20, VF(3)); SQ(p, 0x30, VF(6));
-        p += 0x40;
-        U32(head, 12) = UNPACK_4;
-        if (flags & 0x2100) {
-            const uint32_t lamp = U32(PAD, 0x38), rows = MATRICES(LOW(matrix)) + 0xF00;
-            copy_quad(p, 0, PAD, 0x190);
-            copy_quad(p, 0x10, rows, 0); copy_quad(p, 0x20, rows, 0x10); copy_quad(p, 0x30, rows, 0x20);
-            p += 0x40;
-            put_quad(p, 0, 0, 0, 0, UNPACK_LIGHT);
-            if (lamp && U32(PAD, 0x8C)) {
-                copy_quad(p, 0x10, lamp, 0x20);
-                FPRW(3) = I32(lamp, 0x2C);
-            } else put_quad(p, 0x10, 0, 0, 0, 0x3F800000);   /* and the scale is what $f3 was left with */
-            p += 0x20;
-            uint32_t scale = 0x3F800000;
-            if (turned) {
-                scale = U32(n + textures * 16, 0x60);
-                if (U32(PAD, 0x2A8)) scale = U32(PAD, 0x2A8);
-            }
-            const uint32_t by = as_bits(rc_float_mul(as_float(scale), FPR(3)));
-            put_quad(p, 0, 0, 0, 0, UNPACK_1);
-            put_quad(p, 0x10, by, by, by, 0);
-            p += 0x20;
-        }
-    }
-    const uint32_t model = U32(PAD, 0xB8);
-    const int32_t which = (int8_t)code;
-    const uint32_t mesh = which < 0 ? (uint32_t)(code >> 8 << 4) + n : U32(U32(model, 0x18) + which * 4, 0);
-    U32(head, 8) = 0x10000000;
-    U32(head, 4) = mesh & ADDRESS;
-    if (!turned) {
-        put_quad(p, 0, 0, 0, 0, UNPACK_1); put_quad(p, 0x10, 0, 0, 0, 0);
-        p += 0x20;
-    }
-    if (textures) {
-        copy_quad(p, 0, PAD, 0x100);
-        U8(p, 14) = flags >> 19 & 15;
-        p += 0x10;
-        U32(PAD, 0x94) = p;
-        for (unsigned k = 0; k < textures; k++, p += 0x30) {
-            const uint32_t from = n + 0x50 + k * 16;
-            put_quad(p, 0, U32(from, 0), U32(from, 4), 6, 0);
-            put_quad(p, 0x10, U32(from, 8), U32(from, 12), 0x14, 0);
-            copy_quad(p, 0x20, PAD + k * 16, 0x2C0);
-        }
-    }
+    const uint32_t flags = U32(n, 4), textures = flags >> 16 & 7;
     uint32_t plain = 1;
     float alpha = F32(n, 0x4C);
     copy_quad(p, 0, PAD, 0x1E0);
@@ -133,6 +82,71 @@ static uint32_t mesh_packet(uint32_t list, int fresh, uint32_t n, uint32_t matri
         SQ(p, 0x20, VF(13));
     }
     if (as_bits(alpha) != 0x3F800000) plain = 0;
+    return plain;
+}
+
+/* Eight quads at p: node n's light. Behind a VIF code each: the lamps' directions in its space (three), the colour round it, the highlight's strength. */
+static void mesh_light(uint32_t p, uint32_t n, uint32_t matrix)
+{
+    const uint32_t flags = U32(n, 4), lamp = U32(PAD, 0x38), rows = MATRICES(LOW(matrix)) + 0xF00;
+    copy_quad(p, 0, PAD, 0x190);
+    copy_quad(p, 0x10, rows, 0); copy_quad(p, 0x20, rows, 0x10); copy_quad(p, 0x30, rows, 0x20);
+    p += 0x40;
+    put_quad(p, 0, 0, 0, 0, UNPACK_LIGHT);
+    if (lamp && U32(PAD, 0x8C)) {
+        copy_quad(p, 0x10, lamp, 0x20);
+        FPRW(3) = I32(lamp, 0x2C);
+    } else put_quad(p, 0x10, 0, 0, 0, 0x3F800000);   /* and the scale is what $f3 was left with */
+    p += 0x20;
+    uint32_t scale = 0x3F800000;
+    if (flags & 0x2000) {
+        scale = U32(n + (flags >> 16 & 7) * 16, 0x60);
+        if (U32(PAD, 0x2A8)) scale = U32(PAD, 0x2A8);
+    }
+    const uint32_t by = as_bits(rc_float_mul(as_float(scale), FPR(3)));
+    put_quad(p, 0, 0, 0, 0, UNPACK_1);
+    put_quad(p, 0x10, by, by, by, 0);
+}
+
+/* func_0021CC44: the packet of node n into list's buffer; what 0x94 of the scratchpad holds. */
+static uint32_t mesh_packet(uint32_t list, int fresh, uint32_t n, uint32_t matrix, uint32_t extra, int near_kind, float fade)
+{
+    const uint32_t head = U32(list, 8), flags = U32(n, 4), turned = flags & 0x2000, textures = flags >> 16 & 7;
+    const int32_t code = S16(n, 0x3C);
+    uint32_t p = head + 16;
+    I64(PAD, 0x80) = (uint64_t)(int64_t)(int32_t)head;
+    U32(head, 12) = 0;
+    if (turned || fresh) {
+        SQ(p, 0, VF(1)); SQ(p, 0x10, VF(2)); SQ(p, 0x20, VF(3)); SQ(p, 0x30, VF(6));
+        p += 0x40;
+        U32(head, 12) = UNPACK_4;
+        if (flags & 0x2100) {
+            mesh_light(p, n, matrix);
+            p += 0x80;
+        }
+    }
+    const uint32_t model = U32(PAD, 0xB8);
+    const int32_t which = (int8_t)code;
+    const uint32_t mesh = which < 0 ? (uint32_t)(code >> 8 << 4) + n : U32(U32(model, 0x18) + which * 4, 0);
+    U32(head, 8) = 0x10000000;
+    U32(head, 4) = mesh & ADDRESS;
+    if (!turned) {
+        put_quad(p, 0, 0, 0, 0, UNPACK_1); put_quad(p, 0x10, 0, 0, 0, 0);
+        p += 0x20;
+    }
+    if (textures) {
+        copy_quad(p, 0, PAD, 0x100);
+        U8(p, 14) = flags >> 19 & 15;
+        p += 0x10;
+        U32(PAD, 0x94) = p;
+        for (unsigned k = 0; k < textures; k++, p += 0x30) {
+            const uint32_t from = n + 0x50 + k * 16;
+            put_quad(p, 0, U32(from, 0), U32(from, 4), 6, 0);
+            put_quad(p, 0x10, U32(from, 8), U32(from, 12), 0x14, 0);
+            copy_quad(p, 0x20, PAD + k * 16, 0x2C0);
+        }
+    }
+    const uint32_t plain = mesh_colour(p, n, model, fade);
     p += 0x30;
     if (extra) for (int32_t left = RC_GETR(MU16, extra, 12); left >= 0; left--, extra += 16, p += 16) copy_quad(p, 0, extra, 0);
     const uint32_t special = flags & 0xE;
@@ -162,6 +176,112 @@ static uint32_t mesh_packet(uint32_t list, int fresh, uint32_t n, uint32_t matri
     put_quad(p, 0x10, 0x70000000, 0, 0, 0);
     U32(list, 8) = p + 0x10;
     return U32(PAD, 0x94);
+}
+
+/* A node of the scenery drawn without the PS2's drawing hardware (finding 299, "Direct nodes"): no VIF packet, no VU1 program. What
+   draw_node.inc needs goes into the queue as it is, at the place where its packet would have been. For the packets around it the node is one
+   that was not in view, which the game's code allows at any place. 0: it has to go as a packet. */
+extern void host_service_graphics_feed(int unit, uint32_t at, uint32_t words);
+/* The list of packets to VIF1, and the other one of the two for what comes next. */
+static void list_send(void)
+{
+    U32(PAD, 0x2BC) = PAD;   /* the original goes on without a new transfer while one runs (BC0F): recompiled, none ever does */
+    func_0025A960(0);
+    U32(PAD, 0x6C) = 0;
+    const uint32_t second = U32(PAD, 0x30C), a = U32(PAD, 0x300), b = U32(PAD, 0x304);
+    RC_STORE(32, 0x10009000u, 0x20, 0);
+    U32(PAD, 0x308) = second ? a : b;
+    U32(PAD, 0x30C) = !second;
+    RC_STORE(32, 0x1000E000u, 0x10, 2);
+    RC_STORE(32, 0x1000E000u, 0x20, 2);
+    RC_STORE(32, 0x10009000u, 0x30, (second ? b : a) & ADDRESS);
+    RC_STORE(32, 0x10009000u, 0, 0x145);
+}
+/* No words: only counted, for the log (draw_node.inc has the names). */
+#define AS_PACKET(why) (host_service_graphics_feed(4, (why), 0), 0)
+/* sorted: a see-through one. Its record waits in the list behind a CALL tag marked NODE_TAG, by which graphics_feed knows it when the chain
+   gets to it (the walk over the list for the textures, func_0021B500, takes it for a packet's). What it calls is a RET behind the record. */
+#define NODE_TAG 0x45444F4Eu   /* no VIF code */
+static int mesh_direct(uint32_t list, uint32_t n, uint32_t matrix, int near_kind, uint32_t extra, uint32_t model, float fade, uint32_t sorted)
+{
+    const uint32_t flags = U32(n, 4), textures = flags >> 16 & 7;
+    const int lit = (flags & 0x2100) && !(flags & 0x1000);
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("DHD_VITA_DIRECT"); on = !v || atoi(v); }
+    if (!on) return 0;   /* before the list is touched: the state traces' reference */
+    if (flags & 0xE) return AS_PACKET(1);
+    /* extra: a FLUSH, a DIRECT and its quads, which are GS registers (blend, tests) for this node and those after it */
+    const uint32_t registers = extra ? U32(extra, 12) & 0xFFFF : 0;
+    if (extra && (U32(extra, 0) | U32(extra, 4) | (U32(extra, 8) ^ 0x11000000) | (U32(extra, 12) >> 24 & 0x7F) >> 1 ^ 0x28 || !registers || registers > 15)) return AS_PACKET(5);
+    if (textures > 4 || (flags >> 19 & 15) != textures * 3) return AS_PACKET(6);
+    const int32_t code = S16(n, 0x3C), which = (int8_t)code;
+    const uint32_t mesh = (which < 0 ? (uint32_t)(code >> 8 << 4) + n : U32(U32(model, 0x18) + which * 4, 0)) & ADDRESS, tag = U32(mesh, 0);
+    /* one transfer; or a rider's: for each part of the model a REF to its bones and one to the part */
+    const uint32_t boned = (tag >> 28 & 7) != 6;
+    uint32_t parts = 1;
+    if (boned) {
+        for (parts = 0; U32(mesh + parts * 32, 0) >> 28 == 3 && U32(mesh + parts * 32, 16) >> 28 == 3; parts++) {
+            const uint32_t bones = U32(mesh + parts * 32, 4), quads = U32(mesh + parts * 32, 0) & 0xFFFF;
+            if (parts == 8 || quads < 5 || quads > 0x81 || (quads & 3) != 1 ||
+                (U32(bones, 0) | U32(bones, 4) | (U32(bones, 8) ^ 0x15000006) | (U32(bones, 12) ^ ((quads - 1) << 16 | 0x6C000358u)))) return AS_PACKET(8);
+        }
+        if (!parts || U32(mesh + parts * 32, 0) != 0x60000000) return AS_PACKET(8);
+    }
+    if (!sorted && (U32(list, 8) ^ (U32(PAD, 0x30C) ? U32(PAD, 0x304) : U32(PAD, 0x300))) & ADDRESS) {   /* a texture's upload waits in the list: it goes first */
+        put_quad(U32(list, 8), 0, 0x70000000, 0, 0, 0);
+        U32(list, 8) += 0x10;
+        list_send();
+    }
+    const uint32_t p = U32(list, 8) + (sorted ? 16 : 0);
+    U32(p, 0) = 0;
+    U32(p, 4) = mesh + 8; U32(p, 8) = 2 + (tag & 0xFFFF) * 4;
+    copy_quad(p, 0x10, PAD, 0x1C0);
+    SQ(p, 0x20, VF(1)); SQ(p, 0x30, VF(2)); SQ(p, 0x40, VF(3)); SQ(p, 0x50, VF(6));
+    const uint32_t plain = mesh_colour(p + 0x60, n, model, fade);
+    const int near = rc_ee_add(F32(n, 0x1C), VF(30).f[0]) < F32(PAD, 0x1D0), inside = near_kind & 1;
+    /* mesh_programs' order: 0170 (back faces left out), 1708, 08B0 (all in view), 0798 (and of one colour), 18B0; the lit 1110, 13A0; the highlight's 1510; 12 and 15 the trees' 28E0, 2748; the sprites' 2CE0, 2BC0 */
+    U32(p, 12) = (flags & 0x1000 ? 0 : flags & 0x100 ? (plain && near && inside ? 6 : 5) : flags & 0x2000 ? 7 : (flags & 0x60) == 0x20 ? (plain && near && inside ? 15 : 12) : flags & 0x60 ? (plain && near && inside ? 14 : 13) : plain && near ? (inside ? 3 : 4) : inside ? 2 : 1) | textures << 8 | registers << 16;
+    uint32_t to = p + 0x90;
+    if (boned) U32(p, 12) |= (U32(mesh, 0) & 0xFFFF) >> 2 << 24;
+    for (uint32_t k = parts; k--;) {   /* only asks; the first last, whose answer stays */
+        if (boned) { U32(p, 4) = U32(mesh + k * 32, 20); U32(p, 8) = (U32(mesh + k * 32, 16) & 0xFFFF) * 4; }
+        U32(p, 0) = 0;
+        host_service_graphics_feed(4, p, 4);
+        if (!U32(p, 0)) return 0;
+    }
+    if (sorted && textures) U32(PAD, 0x94) = to;
+    for (unsigned k = 0; k < textures; k++, to += 0x30) {
+        const uint32_t from = n + 0x50 + k * 16;
+        put_quad(to, 0, U32(from, 0), U32(from, 4), 6, 0);
+        put_quad(to, 0x10, U32(from, 8), U32(from, 12), 0x14, 0);
+        copy_quad(to, 0x20, PAD + k * 16, 0x2C0);
+    }
+    for (unsigned q = 0; q < registers; q++, to += 0x10) copy_quad(to, 0, extra + 0x10 + q * 16, 0);
+    if (lit) {
+        mesh_light(to, n, matrix);
+        if (!(flags & 0x2000)) put_quad(to, 0x70, 0, 0, 0, 0);   /* as mesh_packet's last word on it */
+        to += 0x80;
+    }
+    const uint32_t same = to - p;
+    for (uint32_t k = 0; k < parts && boned; k++) {   /* the parts one behind the other, each with all of it */
+        const uint32_t bones = U32(mesh + k * 32, 4), quads = (U32(mesh + k * 32, 0) & 0xFFFF) - 1;
+        if (k) {
+            for (uint32_t q = 0; q < same; q += 16) copy_quad(to, q, p, q);
+            U32(to, 4) = U32(mesh + k * 32, 20); U32(to, 8) = (U32(mesh + k * 32, 16) & 0xFFFF) * 4;
+            U32(to, 12) = (U32(p, 12) & 0xFFFFFF) | quads >> 2 << 24;
+            to += same;
+        }
+        for (uint32_t q = 0; q < quads; q++, to += 16) copy_quad(to, 0, bones + 16 + q * 16, 0);
+    }
+    if (sorted) {
+        put_quad(to, 0, 0x60000000, 0, 0, 0);
+        to += 0x10;
+        put_quad(p, -16, 0x50000000 | (to - p) >> 4, (to - 16) & ADDRESS, NODE_TAG, 0);
+        U32(list, 8) = to;
+        return 1;
+    }
+    host_service_graphics_feed(4, p, (to - p) / 4);
+    return 1;
 }
 
 /* func_0021D194: the packet at `packet` into the list of its depth. */
@@ -248,29 +368,22 @@ static void mesh_node(uint32_t n, uint32_t frame, uint32_t depth, uint32_t matri
     }
     if (rider) U8(rider, 5) = seen;
     U32(PAD, 0xC0) = list;
-    if (other) { func_0021DE28(n, model); return; }
+    if (other) { AS_PACKET(10); func_0021DE28(n, model); return; }
     const uint32_t textures = flags >> 16 & 7;
     if (!rider && !(flags & 0x260)) func_0021D250(n, model, view, 0);
     if (!sorted) {
         for (unsigned k = 0; k < textures && k < 4; k++) func_0021B668(RC_GETR(MU16, n + k * 2, 8), n + 0x50 + k * 16, list, PAD + 0x2C0 + k * 16);
+        if (mesh_direct(list, n, matrix, near_kind, extra, model, fade, 0)) {
+            U32(PAD, 0x2BC) = PAD; U32(PAD, 0x6C) = 0;
+            U32(PAD, 0x2B4)++;
+            return;
+        }
         const uint32_t place = matrix >> 16;
         const int fresh = U32(PAD, 0x4C) != place;
         if (fresh) U32(PAD, 0x4C) = place;
         U32(PAD, 0x6C)++;
         mesh_packet(list, fresh, n, matrix, extra, near_kind, fade);
-        const uint32_t started = U32(PAD, 0x2BC);
-        U32(PAD, 0x2BC) = PAD;
-        (void)started;   /* the original goes on without a new transfer while one runs (BC0F): recompiled, none ever does */
-        func_0025A960(0);
-        U32(PAD, 0x6C) = 0;
-        const uint32_t second = U32(PAD, 0x30C), a = U32(PAD, 0x300), b = U32(PAD, 0x304);
-        RC_STORE(32, 0x10009000u, 0x20, 0);
-        U32(PAD, 0x308) = second ? a : b;
-        U32(PAD, 0x30C) = !second;
-        RC_STORE(32, 0x1000E000u, 0x10, 2);
-        RC_STORE(32, 0x1000E000u, 0x20, 2);
-        RC_STORE(32, 0x10009000u, 0x30, (second ? b : a) & ADDRESS);
-        RC_STORE(32, 0x10009000u, 0, 0x145);
+        list_send();
     } else {
         uint32_t p = U32(list, 8);
         for (unsigned k = 0; k < textures; k++) {   /* room for its textures' registers, filled when they are known */
@@ -281,7 +394,8 @@ static void mesh_node(uint32_t n, uint32_t frame, uint32_t depth, uint32_t matri
         }
         U32(PAD, 0x31C) = sorted;
         U32(list, 8) = p;
-        const uint32_t registers = mesh_packet(list, 1, n, matrix, extra, near_kind, fade);
+        const uint32_t registers = mesh_direct(list, n, matrix, near_kind, extra, model, fade, 1) ? U32(PAD, 0x94)
+                                   : mesh_packet(list, 1, n, matrix, extra, near_kind, fade);
         U32(PAD, 0x68)++;
         if (U8(n, 6) & 7) U32(U32(PAD, 0x2DB0), 12) = registers;
         sort_packet(list, U32(PAD, 0x31C));

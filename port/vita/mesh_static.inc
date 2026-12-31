@@ -10,6 +10,7 @@ typedef struct {
     uint32_t vertex, index;
     uint16_t indices;
     uint8_t state;            /* 0 free, 1 seen once, 2 kept, 3 not to be kept */
+    uint8_t board, size;      /* faces the camera (mesh_board_keep): a MESH_ST_ of the loop's, or 0; a sprite's texture, TW | TH << 4 */
     float centre[3], half[3];
 } MeshStatic;
 static MeshStatic *mesh_statics;
@@ -74,18 +75,89 @@ static void mesh_static_empty(void)
     vita_static_counts[3]++;
 }
 
+/* Room for so many more; when there is none, all but e (and its pose) are forgotten. */
+static void mesh_static_room(MeshStatic *e, MeshPose *pose, unsigned vertices, unsigned indices)
+{
+    if (static_vertices + vertices <= HALF_VERTICES && static_indices + indices <= HALF_INDICES) return;
+    const MeshStatic now = *e;
+    MeshPose posed;
+    if (pose) posed = *pose;
+    mesh_static_empty();
+    *e = now;
+    if (pose) *pose = posed;
+}
+
+/* The trees (28E0, mesh_build_trees) and the sprites (2CE0, 2BC0): quads that always face the camera. Each vertex is its point of the object
+   and, in uz and w, how far to the side and down of it, which the shader adds in clip space (GS_MESH_LEAN). The loops drop a quad when a
+   corner is past the guard band or before the near bound; here the GPU cuts it. The sizes are the loops' own LOIs. */
+static void mesh_board_size(const MeshProgram *prog, float size[2])
+{
+    const unsigned at = prog->st == MESH_ST_TREES ? 0x2938 : prog->vi13 == 0x586 ? 0x2C60 : 0x2B50;
+    memcpy(&size[0], (const uint8_t *)micro(1) + at, 4);
+    memcpy(&size[1], (const uint8_t *)micro(1) + at + 0x20, 4);
+}
+/* TW and TH of a TEX0: a sprite's texture coordinates are texels, kept as parts of the texture. */
+static inline unsigned mesh_tex_size(const uint32_t tex0[2]) { return (tex0[0] >> 26 & 15) | (tex0[0] >> 30 | (tex0[1] & 3) << 2) << 4; }
+/* The loops read some of a quad's qwords: the others are where they write, and hold what was there before. */
+static inline int mesh_board_reads(int st, unsigned row) { return st == MESH_ST_TREES ? 0x147 >> row % 12 & 1 : row % 6 < 4; }
+static unsigned mesh_board_tex;   /* the last batch's that brought one */
+static void mesh_board_key(const ps2_q128 *m, unsigned base, unsigned rows, const MeshProgram *prog, uint32_t key[4])
+{
+    const uint32x4_t by = vdupq_n_u32(0x01000193u);
+    float size[2];
+    mesh_board_size(prog, size);
+    uint32x4_t a = {rows, (uint32_t)prog->st, prog->st == MESH_ST_SPRITES ? mesh_board_tex : 0, 1}, b = vreinterpretq_u32_f32(vcombine_f32(vld1_f32(size), vdup_n_f32(0)));
+    for (unsigned k = 0; k < rows; k++) {
+        if (!mesh_board_reads(prog->st, k)) continue;
+        const uint32x4_t next = vmlaq_u32(vld1q_u32(m[base + 1 + k].w), a, by);
+        a = b; b = next;
+    }
+    a = vmlaq_u32(b, a, by); a = veorq_u32(a, vshrq_n_u32(a, 15)); a = vmlaq_u32(vextq_u32(a, a, 1), a, by);
+    vst1q_u32(key, a);
+}
+static int mesh_board_keep(MeshStatic *e, const ps2_q128 *m, unsigned base, unsigned n, const MeshProgram *prog)
+{
+    static const uint8_t corner[6] = {0, 1, 2, 1, 2, 3};
+    const int trees = prog->st == MESH_ST_TREES;
+    const unsigned quads = trees ? n / 4 : n;
+    if (trees ? n & 3 : (m[base].w[2] & 0xFFFFFF) != 0x4F3413) return 0;   /* UV RGBAQ XYZF2, UV - XYZF2 */
+    const float across = 1.0f / (float)(16 << (mesh_board_tex & 15)), down = 1.0f / (float)(16 << (mesh_board_tex >> 4));
+    mesh_static_room(e, NULL, 4 * quads, 6 * quads);
+    float size[2];
+    mesh_board_size(prog, size);
+    e->vertex = static_half * HALF_VERTICES + static_vertices; e->index = static_half * HALF_INDICES + static_indices;
+    GsMeshVertex *o = vita_static_vertices + e->vertex;
+    uint16_t *list = vita_static_indices + e->index;
+    for (unsigned q = 0; q < quads; q++) {
+        const ps2_q128 *r = &m[base + 1 + q * (trees ? 12 : 6)], *c = &r[1];
+        if ((c->w[0] | c->w[1] | c->w[2] | c->w[3]) > 255) return 0;
+        for (unsigned i = 0; i < 4; i++, o++) {
+            const unsigned right = i & 1, low = i >> 1;
+            const float *p = trees ? r[6 * low].f : r[2].f, side = p[3] * size[0];
+            for (unsigned k = 0; k < 4; k++) if (!(p[k] - p[k] == 0)) return 0;
+            *o = (GsMeshVertex){.x = p[0], .y = p[1], .z = p[2], .uz = right ? side : -side,
+                                .rgba = c->w[0] | c->w[1] << 8 | c->w[2] << 16 | c->w[3] << 24};
+            if (trees) {
+                const int32_t *st = r[6 * low + 2].sw;
+                o->u = (float)st[right * 2] * (1.0f / 4096.0f); o->v = (float)st[right * 2 + 1] * (1.0f / 4096.0f);
+            } else {
+                o->w = low ? p[3] * size[1] : -p[3] * size[1];
+                o->u = (float)(r[right * 3].w[0] & 0x3FFF) * across; o->v = (float)(r[low * 3].w[1] & 0x3FFF) * down;
+            }
+        }
+        for (unsigned i = 0; i < 6; i++) *list++ = (uint16_t)(q * 4 + corner[i]);
+    }
+    e->indices = (uint16_t)(6 * quads); e->board = (uint8_t)prog->st; e->size = (uint8_t)mesh_board_tex;
+    static_vertices += 4 * quads; static_indices += 6 * quads;
+    return 1;
+}
+
 static uint32_t keep_refused[4];           /* the vertex that the last refusal is about: its place, r[1], r[2]'s word 3, entry */
 /* A batch's vertices, triangles and box into e; 0 for a form the shader does not have. */
 static int mesh_static_keep(MeshStatic *e, const ps2_q128 *m, unsigned base, unsigned n, MeshPose *pose)
 {
-    if (static_vertices + 2 * n + 3 > HALF_VERTICES || static_indices + 3 * n > HALF_INDICES) {
-        const MeshStatic now = *e;
-        MeshPose posed;
-        if (pose) posed = *pose;
-        mesh_static_empty();
-        *e = now;
-        if (pose) *pose = posed;
-    }
+    mesh_static_room(e, pose, 2 * n + 3, 3 * n);
+    e->board = 0;
     /* a posed vertex takes one and a half of the others' places */
     const uint32_t first = static_half * HALF_VERTICES, vertices = first + (pose ? (static_vertices + 2) / 3 * 3 : static_vertices);
     const uint32_t indices = static_half * HALF_INDICES + static_indices;
@@ -142,8 +214,21 @@ static int block_setup(uint32_t addr, int mscnt);
 static MeshPose *mesh_pose_here(unsigned kind)
 {
     const unsigned n = vu1.vu0_mem[180].w[3] & 0xFFFF;
-    if (block_owes_any(181, n) || block_owes_any(373, n)) blocks_settle();
+    if (block_owes_any(181, n) || (!(kind & POSE_PLAIN) && block_owes_any(373, n))) blocks_settle();
     return mesh_pose_find(vu1.vu0_mem, kind);
+}
+
+/* The five prelit loops, whose batches may be posed as well. */
+static int mesh_program_index(unsigned vi13);
+static int mesh_pose_plain(unsigned vi13)
+{
+    const int p = mesh_program_index(vi13);
+    return p >= 0 && p < 5 && (mesh.enabled >> p & 1);
+}
+/* The pose of the batch at hand: a prelit loop has one only after a pass with bones. */
+static inline MeshPose *mesh_pose_of(const MeshProgram *prog)
+{
+    return prog->colour >= MESH_COLOUR_LIT_D5 || (mesh_posed && mesh_posed->kind && prog->st <= MESH_ST_OFFSET) ? mesh_posed : NULL;
 }
 
 /* A pass over a pool, before the VU would run it: 1 when the shader does it. */
@@ -153,12 +238,13 @@ static int mesh_pose_pass(unsigned addr, int mscnt)
     if ((addr == 0x30 || addr == 0x50) && mesh_overlay_b()) return 0;   /* kicks a GIF packet below the pool */
     mesh_posed = NULL;
     if ((addr != 0 && addr != 0x10 && addr != 0x20 && addr != 0x40) || !mesh_skins_on() || !mesh_overlay_b() ||
-        !((vu1.vi[13] == 0x20C && mesh.enabled & 1 << 5) || (vu1.vi[13] == 0x260 && mesh.enabled & 1 << 6))) {
+        !((vu1.vi[13] == 0x20C && mesh.enabled & 1 << 5) || (vu1.vi[13] == 0x260 && mesh.enabled & 1 << 6) ||
+          (addr != 0x40 && mesh_pose_plain(vu1.vi[13])))) {
         if (addr != 0x1CB0 && addr != 0x1040 && !block_setup(addr, mscnt)) mesh_reach = 0;   /* (a loop or its setup leaves the pool as it is) */
         return 0;
     }
     const unsigned kind = addr == 0x40 ? POSE_NONE : addr ? POSE_THREE : POSE_ONE;
-    MeshPose *e = block_pose ? block_pose : mesh_pose_here(kind);
+    MeshPose *e = block_pose ? block_pose : mesh_pose_here(kind | (mesh_pose_plain(vu1.vi[13]) ? POSE_PLAIN : 0));
     if (!e || e->state != 1) { mesh_reach = 0; return 0; }
     int owes = 0;
     for (unsigned i = 0; i < e->bones; i++) owes |= block_owes_any(856 + 4 * e->from[i], 4);
@@ -232,17 +318,18 @@ static int mesh_static_send(unsigned addr)
     const MeshProgram *prog = &mesh_programs[mesh.object];
     const ps2_q128 *m = vu1.vu0_mem;
     const unsigned base = vu1.vi[2] & 1023, n = m[base].w[0] & 0x7FFF;
-    const int lit = prog->colour == MESH_COLOUR_LIT_D5 || prog->colour == MESH_COLOUR_LIT || prog->colour == MESH_COLOUR_HIGHLIGHT;
     if (prog->colour == MESH_COLOUR_HIGHLIGHT && addr == 0x1CB0 && on && mesh_skins_on()) {   /* no pass: its first batch */
         MeshPose *e = block_pose ? block_pose : mesh_pose_here(POSE_NONE);
         mesh_posed = NULL;   /* (the last pass's, of another pool) */
         if (e && e->state == 1) mesh_pose_take(e, m);
     }
-    MeshPose *pose = lit ? mesh_posed : NULL;
+    MeshPose *pose = prog->colour <= MESH_COLOUR_HIGHLIGHT ? mesh_pose_of(prog) : NULL;
+    const int board = prog->st == MESH_ST_TREES || prog->st == MESH_ST_SPRITES;
+    const unsigned rows = prog->st == MESH_ST_SPRITES ? 6 * n : 3 * n;
     static int has_verts;
     if (!has_verts && __atomic_load_n(&vita_static_vertices, __ATOMIC_ACQUIRE)) has_verts = 1;
     if (!on || mesh.mode != MESH_SKIP || (!pose && prog->colour != MESH_COLOUR_SCALED && prog->colour != MESH_COLOUR_RAW) ||
-        prog->st > MESH_ST_OFFSET || prog->ortho || prog->tag_loi || n < 3 || n > GS_MESH_MAX_VERTICES || base + 1 + 3 * n > 1024 ||
+        (prog->st > MESH_ST_OFFSET && !board) || prog->ortho || prog->tag_loi || n < (board ? 1 : 3) || n > GS_MESH_MAX_VERTICES || base + 1 + rows > 1024 ||
         !has_verts) {
         if (pose) return mesh_pose_drop();
         if (block_batch) block_break();
@@ -260,8 +347,10 @@ static int mesh_static_send(unsigned addr)
         return 0;
     }
     uint32_t key[4];
-    unsigned entries;
-    mesh_static_key(m, base, n, pose, key, &entries);
+    unsigned entries = 1;
+    if (prog->st == MESH_ST_SPRITES && m[base].w[3] & 0x7FFF) mesh_board_tex = mesh_tex_size(m[(149 + (m[base].w[3] & 0x7FFF)) & 1023].w);
+    if (board) mesh_board_key(m, base, rows, prog, key);
+    else mesh_static_key(m, base, n, pose, key, &entries);
     MeshStatic *set = &mesh_statics[(key[0] ^ key[0] >> 16) % STATIC_SETS * STATIC_WAYS], *e = NULL, *room = NULL;
     for (unsigned i = 0; i < STATIC_WAYS && !e; i++) {
         if (set[i].state && set[i].key[0] == key[0] && set[i].key[1] == key[1] &&
@@ -277,7 +366,11 @@ static int mesh_static_send(unsigned addr)
         e = room;   /* a posed one at once: the VU has not made its vertices */
     }
     if (e->state == 1) {
-        e->state = 181 + entries <= 1024 && mesh_static_keep(e, m, base, n, pose) ? 2 : 3;
+        e->state = (board ? mesh_board_keep(e, m, base, n, prog) : 181 + entries <= 1024 && mesh_static_keep(e, m, base, n, pose)) ? 2 : 3;
+        if (board && e->state == 3) {
+            static unsigned said;
+            if (said++ < 4) hle_log("vita: a batch of %s is not kept: %08X %08X %08X %08X\n", prog->name, m[base].w[0], m[base].w[1], m[base].w[2], m[base].w[3]);
+        }
         vita_static_counts[1] += e->state == 2;
     }
     if (e->state != 2) return pose ? mesh_pose_drop() : 0;
@@ -299,20 +392,21 @@ static int mesh_static_draw(MeshStatic *e, const MeshProgram *prog, const ps2_q1
         memcpy(item.o.tint, tw, 16);
     }
     if (!mesh_header(&in, prog, &item.h)) return 0;
-    const MeshPose *pose = prog->colour >= MESH_COLOUR_LIT_D5 ? mesh_posed : NULL;
-    const int seen = pose && pose->kind ? 2 : mesh_static_seen(e, &vu1.vf[1], item.h.clip);   /* a posed one's box is not known */
+    if (e->board == MESH_ST_SPRITES && item.h.flags & GS_MESH_TEXTURE && mesh_tex_size(item.h.ad[0]) != e->size) return 0;
+    const MeshPose *pose = mesh_pose_of(prog);
+    const int seen = e->board || (pose && pose->kind) ? 2 : mesh_static_seen(e, &vu1.vf[1], item.h.clip);   /* a posed one's box is not known */
     static int near_cut = -1;
     if (near_cut < 0) { const char *s = getenv("DHD_VITA_NEAR"); near_cut = !s || atoi(s); }
-    if (seen == 2 && !pose && (!near_cut || !prog->clip)) return 0;   /* (without CLIP the VU kicks it as it comes) */
+    if (seen == 2 && !pose && !e->board && (!near_cut || !prog->clip)) return 0;   /* (without CLIP the VU kicks it as it comes) */
     unsigned words = sizeof item.h / 4;
     if (seen && e->indices) {
         item.h.flags |= GS_MESH_STATIC;
         item.h.indices = e->indices;
         memcpy(item.o.matrix, &vu1.vf[1], sizeof item.o.matrix);
         if (prog->colour != MESH_COLOUR_SCALED) for (unsigned i = 0; i < 4; i++) item.o.tint[i] = 1;
-        item.o.skin = pose ? mesh_posed_skin + 1 : 0;
+        item.o.skin = pose ? mesh_posed_skin + 1 : e->board ? GS_MESH_LEAN : 0;
         /* (the loop leaves a strip's first vertex without the offset: not kept here) */
-        for (unsigned i = 0; i < 2; i++) item.o.shift[i] = prog->st == MESH_ST_UV ? 0 : vu1.vf[19].f[i];
+        for (unsigned i = 0; i < 2; i++) item.o.shift[i] = prog->st == MESH_ST_UV || e->board ? 0 : vu1.vf[19].f[i];
         item.o.vertex = e->vertex; item.o.index = e->index;
         words = sizeof item / 4;
     } else vita_static_counts[2]++;

@@ -909,8 +909,17 @@ void gs_mesh(Gs *g, const uint32_t *words, size_t count)
             for (unsigned i = 0; i < 4; i++) gs_write(g, h->ad[i][2] & 127, h->ad[i][0] | (uint64_t)h->ad[i][1] << 32);
             g->packets[0]++;
         }
+#ifdef __vita__
+        if (!(h->flags & GS_MESH_KEEP_PRIM))
+#endif
         gs_write(g, GS_PRIM, h->prim);
         g->packets[0]++;
+#ifdef __vita__
+        if (h->flags & GS_MESH_PARTS) {   /* the register its packet would have written before the batches */
+            const GsMeshParts *p = (const GsMeshParts *)((const GsMeshObject *)(h + 1) + 1);
+            gs_write(g, p->clamp[2] & 127, p->clamp[0] | (uint64_t)p->clamp[1] << 32);
+        }
+#endif
     }
     g->vram_epoch++;
     if (gs_mesh_hook) gs_mesh_hook(g, words, count);

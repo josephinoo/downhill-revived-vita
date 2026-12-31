@@ -766,17 +766,10 @@ void host_init(void)
 }
 
 #ifdef __vita__
-/* The log on the Vita: straight into the file, no pipe and no copying thread. Closing the file is what
-   gets it onto the card (and out of Vita3K's own buffer). */
-static char log_path[512];
-void host_log_drain(void) { if (*log_path) { freopen(log_path, "a", stdout); freopen(log_path, "a", stderr); } }
-static void log_start(const char *path, const char *mode)
-{
-    if (!freopen(path, mode, stderr) || !freopen(path, "a", stdout)) return;
-    snprintf(log_path, sizeof log_path, "%s", path);
-    setvbuf(stderr, NULL, _IONBF, 0);
-    setvbuf(stdout, NULL, _IONBF, 0);
-}
+/* The log on the Vita: port/vita/log_vita.inc. */
+void host_log_drain(void);
+void vita_log_start(const char *path, const char *mode);
+static void log_start(const char *path, const char *mode) { vita_log_start(path, mode); }
 #elif !defined(_WIN32)
 /* The log on Linux, macOS and Android: stdout and stderr write into a pipe and a thread copies its
    lines to dhd.log (and on Android to logcat, tag DownhillRevived), so a slow write to the disk

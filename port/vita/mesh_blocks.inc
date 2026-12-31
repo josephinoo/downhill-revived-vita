@@ -5,7 +5,7 @@
    pass too: the pose is kept with it (mesh_static.inc) and its bones come in a transfer of their own. What else it would
    have left in VU1's memory is owed: made from the game's copy of the block when a program that may read it runs.
    DHD_VITA_BY_ADDRESS=0: every block copied into the queue. DHD_VITA_BLOCKS=0: off; 2: unpacks all the same and compares every batch's key. */
-enum { BLOCK_SETS = 2048, BLOCK_WAYS = 8, BLOCK_KEPT = 8192, BLOCK_RUNS = 49152, BLOCK_LOWS = 49152, BLOCK_LEAST = 64, BLOCK_OWED = 16, BLOCK_AGAIN = 64,
+enum { BLOCK_SETS = 2048, BLOCK_WAYS = 8, BLOCK_KEPT = 8192, BLOCK_RUNS = 49152, BLOCK_LOWS = 49152, BLOCK_LEAST = 16, BLOCK_OWED = 16, BLOCK_AGAIN = 64,
        BLOCK_LOW = 181, BLOCK_HIGH = 996 };   /* the pool and the batches: no setup program reads there */
 typedef struct {
     uint32_t cl, wl, mask, base, offset, tops, dbf, itop;
@@ -34,6 +34,9 @@ int vif_block_by_address;               /* the words are the game's own memory, 
 unsigned vita_block_counts[10];          /* blocks sent, their words, owed ones made, geometry words asked, changed since, wrong keys,
                                            words that came by address, blocks that changed under their address */
 #include "block_source.inc"
+static uint32_t block_store = 1;         /* one more each time block_kept starts again */
+static unsigned block_emptied;           /* vita_static_counts[3] when it did */
+static void node_learn(BlockSource *s, uint16_t kept);   /* draw_node.inc */
 unsigned vita_texture_words;   /* of textures sent by address: gxm_render.c's log */
 
 static inline void vif_state_save(VifState *s, const Vif *v)
@@ -273,7 +276,8 @@ static int block_packet_low(void)
 static int block_setup(uint32_t addr, int mscnt)
 {
     return !mscnt && mesh_overlay_b() && (addr == 0x78 || addr == 0x1638 || addr == 0x7F0 || addr == 0x6F0 || addr == 0x17E0 ||
-                                          addr == 0x1050 || addr == 0x12F0 || addr == 0x1430);
+                                          addr == 0x1050 || addr == 0x12F0 || addr == 0x1430 ||
+                                          addr == 0x28D0 || addr == 0x2738 || addr == 0x2C20 || addr == 0x2B10);
 }
 
 /* Before a program that is not one of a sent block's batches; posed: a pass that the shader does. */
@@ -305,7 +309,7 @@ static int block_pool(const MeshPose *p)
     const unsigned need = p->kind ? 15 : 7;
     int own = 1;
     for (unsigned k = 0; k < p->entries; k++)
-        own &= (block_record.fields[181 + k] & need) == need && (block_record.fields[373 + k] & 7) == 7;
+        own &= (block_record.fields[181 + k] & need) == need && (p->plain || (block_record.fields[373 + k] & 7) == 7);
     for (unsigned i = 0; i < 4u * p->bones; i++) own &= !block_record.fields[856 + 4 * p->from[i / 4] + i % 4];
     return own;
 }
@@ -318,7 +322,7 @@ static void block_ran(const Vif *v)
     const ps2_q128 *m = (const ps2_q128 *)data_mem(1);
     const unsigned base = mesh_static_base, n = e ? m[base].w[0] & 0x7FFF : 0;
     const int batch = (v->code >> 24 & 0x7F) == MSCNT;
-    MeshPose *pose = !batch || (mesh.object >= 0 && mesh_programs[mesh.object].colour >= MESH_COLOUR_LIT_D5) ? mesh_posed : NULL;
+    MeshPose *pose = !batch ? mesh_posed : mesh.object >= 0 ? mesh_pose_of(&mesh_programs[mesh.object]) : NULL;
     BlockRun *r = &block_runs[block_run_count + block_record.run - 1];
     if (pose && pose != block_record.pose) {   /* its pass, or a highlight's first batch */
         if (!block_pool(pose)) { block_record.ok = 0; return; }
@@ -327,8 +331,12 @@ static void block_ran(const Vif *v)
     r->pose = pose;
     if (!batch) return;   /* a setup or a pass */
     if (!e) { block_record.ok = 0; return; }
-    for (unsigned q = base; q < base + 1 + 3 * n; q++) if (block_record.fields[q & 1023] != 15) block_record.ok = 0;
-    if (!pose) for (unsigned k = 0; k < n; k++)
+    if (e->board) {
+        if (block_record.fields[base] != 15) block_record.ok = 0;
+        for (unsigned k = 0, rows = e->board == MESH_ST_SPRITES ? 6 * n : 3 * n; k < rows; k++)
+            if (mesh_board_reads(e->board, k) && block_record.fields[(base + 1 + k) & 1023] != 15) block_record.ok = 0;
+    } else for (unsigned q = base; q < base + 1 + 3 * n; q++) if (block_record.fields[q & 1023] != 15) block_record.ok = 0;
+    if (!pose && !e->board) for (unsigned k = 0; k < n; k++)
         if ((block_record.fields[(181 + (m[base + 1 + 3 * k].w[3] & 0xFFFF)) & 1023] & 7) != 7) block_record.ok = 0;
     if (pose) for (unsigned k = 0; k < n; k++) {   /* entries of a part before (mesh_reach): this block's too, or not kept */
         const unsigned at = m[base + 1 + 3 * k].w[3] & 0xFFFF;
@@ -337,6 +345,13 @@ static void block_ran(const Vif *v)
     if ((m[base].w[3] & 0x7FFF) + 151 >= BLOCK_LOW) block_record.ok = 0;
     r->base = (uint16_t)base; r->batch = e;
     memcpy(r->header, m[base].w, 16);
+}
+
+/* Whether the loop at hand draws such a batch: the same block may come after another setup than the one it was kept with. */
+static int block_loop(const MeshStatic *e)
+{
+    const int p = mesh_program_index(vu1.vi[13]);
+    return p >= 0 && e->board == (mesh_programs[p].st >= MESH_ST_TREES ? mesh_programs[p].st : 0);
 }
 
 static int block_same(const Vif *a, const VifState *b)
@@ -351,6 +366,7 @@ static int block_same(const Vif *a, const VifState *b)
    One found again starts from nothing; two places that share an entry only cost hashes or a later start. */
 enum { BLOCK_PLACES = 4096, PLACE_POOR = 8, PLACE_REST = 32 };   /* times in vain until it rests; times it then rests */
 static uint8_t block_places[BLOCK_PLACES];
+static inline uint8_t *block_place(uint32_t at, uint32_t n) { return &block_places[(at >> 4 ^ at >> 16 ^ n * 5) % BLOCK_PLACES]; }
 static int block_look(Vif *v, const uint32_t *words, uint32_t n);
 
 /* The words of one transfer to VIF1: 1 when they are dealt with. */
@@ -398,7 +414,7 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
     const int texture = texture_feed(v, words, n);
     if (texture >= 0) return texture;
     if (n < BLOCK_LEAST || v->need || !vif_block_source || vif_block_by_address || block_mode == 2) return block_look(v, words, n);
-    uint8_t *const place = &block_places[(vif_block_source >> 4 ^ vif_block_source >> 16 ^ n * 5) % BLOCK_PLACES];
+    uint8_t *const place = block_place(vif_block_source, n);
     if (*place >= PLACE_POOR && *place < PLACE_POOR + PLACE_REST) {
         ++*place;
         vita_block_counts[3] += n; vita_block_counts[9] += n;
@@ -411,7 +427,6 @@ static int block_feed(Vif *v, const uint32_t *words, uint32_t n)
 }
 static int block_look(Vif *v, const uint32_t *words, uint32_t n)
 {
-    static unsigned emptied;
     if (block_mode < 0) { const char *s = getenv("DHD_VITA_BLOCKS"); block_mode = s ? atoi(s) : 1; }
     const int on = block_mode;
     if (!v->need || (v->code >> 24 & 0x60) == 0x60) vita_block_counts[3] += n;   /* not textures and programs */
@@ -424,10 +439,11 @@ static int block_look(Vif *v, const uint32_t *words, uint32_t n)
         if (!blocks || !block_kept || !block_runs || !block_lows) { block_mode = 0; return 0; }
     }
     /* shortcut: when either store is full all of it goes at once; the oldest, if a race shows it as a hitch */
-    if (emptied != vita_static_counts[3] || block_kept_count == BLOCK_KEPT || block_run_count + 256 > BLOCK_RUNS || block_low_count + 1024 > BLOCK_LOWS) {
+    if (block_emptied != vita_static_counts[3] || block_kept_count == BLOCK_KEPT || block_run_count + 256 > BLOCK_RUNS || block_low_count + 1024 > BLOCK_LOWS) {
         memset(blocks, 0, BLOCK_SETS * BLOCK_WAYS * sizeof *blocks);
         block_kept_count = block_run_count = block_low_count = 0;
-        emptied = vita_static_counts[3];
+        block_emptied = vita_static_counts[3];
+        block_store++;
     }
     uint32_t hash[2];
     BlockSource *const s = vif_block_by_address ? block_source(vif_block_source, n) : NULL;
@@ -502,6 +518,8 @@ static int block_look(Vif *v, const uint32_t *words, uint32_t n)
         k->summary = sum;
         if (b->state != 2) b->kept = (uint16_t)block_kept_count++;
         b->state = 2;
+        block_source_seen(vif_block_source, n, plain);   /* the same words, whatever state VIF1 was in */
+        if (s && s->at == vif_block_source && s->words == n) node_learn(s, b->kept);
         return 1;
     }
     block_source_seen(vif_block_source, n, plain);
@@ -526,7 +544,7 @@ static int block_look(Vif *v, const uint32_t *words, uint32_t n)
             block_break();
             uint32_t key[4]; unsigned entries;
             const int comparable = r->batch && (vu1.vi[2] & 1023) == r->base;
-            if (r->pose && mesh_pose_find(m, r->pose->kind) != r->pose) vita_block_counts[5]++;
+            if (r->pose && mesh_pose_find(m, r->pose->kind | r->pose->plain) != r->pose) vita_block_counts[5]++;
             if (comparable) mesh_static_key(m, vu1.vi[2] & 1023, m[vu1.vi[2] & 1023].w[0] & 0x7FFF, r->pose, key, &entries);
             if (comparable && memcmp(key, r->batch->key, sizeof key)) vita_block_counts[5]++;
             block_play.broken = 0;
@@ -534,7 +552,7 @@ static int block_look(Vif *v, const uint32_t *words, uint32_t n)
         if (!r->batch) {
             v->tpc = v->code & 0xFFFF;
             graphics_provenance.program = v->tpc * 8u;
-        } else if ((vu1.vi[2] & 1023) != r->base) block_break();
+        } else if ((vu1.vi[2] & 1023) != r->base || !block_loop(r->batch)) block_break();
         else { memcpy(m[r->base].w, r->header, 16); block_batch = block_play.broken ? NULL : r->batch; }
         run_micro(v, v->tpc * 8u);
         block_batch = NULL; block_pose = NULL;
@@ -590,6 +608,7 @@ static int block_look(Vif *v, const uint32_t *words, uint32_t n)
         a0 = a1 = a2 = a3 = a4 = a5 = a6 = vdupq_n_u32(0);
     }
     const unsigned slot = (unsigned)__builtin_ctz((uint32_t)(~owed_live));
+    if (s && s->at == vif_block_source && s->words == n) node_learn(s, b->kept);
     owed_live |= (uint16_t)(1u << slot);
     owed[slot].words = (const uint32_t *)GUEST(vif_block_source); owed[slot].n = n;
     memcpy(owed[slot].hash, hash, sizeof hash);
