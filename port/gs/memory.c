@@ -121,6 +121,52 @@ void gs_image_rect(const uint32_t *vram, unsigned psm, unsigned bp, unsigned bw,
     }
 }
 
+#ifdef __ARM_NEON
+/* gs_image_rect for PSMT8 and PSMT4, a byte a pixel: a block (16 x 16, or 32 x 16 of 4 bits) at a time. Four rows
+   lie in 64 bytes, each of them in the first or last halves of its four quads: pixel_address's bits, as a table. 0: another format. */
+int gs_image_bytes(const uint32_t *vram, unsigned psm, unsigned bp, unsigned bw, unsigned w, unsigned h, uint8_t *out)
+{
+    if (psm != GS_PSMT8 && psm != GS_PSMT4) return 0;
+    const int four = psm == GS_PSMT4;
+    const unsigned bw_px = four ? 32 : 16;
+    uint8x8_t table[2][2][4];   /* turned, the other bytes (PSMT8), eight pixels each */
+    for (unsigned turned = 0; turned < 2; turned++)
+        for (unsigned odd = 0; odd < 2; odd++)
+            for (unsigned part = 0; part < 4; part++) {
+                uint8_t at[8];
+                for (unsigned i = 0; i < 8; i++)
+                    at[i] = (uint8_t)(((i >> 1 & 1) | ((i >> 2) ^ turned) << 1) << 3 | (i & 1) << 2 | (four ? part : (part & 1) << 1 | odd));
+                table[turned][odd][part] = vld1_u8(at);
+            }
+    for (unsigned y0 = 0; y0 < h; y0 += 16)
+        for (unsigned x0 = 0; x0 < w; x0 += bw_px) {
+            const uint8_t *const block = (const uint8_t *)vram + (pixel_address(psm, bp, bw, x0, y0) >> 3);
+            const unsigned rows = h - y0 < 16 ? h - y0 : 16, across = w - x0 < bw_px ? w - x0 : bw_px;
+            uint8_t edge[32];
+#ifdef __arm__
+            for (unsigned i = 0; i < 256; i += 32) __builtin_prefetch(block + 256 + i);
+#endif
+            for (unsigned y = 0; y < rows; y++) {
+                const uint8_t *const from = block + (y >> 2) * 64 + (y & 1) * 8;
+                const uint8x8x4_t half = {{vld1_u8(from), vld1_u8(from + 16), vld1_u8(from + 32), vld1_u8(from + 48)}};
+                const unsigned odd = y >> 1 & 1;
+                const uint8x8_t *const t = table[(y >> 1 ^ y >> 2) & 1][four ? 0 : odd];
+                uint8_t *const line = out + (size_t)(y0 + y) * w + x0, *const to = across == bw_px ? line : edge;
+                uint8x16_t a = vcombine_u8(vtbl4_u8(half, t[0]), vtbl4_u8(half, t[1]));
+                if (four) {
+                    uint8x16_t b = vcombine_u8(vtbl4_u8(half, t[2]), vtbl4_u8(half, t[3]));
+                    a = odd ? vshrq_n_u8(a, 4) : vandq_u8(a, vdupq_n_u8(15));
+                    b = odd ? vshrq_n_u8(b, 4) : vandq_u8(b, vdupq_n_u8(15));
+                    vst1q_u8(to + 16, b);
+                }
+                vst1q_u8(to, a);
+                if (to == edge) memcpy(line, edge, across);
+            }
+        }
+    return 1;
+}
+#endif
+
 uint32_t gs_read_pixel(const Gs *g, unsigned psm, unsigned bp, unsigned bw, unsigned x, unsigned y)
 {
 #ifdef GS_KNOWN_UPLOADS

@@ -58,6 +58,13 @@ int cdvd_read(uint32_t lsn, uint32_t count, void *dst)
     memcpy(dst, disc + lsn * 2048, count * 2048);
     return 1;
 }
+static int disc_late;   /* a read asked for is there only that many asks later */
+int cdvd_ahead(uint32_t lsn, uint32_t count)
+{
+    static unsigned asked;
+    (void)lsn; (void)count;
+    return !disc_late || ++asked % disc_late == 0;
+}
 int cdvd_find(const char *path, uint32_t *lsn, uint32_t *size)
 {
     if (strcmp(path, "/MOD/LIBSD.IRX;1")) return 0;
@@ -1016,6 +1023,16 @@ static void test_stream_readiness(void)
     disc_read_burn = 0; snd_test_stream_read_samples(0); snd_test_reset();
 }
 
+/* All of right's samples in late, in order, with nothing but silence between them: how many of those, -1 if not. */
+static int only_waits(const int16_t *late, int n, const int16_t *right, int want)
+{
+    int i, at = 0;
+    for (i = 0; i < n && at < want; i++) {
+        if (!memcmp(late + i * 2, right + at * 2, 4)) at++;
+        else if (late[i * 2] || late[i * 2 + 1]) return -1;
+    }
+    return at == want ? i - at : -1;
+}
 /* A disc stream read as it plays sounds as the file read whole: from inside a sector, one file and a left and right pair. */
 static void test_stream_filled_as_it_plays(void)
 {
@@ -1029,6 +1046,8 @@ static void test_stream_filled_as_it_plays(void)
         vag[14] = BYTES >> 8; vag[15] = BYTES & 255;
         for (i = 0; i < BYTES; i++) vag[48 + i] = i % 16 == 0 ? 4 : i % 16 == 1 ? 0 : (uint8_t)(i * 37 + i / 16 + f);
     }
+    static int16_t late[7 * 2048 / 16 * 28 * 2 * 8];
+    const int LATE = (int)(sizeof late / 4);
     for (pair = 0; pair < 2; pair++) {
         uint32_t args[8] = {0, pair ? 4 : 0, 1024u << 16 | 100, 700, 1, 0, 0, 0};
         for (run = 0; run < 2; run++) {
@@ -1040,6 +1059,13 @@ static void test_stream_filled_as_it_plays(void)
         CHECK(!memcmp(out[0], out[1], sizeof out[0]));
         for (i = 0, f = 0; i < 200; i++) f += out[0][(N - 300 + i) * 2] != 0;
         CHECK(f > 100);   /* the end is heard */
+        for (disc_late = 3; disc_late < 50; disc_late += 44) {   /* a slow disc: the stream waits for it, the game does not */
+            snd_test_reset();
+            CHECK(rpc(0x2C, args, sizeof args));
+            snd_test_render(late, LATE);
+            CHECK(only_waits(late, LATE, out[1], N) >= (disc_late > 3 ? 800 : 0));
+        }
+        disc_late = 0;
     }
     /* a long file keeps only a window of itself, played once and again from its start */
     enum { LONG = 7 * 2048 - 256, L = LONG / 16 * 28 };
@@ -1058,7 +1084,14 @@ static void test_stream_filled_as_it_plays(void)
         CHECK(!memcmp(whole, window, sizeof whole));
         for (i = 0, f = 0; i < 200; i++) f += window[(L * 2 + i) * 2] != 0;
         CHECK(pair ? f > 100 : f == 0);
+        disc_late = 3;
+        snd_test_reset();
+        CHECK(rpc(0x2C, args, sizeof args));
+        snd_test_render(late, LATE);
+        CHECK(only_waits(late, LATE, whole, L * 5 / 2) >= 0);
+        disc_late = 0;
     }
+    disc_late = 0;
     snd_test_reset();
 }
 

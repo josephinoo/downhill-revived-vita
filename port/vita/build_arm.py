@@ -233,7 +233,7 @@ def main():
     prepared = max((p for p in ROOT.glob("build/host64-*") if (p / "chunks").is_dir()), key=lambda p: (p / "prepared.json").stat().st_mtime)
     TABLE = "\n".join(table(prepared)) + "\n"
     source = pathlib.Path(__file__).with_name("arm_pass.cpp")
-    key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), *(source.with_name(n).read_bytes() for n in ("vec.h", *sorted(BY_HAND.values()))), os.environ.get("DHD_ARM_OLD", "").encode(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
+    key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), *(source.with_name(n).read_bytes() for n in ("vec.h", "walk_ahead.h", *sorted(BY_HAND.values()))), os.environ.get("DHD_ARM_OLD", "").encode(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
                                    # all of the port's sources: what is there for PS2_VITA_ARM only leaves dhd_core.wasm as it was
                                    *(p.read_bytes() for p in sorted(p for p in pathlib.Path(wasm.PORT_OUT).rglob("*") if p.suffix in (".c", ".h", ".inc"))
                                      + sorted((WASM / "recomp").glob("*.c")))])).hexdigest()

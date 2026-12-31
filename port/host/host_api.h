@@ -40,6 +40,7 @@ size_t host_file_write(HostFile f, const void *src, size_t size);  /* bytes writ
 int host_file_flush(HostFile f);             /* 0 on success */
 int host_file_seek(HostFile f, uint64_t offset);  /* from the start; 0 on success */
 uint64_t host_file_size(HostFile f);
+int host_file_ahead(HostFile f, uint64_t offset, size_t size);  /* a read soon to come: 0 asked for and not there yet, 1 it would not wait (or this host cannot tell) */
 
 /* ---- paths and folders: the memory card's folders ---- */
 typedef struct {                       /* local time */

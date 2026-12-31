@@ -265,6 +265,10 @@ int cdvd_find(const char *path, uint32_t *lsn, uint32_t *size)
 }
 
 int cdvd_read(uint32_t lsn, uint32_t count, void *dst) { return read_sectors(lsn, count, dst); }
+int cdvd_ahead(uint32_t lsn, uint32_t count)
+{
+    return iso == HOST_FILE_NONE || host_file_ahead(iso, (uint64_t)lsn * SECTOR, (size_t)SECTOR * count);
+}
 
 /* Module-side entry points used by patched game code. No native decoder calls
    back into this module to walk the ISO directory. */

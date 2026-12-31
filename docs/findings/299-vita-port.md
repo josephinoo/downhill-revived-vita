@@ -832,6 +832,27 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `DHD_VITA_DIRECT=0` now leaves before the packet list is touched: until then it sent waiting uploads early, and the EE's memory differed from field 15. With it and
   `DHD_VITA_PARTICLES=0`, against the build before the direct nodes, 3,000 fields of a race: memory, scratchpad, hardware registers, CPU, GS memory and sound equal; VU memory and the GS stream not.
   The VU1 path stays: a mesh's first picture goes through it, and that is what fills the store. **None of it timed on the console.**
+- The console's first race with all of that (31 December 2026, one session): 34 pictures a second in the middle, 28 in the slowest twentieth (an earlier session, another race: 32 and
+  22). A picture costs `game` 27 ms on a core 97 % busy, `vu` 11.7 (25 before), `gs` 13.5 and `native` 10.9 on one core. Drawing is no longer what holds it back.
+- The two stops of 0.2 s in that race were reads of the card (90 and 103 ms the longest) with the game waiting for a song's next 32 KB, though 256 KB lay ready. Now
+  `host_file_ahead` asks for a read and says whether it is there; `streams_fill` takes a chunk when it is, and waits only for a stream that plays within 0.1 s. A new stream's
+  first 96 KB come that way too (it sounds 0.2 s after it is asked for). With 60 ms added to each read, in Vita3K's race to picture 3,420: 41 stops before, 17 now, none
+  for the music; 12 are a voice's header, which the game's call needs at once. Race state equal in 3,000 fields.
+- On the console that made the stops longer (31 December 2026): 559 and 600 ms, the game waiting for the card 521 and 562 of them. A stereo song starts with six chunks, and when it
+  was due the game read every missing one, some 90 ms each. Now `streams_fill` never waits: a stream without its next 12 sectors is held, silent, until
+  they are there, and all missing chunks are asked for at once. With 90 ms added to each read, in Vita3K to picture 3,420: 11 stops, 0.1 to 0.27 s, all a voice's header.
+  `test_sound.c` plays from a slow disc: every sample in order, only silence between. **Not timed on the console.**
+- The short stops (50 to 90 ms) go with new textures: a log window in which 4 MB or more were sent has 4.5 to 7 pictures over 50 ms, one with less than 0.5 MB 0.1; `gs` takes some
+  4.5 ms more a picture there. The likely cost is the decoding, which worked out an address and wrote four bytes for every index. `gs_image_bytes` takes PSMT8 and
+  PSMT4 a block at a time with NEON table lookups, straight into the texture: 5 to 9 times faster on the Mac, the same bytes in 6,000 random cases. **Not timed on the console.**
+- The scenery's walk on the VU thread's core (`walk_ahead.inc`): in a race the game's thread went through some 1,650 of its nodes a picture, 800 of them
+  choices by distance, to draw some 290. A thread on that core now does the choosing and the tests against the view, by the same NEON code, and hands over what is
+  in view; the game's thread draws that, and walks models, bones and other special nodes itself. It only reads the game's memory and is done before the walk ends.
+  In Vita3K it takes 0.5 to 0.6 ms a picture off a game thread of 5.4 to 6.8, which waits 0.04 to 0.13 for it. RAM, VU0 and the packets drawn (`DHD_VITA_DIRECT=0`)
+  equal in 3,000 fields; in the scratchpad only what the walk leaves in its own waiting list differs. The first version passed the pictures but not the
+  trace: a special node got its level's count of matrices instead of the walk's, so a matrix could pass for sent. The log line `vita walk` has its times, `DHD_VITA_AHEAD=0`
+  keeps the walk on the game's thread. On the console (31 December 2026) it brought no more pictures: the walk is only 0.6 ms a picture, the game waits 0.14 for it, and its
+  thread still takes 27.0 ms (34.5 pictures a second in the middle against 34.0, another race). What fills those 27 ms needs a new profile from the console.
 - `DHD_VITA_HOLD=n` shows only every 64th picture on the way to n: the emulator's window waits for the Mac's screen, which fell to 9 a second when it was locked. A comparison takes 25 s.
 - The log has a thread of its own (`log_vita.inc`): the race waited for its file to be opened again every 3 s. Not confirmed on the console.
 - The state trace differs with direct nodes: at fields 666, 1,700 and 4,200, 53 to 214 words of the EE's memory, which are the two packet lists and

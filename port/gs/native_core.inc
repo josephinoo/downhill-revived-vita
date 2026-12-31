@@ -936,22 +936,20 @@ static NativeTexture *native_decode(Native *n, Gs *g, unsigned ctxt, uint64_t te
     int made = 0;
 #ifdef __vita__
     if (indexed && !sharp) {
-        extern DhdrTexture *vita_texture_create_indexed_u32(const uint32_t palette[256], const uint32_t *indices, uint32_t w, uint32_t h);
-        static uint32_t *idx_scratch;
-        static size_t idx_scratch_cap;
-        const size_t need = (size_t)w * h;
-        if (need > idx_scratch_cap) {
-            uint32_t *grown = realloc(idx_scratch, need * 4);
-            if (!grown) return NULL;
-            idx_scratch = grown; idx_scratch_cap = need;
-        }
-        unsigned tbp = (unsigned)tex0 & 0x3FFF, tbw = (unsigned)(tex0 >> 14) & 63;
-        if (!tbw) tbw = 1;
-        gs_image_rect(g->vram, psm, tbp, tbw, w, h, idx_scratch);
+        extern DhdrTexture *vita_texture_indexed(const uint32_t palette[256], uint32_t w, uint32_t h, uint8_t **indices);
+        const unsigned tbp = (unsigned)tex0 & 0x3FFF, tbw = (unsigned)(tex0 >> 14) & 63 ? (unsigned)(tex0 >> 14) & 63 : 1;
         const uint32_t *pal = native_palette(n, g, tex0, 1);
-        victim->gpu = vita_texture_create_indexed_u32(pal, idx_scratch, w, h);
+        uint8_t *to;
+        victim->gpu = vita_texture_indexed(pal, w, h, &to);
         if (!victim->gpu && n->texture_bytes && native_texture_trim(n, n->texture_bytes / 2))
-            victim->gpu = vita_texture_create_indexed_u32(pal, idx_scratch, w, h);
+            victim->gpu = vita_texture_indexed(pal, w, h, &to);
+        if (victim->gpu && !gs_image_bytes(g->vram, psm, tbp, tbw, w, h, to)) {   /* a Z buffer's top bytes */
+            uint32_t *wide = malloc((size_t)w * h * 4);
+            if (!wide) { native_texture_drop(n, victim); return NULL; }
+            gs_image_rect(g->vram, psm, tbp, tbw, w, h, wide);
+            for (size_t i = 0; i < (size_t)w * h; i++) to[i] = (uint8_t)wide[i];
+            free(wide);
+        }
         made = victim->gpu != NULL;
         if (!made) return NULL;
     } else

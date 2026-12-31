@@ -375,7 +375,7 @@ sceKernelSignalSema
 gs_mesh
 native_claim
 native_exact
-vita_texture_create_indexed_u32
+vita_texture_indexed
 __aeabi_memset8
 native_close
 native_decode

@@ -207,6 +207,7 @@ static char discard_file;  /* the slot's FILE for a discarding handle */
 #ifdef __vita__
 /* host_vita.c: a file opened for reading only is read by position, its next piece ahead of the game */
 int64_t vita_file_read(FILE *f, uint64_t at, void *dst, size_t size);
+int vita_file_ahead(FILE *f, uint64_t at, size_t size);
 static struct { uint64_t at; int read_only; } file_read[FILE_SLOTS + 1];
 #endif
 
@@ -314,6 +315,16 @@ int host_file_seek(HostFile h, uint64_t offset)
     if (f && file_read[h].read_only) { file_read[h].at = offset; return 0; }
 #endif
     return !f ? -1 : f == DISCARD ? 0 : host_fseek(f, (int64_t)offset, SEEK_SET);
+}
+
+int host_file_ahead(HostFile h, uint64_t offset, size_t size)
+{
+#ifdef __vita__
+    FILE *f = file_of(h);
+    if (f && f != DISCARD && file_read[h].read_only) return vita_file_ahead(f, offset, size);
+#endif
+    (void)h; (void)offset; (void)size;
+    return 1;
 }
 
 uint64_t host_file_size(HostFile h)

@@ -273,6 +273,10 @@ static void timing(void)
     static unsigned nodes[2];
     if (since) say("vita nodes: %u a picture in view, %u of them left out as tiny", (vita_nodes[0] - nodes[0]) / pictures, (vita_nodes[1] - nodes[1]) / pictures);
     memcpy(nodes, vita_nodes, sizeof nodes);
+    extern unsigned vita_walk_us[2];
+    static unsigned walked[2];
+    if (since) say("vita walk: the scenery's ahead %.2f ms a picture, the game waited %.2f for it", (vita_walk_us[0] - walked[0]) / 1e3 / pictures, (vita_walk_us[1] - walked[1]) / 1e3 / pictures);
+    memcpy(walked, vita_walk_us, sizeof walked);
     memcpy(before, spent, sizeof before);
     memcpy(waited, wait, sizeof waited);
     pictures = 0;
@@ -438,21 +442,14 @@ DhdrTexture *dhdr_texture_create(const uint32_t *rgba, uint32_t w, uint32_t h)
     t->references = 1; t->w = w; t->h = h; t->views = NULL; t->levels = 0;
     return t;
 }
-/* Direct indexed texture upload from GS palette + uint32 index array (skips RGBA expand and index_colours). */
-DhdrTexture *vita_texture_create_indexed_u32(const uint32_t palette[256], const uint32_t *indices, uint32_t w, uint32_t h)
+/* An indexed one, its w x h indices for the caller to write. */
+DhdrTexture *vita_texture_indexed(const uint32_t palette[256], uint32_t w, uint32_t h, uint8_t **indices)
 {
     const size_t count = (size_t)w * h;
     DhdrTexture *t = count && w <= 4096 && h <= 4096 ? malloc(sizeof *t + 1024 + count) : NULL;
     if (!t) { dhdr_memory_report("texture", (uint64_t)count); return NULL; }
     memcpy(t->pixels, palette, 1024);
-    uint8_t *dst = (uint8_t *)(t->pixels + 256);
-    size_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        uint16x4_t lo = vmovn_u32(vld1q_u32(indices + i));
-        uint16x4_t hi = vmovn_u32(vld1q_u32(indices + i + 4));
-        vst1_u8(dst + i, vmovn_u16(vcombine_u16(lo, hi)));
-    }
-    for (; i < count; i++) dst[i] = (uint8_t)indices[i];
+    *indices = (uint8_t *)(t->pixels + 256);
     t->indexed = 1; t->references = 1; t->w = w; t->h = h; t->views = NULL; t->levels = 0;
     return t;
 }

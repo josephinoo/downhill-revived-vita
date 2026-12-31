@@ -38,15 +38,20 @@ extern ps2_cpu *ps2_vu1_regs;
 unsigned vita_nodes[2];   /* in view, left out */
 #include "vu0_neon.inc"
 
-static void leave_out_tiny(ps2_cpu *cpu)
+static int tiny_ball(const ps2_cpu *cpu)
 {
     static float limit = -1;
     if (limit < 0) { const char *v = getenv("DHD_VITA_TINY"); limit = (v ? (float)atof(v) : 6) / 830; }
-    if (cpu->vi[2]) return;
     const float radius = cpu->vf[5].f[3], depth = -cpu->vf[29].f[2];
-    vita_nodes[0]++;
-    if (radius > 0 && radius < limit * depth) { cpu->vi[2] = 1; vita_nodes[1]++; }
+    return radius > 0 && radius < limit * depth;
 }
+static void leave_out_tiny(ps2_cpu *cpu)
+{
+    if (cpu->vi[2]) return;
+    vita_nodes[0]++;
+    if (tiny_ball(cpu)) { cpu->vi[2] = 1; vita_nodes[1]++; }
+}
+#include "walk_ahead.inc"
 
 /* The program at addr when ps2_vu0_run would do nothing but call it: its choice, made once for each content of micro
    memory. The steps from the game's instruction to its program took as long as many of the programs. */
@@ -82,6 +87,8 @@ int host_vu0_run(uint32_t at, uint32_t addr, uint32_t version)
         if (!addr) leave_out_tiny(cached_cpu);
         return 0;
     }
+    if (addr == WALK_MORE) return ahead_more(version);
+    if (addr == WALK_START) return cached_cpu ? ahead_start(at, cached_cpu) : 0;
     ps2_cpu *cpu = at == last_at && cached_cpu ? cached_cpu : (last_at = at, cached_cpu = GUEST(at));
     if (usable < 0) {   /* the registers in one piece of the console's memory: a window's edge may cut them */
         const char *off = getenv("DHD_VITA_VU0");   /* 0: in the core, to compare */

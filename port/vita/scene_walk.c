@@ -4,6 +4,7 @@
    asked of each access whether it is a hardware register: here a node, a packet and the scratchpad never are.
    The same memory and VU0 registers as the original; its EE registers only where something else reads them. */
 #include "recomp.h"
+#include "walk_ahead.h"
 
 #define I32(a, off) RC_GETR(M32, a, off)
 #define U32(a, off) RC_GETR(MU32, a, off)
@@ -468,11 +469,45 @@ static int bone_node(uint32_t n, uint32_t model, uint32_t *bones)
     return 1;
 }
 
+/* A turned node (kind 4): camera and matrices below it, one level on. */
+static void turn_node(uint32_t n, uint32_t level)
+{
+    const uint32_t m = MATRICES(level);
+    LQ(VF(5), n, 0x40); LQ(VF(1), n, 0x10); LQ(VF(2), n, 0x20); LQ(VF(3), n, 0x30);
+    load_matrices(m);
+    ENTER(0x5E8);
+    store_matrices(m + 64);
+}
+
+static void walk(uint32_t n, uint32_t matrix, uint32_t extra, float fade);
+/* The scenery by what walk_ahead.inc finds in view, in the walk's order. 0: that does not run. */
+static int walk_found(uint32_t root)
+{
+    static WalkNode found[WALK_NODES];
+    const uint32_t at = (uint32_t)(uintptr_t)found;
+    found->node = root;
+    if (host_vu0_run(at, WALK_START, 0) != 1) return 0;
+    for (uint32_t taken = 0, there = 0;; taken++) {
+        if (taken == there || taken % 64 == 0) there = (uint32_t)host_vu0_run(at, WALK_MORE, taken);
+        const WalkNode *const r = &found[taken % WALK_NODES];
+        const uint32_t kind = r->kind & 0xFF;
+        if (r->kind & WALK_SCALE) FPRW(3) = I32(PAD, 0x1DC);
+        LQ(VF(4), (uint32_t)(uintptr_t)r, 0);
+        if (kind == WALK_END) return 1;
+        if (kind == WALK_MESH) mesh_node(r->node, PAD + 0x1800, 0, r->matrix, r->extra, 0, r->fade);
+        else if (kind == WALK_TURN) turn_node(r->node, LOW(r->matrix));
+        else {
+            U32(PAD, 0x50) = r->counted;
+            walk(r->node, r->matrix, r->extra, r->fade);
+        }
+    }
+}
+
 void rc_func_0021B8A8(void)
 {
     const uint32_t root = UW(4), camera = UW(5), view = UW(6);
     LQ(VF(4), camera, 0);
-    uint32_t n = U32(root, 0);
+    const uint32_t n = U32(root, 0);
     if (view) U32(PAD, 0x2BC) = view;
     /* the caller's registers, where the original keeps them: a node's functions may look */
     I32(PAD, 0x3B0) = FPRW(20); I32(PAD, 0x3B8) = FPRW(21); I32(PAD, 0x3C0) = FPRW(22);
@@ -482,8 +517,13 @@ void rc_func_0021B8A8(void)
     U32(PAD, 0x58) = view; U32(PAD, 0x4C) = 0x09990000; U32(PAD, 0x50) = 0;
     U32(PAD, 0x1D4) = U32(0x829DA90u, 0); U32(PAD, 0x200) = U32(0x829DA98u, 0); U32(PAD, 0x204) = U32(0x829DA9Cu, 0);
     U32(PAD, 0x20C) = U32(0x829DAA4u, 0); U32(PAD, 0x1DC) = U32(0x829DAA8u, 0); U32(PAD, 0x2A8) = U32(0x829DA8Cu, 0);
-    uint32_t frame = PAD + 0x1800, depth = 0, matrix = 0, extra = U32(PAD, 0xE0), model = 0, bones = ~0u;
-    float fade = 0;
+    if (!U32(PAD, 0x38) && !U32(PAD, 0x88) && !U32(PAD, 0x200) && walk_found(n)) return;
+    walk(n, 0, U32(PAD, 0xE0), 0);
+}
+
+static void walk(uint32_t n, uint32_t matrix, uint32_t extra, float fade)
+{
+    uint32_t frame = PAD + 0x1800, depth = 0, model = 0, bones = ~0u;
     for (;;) {
         const uint32_t kind = U32(n, 0) & 0x3F, high = U32(n, 4), third = U32(n, 8);
         switch (kind) {
@@ -559,16 +599,13 @@ void rc_func_0021B8A8(void)
                 bones = U32(PAD, 0xA0); children = U32(n, 8); words = U32(n, 4);
             }
             if (!children) break;
-            const uint32_t m = MATRICES(LOW(matrix)), count = U32(PAD, 0x50) + 1;
-            LQ(VF(5), n, 0x40); LQ(VF(1), n, 0x10); LQ(VF(2), n, 0x20); LQ(VF(3), n, 0x30);
-            load_matrices(m);
-            ENTER(0x5E8);
+            const uint32_t count = U32(PAD, 0x50) + 1;
+            turn_node(n, LOW(matrix));
             const uint32_t list = n + 0x54;
             n = U32(n, 0x50);
             if (words) extra = words;
             U32(PAD, 0x50) = count;
             matrix = count << 16 | (LOW(matrix) + 1);
-            store_matrices(m + 64);
             if ((int32_t)children - 1 > 0) PUSH(list, (int32_t)children - 1, model, fade);
             continue;
         }

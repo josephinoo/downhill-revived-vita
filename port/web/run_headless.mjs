@@ -117,6 +117,7 @@ const impl={
   host_file_read:(id,a,n)=>{const f=files.get(id);if(!f||f.fd===null)return -1n;const got=fs.readSync(f.fd,span(a,n),0,n,f.pos);f.pos+=got;return BigInt(got);},
   host_file_write:(id,a,n)=>{const f=files.get(id);if(!f)return 0;if(f.fd===null)return n;const got=fs.writeSync(f.fd,span(a,n),0,n,f.pos);f.pos+=got;return got;},
   host_file_seek:(id,off)=>{off=BigInt.asUintN(64,off);const f=files.get(id);if(!f||off>BigInt(Number.MAX_SAFE_INTEGER))return -1;f.pos=Number(off);return 0;},
+  host_file_ahead:()=>1,
   host_file_size:id=>{const f=files.get(id);return f?.fd!==null&&f?BigInt(fs.fstatSync(f.fd).size):0n;},
   host_file_flush:()=>0,
   host_console_write:(a,n)=>{process.stderr.write(Buffer.from(span(a,n)));},

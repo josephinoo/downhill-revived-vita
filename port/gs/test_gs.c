@@ -45,6 +45,13 @@ static void swizzles(void)
                 for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++)
                     wrong += rect[y * w + x] != gs_image_pixel(gs.vram, psm, bp, stride, x, y);
                 CHECK(!wrong);
+#ifdef __ARM_NEON
+                static uint8_t bytes[sizeof rect / 4 + 1];   /* and so do the indices alone, writing no more than theirs */
+                bytes[w * h] = 0xA5;
+                CHECK(gs_image_bytes(gs.vram, psm, bp, stride, w, h, bytes) == (psm == GS_PSMT8 || psm == GS_PSMT4));
+                if (psm == GS_PSMT8 || psm == GS_PSMT4) for (unsigned i = 0; i < w * h; i++) wrong += bytes[i] != rect[i];
+                CHECK(!wrong && bytes[w * h] == 0xA5);
+#endif
             }
             unsigned x1 = x0 + 255, y1 = y0 + 255;
             gs_mark_pages(pages, psm, bp, stride, x0,y0,x1,y1);

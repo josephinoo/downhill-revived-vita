@@ -316,9 +316,9 @@ void host_sound_wait(void)
    A song comes 32 KB at a time while it plays (sound.c STREAM_CHUNK), a course in up to 58 pieces of 128 KB, each
    unpacked before the next is asked for; each piece stopped the game's thread for the card. After one, a thread of its
    own reads the piece that follows it. The game sees the same bytes at the same calls. */
-enum { SONG_BYTES = 32 << 10, AHEAD_BYTES = 128 << 10, AHEAD_SLOTS = 4, SECTOR_BYTES = 2048 };
+enum { SONG_BYTES = 32 << 10, AHEAD_BYTES = 128 << 10, AHEAD_SLOTS = 6, SECTOR_BYTES = 2048 };
 enum { AHEAD_FREE, AHEAD_WANTED, AHEAD_READING, AHEAD_READY };
-static struct { _Atomic int state; SceUID file; uint64_t at; size_t size; int64_t got; uint8_t *bytes; } ahead[AHEAD_SLOTS];
+static struct { _Atomic int state; SceUID file; uint64_t at; size_t size; int64_t got; uint8_t *bytes; uint64_t asked; /* when last, by vita_file_ahead */ } ahead[AHEAD_SLOTS];
 static SceUID ahead_asked = -1;
 uint32_t vita_reads, vita_reads_ahead, vita_reads_wrong, vita_read_us;   /* pieces asked for, ready, not the file's (DHD_VITA_READ_CHECK=1), the wait */
 
@@ -357,6 +357,46 @@ static void ahead_start(void)
     SceUID thread = sceKernelCreateThread("ahead", ahead_thread, 0x10000100, 16 * 1024, 0, 0, NULL);
     if (thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0) ahead[0].bytes = NULL;
 }
+/* A free slot, else one read in vain: what was asked for is that after a second without asking. -1: none. */
+static int ahead_slot(void)
+{
+    const uint64_t now = sceKernelGetProcessTimeWide();
+    int oldest = -1;
+    for (int i = 0; i < AHEAD_SLOTS; i++) {
+        const int state = atomic_load(&ahead[i].state);
+        if (state == AHEAD_FREE) return i;
+        if (state == AHEAD_READY && now - ahead[i].asked > 1000 * 1000 && (oldest < 0 || ahead[i].asked < ahead[oldest].asked)) oldest = i;
+    }
+    return oldest;
+}
+static void ahead_ask(int slot, SceUID file, uint64_t at, size_t size, uint64_t asked)
+{
+    ahead[slot].asked = asked;
+    ahead[slot].file = file; ahead[slot].at = at; ahead[slot].size = size;
+    atomic_store(&ahead[slot].state, AHEAD_WANTED);
+    sceKernelSignalSema(ahead_asked, 1);
+}
+static atomic_flag ahead_busy = ATOMIC_FLAG_INIT;
+/* host_file_ahead */
+int vita_file_ahead(FILE *f, uint64_t at, size_t size)
+{
+    Descriptor *d = size <= AHEAD_BYTES ? __vita_fd_grab(fileno(f)) : NULL;
+    if (!d) return 1;
+    const SceUID file = d->file;
+    __vita_fd_drop(d);
+    if (atomic_flag_test_and_set(&ahead_busy)) return 1;
+    if (ahead_asked < 0) ahead_start();
+    int ready = !ahead[0].bytes, i = 0;
+    if (!ready) {
+        for (; i < AHEAD_SLOTS; i++)
+            if (atomic_load(&ahead[i].state) != AHEAD_FREE && ahead[i].file == file && ahead[i].at == at && ahead[i].size == size) break;
+        const uint64_t now = sceKernelGetProcessTimeWide();
+        if (i < AHEAD_SLOTS) { ready = atomic_load(&ahead[i].state) == AHEAD_READY; ahead[i].asked = now; }
+        else if ((i = ahead_slot()) >= 0) ahead_ask(i, file, at, size, now);
+    }
+    atomic_flag_clear(&ahead_busy);
+    return ready;
+}
 /* The disc's reads are the game thread's alone; a second reader at the same time goes to the card itself. */
 static int64_t file_read(FILE *f, uint64_t at, void *dst, size_t size)
 {
@@ -364,8 +404,7 @@ static int64_t file_read(FILE *f, uint64_t at, void *dst, size_t size)
     if (!d) return -1;
     const SceUID file = d->file;
     __vita_fd_drop(d);
-    static atomic_flag busy = ATOMIC_FLAG_INIT;
-    if (atomic_flag_test_and_set(&busy)) return read_at(file, at, dst, size);
+    if (atomic_flag_test_and_set(&ahead_busy)) return read_at(file, at, dst, size);
     static uint64_t end;   /* of the last read */
     const int follows = at == end;
     end = at + size;
@@ -378,24 +417,28 @@ static int64_t file_read(FILE *f, uint64_t at, void *dst, size_t size)
             start = at;
         }
         const int64_t got = of == file ? (memcpy(dst, window + (at - start), size), (int64_t)size) : read_at(file, at, dst, size);
-        atomic_flag_clear(&busy);
+        atomic_flag_clear(&ahead_busy);
         return got;
     }
-    if (size != SONG_BYTES && (!follows || size > AHEAD_BYTES)) {
+    int asked = 0;
+    for (int i = 0; i < AHEAD_SLOTS; i++)
+        asked |= atomic_load(&ahead[i].state) != AHEAD_FREE && ahead[i].file == file && ahead[i].at == at && ahead[i].size == size;
+    if (!asked && size != SONG_BYTES && (!follows || size > AHEAD_BYTES)) {
         const int64_t got = read_at(file, at, dst, size);
-        atomic_flag_clear(&busy);
+        atomic_flag_clear(&ahead_busy);
         return got;
     }
     if (ahead_asked < 0) ahead_start();
     const uint64_t from = sceKernelGetProcessTimeWide();
     int64_t got = -2;
-    int use = -1, next = -1;
+    int use = -1, next = -1, alone = 0;   /* alone: the next one is asked for by itself too */
     for (int i = 0; i < AHEAD_SLOTS; i++) {
         if (atomic_load(&ahead[i].state) == AHEAD_FREE || ahead[i].file != file) continue;
         if (ahead[i].at == at && ahead[i].size == size) use = i;
         if (ahead[i].at == at + size && ahead[i].size == size) next = i;
     }
     if (use >= 0) {
+        alone = ahead[use].asked != 0;
         int wanted = AHEAD_WANTED;
         if (!atomic_compare_exchange_strong(&ahead[use].state, &wanted, AHEAD_FREE)) {   /* else its thread had not begun */
             if (atomic_load(&ahead[use].state) == AHEAD_READY) vita_reads_ahead++;
@@ -411,23 +454,10 @@ static int64_t file_read(FILE *f, uint64_t at, void *dst, size_t size)
     if (got < 0) got = read_at(file, at, dst, size);
     vita_reads++;
     vita_read_us += (uint32_t)(sceKernelGetProcessTimeWide() - from);
-    if (got == (int64_t)size && next < 0 && ahead[0].bytes) {
-        static unsigned turn;
-        for (int k = 0; k < AHEAD_SLOTS && next < 0; k++) {   /* a free one, else one read in vain */
-            const int i = turn++ % AHEAD_SLOTS;
-            if (atomic_load(&ahead[i].state) == AHEAD_FREE) next = i;
-        }
-        for (int k = 0; k < AHEAD_SLOTS && next < 0; k++) {
-            const int i = turn++ % AHEAD_SLOTS;
-            if (atomic_load(&ahead[i].state) == AHEAD_READY) next = i;
-        }
-        if (next >= 0) {
-            ahead[next].file = file; ahead[next].at = at + size; ahead[next].size = size;
-            atomic_store(&ahead[next].state, AHEAD_WANTED);
-            sceKernelSignalSema(ahead_asked, 1);
-        }
+    if (got == (int64_t)size && next < 0 && !alone && ahead[0].bytes) {
+        if ((next = ahead_slot()) >= 0) ahead_ask(next, file, at + size, size, 0);
     }
-    atomic_flag_clear(&busy);
+    atomic_flag_clear(&ahead_busy);
     return got;
 }
 uint32_t vita_disc_reads, vita_disc_kb, vita_disc_us, vita_disc_longest_us;   /* all of the reads, the songs' too */

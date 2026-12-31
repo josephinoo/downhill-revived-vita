@@ -530,9 +530,9 @@ typedef struct {
    A long one (ring) keeps only its start, for a loop back to it, and the last STREAM_RING sectors read. */
 typedef struct { uint8_t *bytes; uint32_t lsn, sectors, filled; int ring; } StreamFile;
 #ifdef SND_NO_HOST
-enum { STREAM_CHUNK = 1, STREAM_MARGIN = 1, STREAM_AHEAD = 1, STREAM_RING = 4 };   /* the tests' disc is 8 sectors */
+enum { STREAM_CHUNK = 1, STREAM_MARGIN = 1, STREAM_AHEAD = 1, STREAM_RING = 4, STREAM_LEAST = 1 };   /* the tests' disc is 8 sectors */
 #else
-enum { STREAM_CHUNK = 16, STREAM_MARGIN = 32, STREAM_AHEAD = 128, STREAM_RING = 192 };   /* sectors: 32, 64, 256 and 384 KB */
+enum { STREAM_CHUNK = 16, STREAM_MARGIN = 32, STREAM_AHEAD = 128, STREAM_RING = 192, STREAM_LEAST = 12 };   /* sectors: 32, 64, 256 and 384 KB */
 #endif
 enum { STREAM_START = STREAM_MARGIN + STREAM_CHUNK };
 
@@ -545,6 +545,7 @@ typedef struct SndStream {
     uint32_t block, frac, source_samples;
     uint32_t loop_block;
     int repeat, ended, decoded;
+    int held;   /* it waits, silent, for the disc (streams_fill) */
     SndAdpcm dec[2];
     SndAdsr env; /* identical keyed envelopes for the two stream voices */
     int16_t pcm[2][BLOCK_SAMPLES];
@@ -751,24 +752,29 @@ int snd_test_no_runs;         /* mix_block sample by sample, for comparison */
 enum { snd_test_whole_files = 0, snd_test_no_runs = 0 };
 #endif
 static int streams_loading;   /* some stream's file is not all here */
-/* Sectors up to `want` of a file. What cannot be read is silence. */
-static void file_fill(StreamFile *f, uint32_t want)
+/* Sectors up to `want` of a file and to the end of its chunk, always whole chunks: each read costs the card the same. What cannot be read is silence.
+   Not `now`: only those that are there without waiting for the card; the others are asked for, all of them. */
+static void file_fill(StreamFile *f, uint32_t want, int now)
 {
     if (want > f->sectors) want = f->sectors;
-    while (f->filled < want) {
-        const uint32_t place = file_place(f, f->filled);
-        uint32_t n = want - f->filled;
+    int missing = 0;
+    for (uint32_t at = f->filled, n; at < want; at += n) {
+        const uint32_t place = file_place(f, at);
+        n = snd_test_whole_files ? want - at : f->sectors - at < STREAM_CHUNK ? f->sectors - at : STREAM_CHUNK;
         if (f->ring) {
             const uint32_t end = place < STREAM_START ? STREAM_START : STREAM_START + STREAM_RING;
             if (n > end - place) n = end - place;
         }
+        if (!now && !cdvd_ahead(f->lsn + at, n)) missing = 1;
+        if (missing) continue;
         uint8_t *to = f->bytes + (size_t)place * 2048;
-        if (!cdvd_read(f->lsn + f->filled, n, to)) memset(to, 0, (size_t)n * 2048);
+        if (!cdvd_read(f->lsn + at, n, to)) memset(to, 0, (size_t)n * 2048);
         f->filled += n;
     }
 }
 /* The rest of the playing streams' files, a chunk at a time: a whole song at once stopped the game for a second on
-   the Vita (finding 299). What the next ticks decode (STREAM_MARGIN) is always read, more only one chunk a call.
+   the Vita (finding 299). The game never waits here: the card took up to 0.1 s for a chunk, and a stereo song
+   starts with six. A stream without what the next ticks decode (STREAM_LEAST) is held, silent, until it is there.
    The caller has waited for the sound's thread. */
 static void streams_fill(void)
 {
@@ -777,17 +783,28 @@ static void streams_fill(void)
     for (int i = 0; i < SND_STREAMS; i++) {
         Stream *s = &streams[i];
         if (!s->used) continue;
+        s->held = 0;
         for (int k = 0; k < 2; k++) {
             StreamFile *f = &s->file[k];
             if (!f->bytes || (f->filled >= f->sectors && !f->ring)) continue;
             uint32_t last = s->info.channel_bytes / 16 - 1, block = s->block < last ? s->block : last;
             uint32_t at = ((uint32_t)(s->image[k] - f->bytes) + stream_offset(s, block, s->image[1] ? k : (int)s->info.channels - 1)) / 2048 + 1;
             if (f->ring && f->filled > at + STREAM_RING) f->filled = STREAM_START;   /* back at its start */
-            if (f->filled < at + STREAM_MARGIN) file_fill(f, at + STREAM_MARGIN + STREAM_CHUNK);
-            else if (spare && f->filled < at + STREAM_AHEAD) { file_fill(f, f->filled + STREAM_CHUNK); spare = 0; }
+            if (f->filled < at + STREAM_MARGIN) file_fill(f, at + STREAM_MARGIN + STREAM_CHUNK, 0);
+            else if (spare && f->filled < at + STREAM_AHEAD) { const uint32_t had = f->filled; file_fill(f, had + 1, 0); spare = f->filled == had; }
             if (f->filled < f->sectors || f->ring) streams_loading = 1;
+            if (f->filled < at + STREAM_LEAST && f->filled < f->sectors) s->held = 1;
         }
-        if (s->queue) streams_loading = 1;   /* its file is next */
+        for (Stream *next = s->queue; next; next = next->queue) {   /* theirs begin after it */
+            streams_loading = 1;
+            const uint32_t left = (s->info.channel_bytes / 16 - s->block) * BLOCK_SAMPLES;
+            for (int k = 0; k < 2; k++) {
+                StreamFile *f = &next->file[k];
+                if (!f->bytes || f->filled >= STREAM_START || f->filled >= f->sectors) continue;
+                file_fill(f, STREAM_START, 0);
+                if (next == s->queue && !(s->flags & 4) && left < s->info.rate / 20 && f->filled < STREAM_START && f->filled < f->sectors) s->held = 1;
+            }
+        }
     }
 }
 
@@ -964,7 +981,7 @@ static void mix_sample(int32_t mix[2])
     for (i = 0; i < SND_STREAMS; i++) {
         Stream *s = &streams[i];
         int ch, level;
-        if (!s->used || s->paused || grain_samples <= s->play_at)
+        if (!s->used || s->paused || s->held || grain_samples <= s->play_at)
             continue;
         nstreams++;
         level = snd_adsr_tick(&s->env);
@@ -1176,7 +1193,7 @@ SND_INLINE void mix_block(int32_t dry[][2], int n, uint64_t g0)
         Stream *sp = &streams[i];
         Stream ls SND_NO_INIT;
         int k;
-        if (!sp->used || sp->paused || g0 + (uint64_t)n <= sp->play_at) continue;
+        if (!sp->used || sp->paused || sp->held || g0 + (uint64_t)n <= sp->play_at) continue;
         stream_mix_parameters(sp);
         ls = *sp;
         for (k = 0; k < n; k++) {
@@ -1616,7 +1633,12 @@ static uint8_t *read_stream(uint32_t lsn, uint32_t byte, uint32_t *size, StreamF
     f->ring = !snd_test_whole_files && f->sectors > STREAM_START + STREAM_RING && step <= STREAM_MARGIN / 2 * 2048;
     f->bytes = malloc((size_t)(f->ring ? STREAM_START + STREAM_RING : f->sectors) * 2048);
     if (!f->bytes) { hle_log("989snd: no memory for a stream of %u KB\n", f->sectors * 2); return NULL; }
-    file_fill(f, snd_test_whole_files ? f->sectors : STREAM_START);
+    if (snd_test_whole_files) file_fill(f, f->sectors, 1);
+    else {   /* the header is here; the rest of the start comes before play_at */
+        f->filled = f->sectors < 2 ? f->sectors : 2;
+        memcpy(f->bytes, head, (size_t)f->filled * 2048);
+        file_fill(f, STREAM_START, !stream_read_samples);
+    }
     if (!snd_stream_parse(f->bytes + byte, *size, &info)) {
         free(f->bytes);
         f->bytes = NULL;

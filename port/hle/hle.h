@@ -242,6 +242,7 @@ void rpc_cd_search(int fno, void *send, int ssize, void *recv, int rsize);
 void rpc_cd_diskready(int fno, void *send, int ssize, void *recv, int rsize);
 int cdvd_find(const char *path, uint32_t *lsn, uint32_t *size);  /* a disc file by path */
 int cdvd_read(uint32_t lsn, uint32_t count, void *dst);           /* 2048-byte sectors */
+int cdvd_ahead(uint32_t lsn, uint32_t count);                     /* host_file_ahead of the same read */
 
 /* pad.c */
 void rpc_pad(int fno, void *send, int ssize, void *recv, int rsize);

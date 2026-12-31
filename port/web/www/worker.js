@@ -256,6 +256,7 @@ async function start(m) {
       const got = f.disc ? disc.read(f.pos, span(a, n)) : vfs.read(f, span(a, n)); if (f.disc) f.pos += got; return BigInt(got); },
     host_file_write: (id, a, n) => { const f = files.get(id); if (!f || f.disc) return 0; return f.sink ? n : vfs.write(f, span(a, n)); },
     host_file_seek: (id, off) => { const f = files.get(id); if (!f || f.sink) return -1; f.pos = Number(BigInt.asUintN(64, off)); return 0; },
+    host_file_ahead: () => 1,
     host_file_size: id => { const f = files.get(id); return !f || f.sink ? 0n : BigInt(f.disc ? disc.size : vfs.size(f)); },
     host_file_flush: id => { const f = files.get(id); if (f && !f.sink && !f.disc) vfs.flush(f); return 0; },
     host_console_write: (a, n) => { say(new TextDecoder().decode(span(a, n)).trimEnd()); },
