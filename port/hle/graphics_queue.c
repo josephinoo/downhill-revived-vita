@@ -3,6 +3,9 @@
    Design reference: PCSX2 MTVU's copied command ring; no source copied. */
 #include <stdatomic.h>
 #include <stdlib.h>
+#ifdef __vita__
+#include <malloc.h>   /* memalign */
+#endif
 #include <string.h>
 #include <SDL3/SDL_mutex.h>   /* SDL_Semaphore */
 #include <SDL3/SDL_thread.h>
@@ -410,7 +413,11 @@ static void initialize(void)
 #if !defined(GRAPHICS_QUEUE_TEST) || defined(GS_QUEUE_TEST)
     gs_queue_initialize();
 #endif
+#ifdef __vita__
+    ring = memalign(64, RING_BYTES);   /* the game's quads go straight into it (node_room) */
+#else
     ring = malloc(RING_BYTES);
+#endif
     available = SDL_CreateSemaphore(0);
     retired = SDL_CreateSemaphore(0);
     if (ring && available && retired) worker = SDL_CreateThread(consume, "vu", NULL);
@@ -429,6 +436,10 @@ static void initialize(void)
 }
 
 static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uint32_t count);
+#ifdef __vita__
+static uint32_t node_room(uint32_t bytes);
+static void node_sent(uint32_t count);
+#endif
 
 void graphics_feed(int unit, uint32_t guest_words, uint32_t count)
 {
@@ -443,6 +454,8 @@ void graphics_feed(int unit, uint32_t guest_words, uint32_t count)
         extern int vita_node_ready(uint32_t at, uint32_t words, uint32_t kind);
         extern unsigned vita_node_packets[12];
         if (!count) { vita_node_packets[guest_words]++; return; }
+        if (count == 1) { *(uint32_t *)GUEST(guest_words) = node_room(*(uint32_t *)GUEST(guest_words)); return; }
+        if (count == 2) { node_sent(guest_words); return; }
         if (count == 4) { *(uint32_t *)GUEST(guest_words) = (uint32_t)vita_node_ready(words[1], words[2], words[3]); return; }
     }
 #endif
@@ -466,6 +479,53 @@ static void copy_words(uint32_t *to, const uint32_t *from, uint32_t count)
 static void copy_words(uint32_t *to, const uint32_t *from, uint32_t count) { memcpy(to, from, count * 4); }
 #endif
 
+/* Where the next `bytes` of the ring are, in one piece, once there is room for them; `sent` stays. */
+static uint32_t ring_room(unsigned bytes)
+{
+    uint32_t at = sent;
+    unsigned tail = RING_BYTES - (at & (RING_BYTES - 1));
+    unsigned wrap = bytes > tail ? tail : 0;
+    if (RING_BYTES - (at - cached_consumed) < bytes + wrap)
+        cached_consumed = position(&consumed);
+    if (RING_BYTES - (at - cached_consumed) < bytes + wrap) {
+        flush_sent();
+        int64_t full = tl_begin();
+        uint32_t observed;
+        while (RING_BYTES - (at - (observed = position(&consumed))) < bytes + wrap) {
+            away_turn("a full drawing queue");
+            wait_retired(observed);
+        }
+        cached_consumed = observed;
+        tl_add(TL_EE_FULL, full);
+    }
+    if (wrap) {
+        Packet *padding = (Packet *)(ring + (at & (RING_BYTES - 1)));
+        *padding = (Packet){wrap, UINT32_MAX, 0, 0};
+        at += wrap;
+    }
+    return at;
+}
+
+#ifdef __vita__
+/* A node of scene_walk.c is made in the ring, not made and copied: node_room is where (0: no worker), node_sent that it is there. */
+static uint32_t node_at;
+static uint32_t node_room(uint32_t bytes)
+{
+    if (!initialized) initialize();
+    if (!worker) return 0;
+    node_at = ring_room(sizeof(Packet) + bytes);
+    return (uint32_t)(uintptr_t)(ring + (node_at & (RING_BYTES - 1)) + sizeof(Packet));
+}
+static void node_sent(uint32_t count)
+{
+    const unsigned bytes = (sizeof(Packet) + count * 4 + 15) & ~15u;
+    *(Packet *)(ring + (node_at & (RING_BYTES - 1))) = (Packet){bytes, UNIT_NODE, count, 0};
+    sent = node_at + bytes;
+    for (unsigned i = 0; i < 256; i += 32) __builtin_prefetch(ring + ((sent + i) & (RING_BYTES - 1)), 1);   /* where the next one goes */
+    if (sent - relaxed(&written) >= SENT_BATCH) flush_sent();
+}
+#endif
+
 static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uint32_t count)
 {
     if (!initialized) initialize();
@@ -479,27 +539,7 @@ static void feed_words(int unit, const uint32_t *words, uint32_t guest_addr, uin
     while (count) {
         unsigned take = !by_address && count > RING_BYTES / 16 ? RING_BYTES / 16 : count;
         unsigned bytes = by_address ? sizeof(Packet) : (sizeof(Packet) + take * 4 + 15) & ~15u;
-        uint32_t at = sent;
-        unsigned tail = RING_BYTES - (at & (RING_BYTES - 1));
-        unsigned wrap = bytes > tail ? tail : 0;
-        if (RING_BYTES - (at - cached_consumed) < bytes + wrap)
-            cached_consumed = position(&consumed);
-        if (RING_BYTES - (at - cached_consumed) < bytes + wrap) {
-            flush_sent();
-            int64_t full = tl_begin();
-            uint32_t observed;
-            while (RING_BYTES - (at - (observed = position(&consumed))) < bytes + wrap) {
-                away_turn("a full drawing queue");
-                wait_retired(observed);
-            }
-            cached_consumed = observed;
-            tl_add(TL_EE_FULL, full);
-        }
-        if (wrap) {
-            Packet *padding = (Packet *)(ring + (at & (RING_BYTES - 1)));
-            *padding = (Packet){wrap, UINT32_MAX, 0, 0};
-            at += wrap;
-        }
+        const uint32_t at = ring_room(bytes);
         Packet *packet = (Packet *)(ring + (at & (RING_BYTES - 1)));
         *packet = (Packet){bytes, by_address ? UNIT_BY_ADDRESS : (unsigned)unit, take, guest_addr};
         if (by_address) {

@@ -233,7 +233,13 @@ static int mesh_direct(uint32_t list, uint32_t n, uint32_t matrix, int near_kind
         U32(list, 8) += 0x10;
         list_send();
     }
-    const uint32_t p = U32(list, 8) + (sorted ? 16 : 0);
+    uint32_t p = U32(list, 8) + (sorted ? 16 : 0), made = 0;
+    if (!sorted) {   /* made where the VU thread reads it: the most that one takes, the eight parts of a rider with their bones */
+        U32(p, 0) = 8 * (0x2C0 + 0x800);
+        host_service_graphics_feed(4, p, 1);
+        made = U32(p, 0);
+        if (made) p = made;
+    }
     U32(p, 0) = 0;
     U32(p, 4) = mesh + 8; U32(p, 8) = 2 + (tag & 0xFFFF) * 4;
     copy_quad(p, 0x10, PAD, 0x1C0);
@@ -281,7 +287,8 @@ static int mesh_direct(uint32_t list, uint32_t n, uint32_t matrix, int near_kind
         U32(list, 8) = to;
         return 1;
     }
-    host_service_graphics_feed(4, p, (to - p) / 4);
+    if (made) host_service_graphics_feed(4, (to - p) / 4, 2);
+    else host_service_graphics_feed(4, p, (to - p) / 4);
     return 1;
 }
 

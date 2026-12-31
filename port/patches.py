@@ -209,7 +209,10 @@ PATCHES = {
     # Retail writes high through 16(&low); on PC the locals are not adjacent.
     'unsorted/00214BA0.c': [
         ('text', 'vmax.xyz $vf11,$vf11,$vf12\\n\\tsqc2 $vf11,16(%0)',
-         'vmax.xyz $vf11,$vf11,$vf12\\n\\tsqc2 $vf11,0(%1)')],
+         'vmax.xyz $vf11,$vf11,$vf12\\n\\tsqc2 $vf11,0(%1)'),
+        # the operation as the macro's argument is no literal template: it was looked up and interpreted at each call
+        ('re', (r'VOP\("(\S+)",(.*),(.*),(.*)\);', 2),
+               r'__asm__ volatile("lqc2 $vf11,0(%1)\\n\\tlqc2 $vf12,0(%2)\\n\\t\1 $vf11,$vf11,$vf12\\n\\tsqc2 $vf11,0(%0)" : : "r"(\2),"r"(\3),"r"(\4) : "memory");')],
     # Retail reaches ends.after[i] as bp[2], past the end of ends.before. clang splits the struct
     # into two stack slots, so bp[2] landed on groups[0] and overwrote its record pointers with the
     # probe end point: the query read through float bits and faulted once x went negative.
@@ -238,8 +241,62 @@ PATCHES = {
          'const Vec4 *input_a, const Vec4 *input_b, const Vec4 *input_c, Vec4 *dir)\n{\n'
          '    Vec4 a = *input_a, b = *input_b, c = *input_c;')],
     'unsorted/00202E00.cpp': [
+        # a pose's curves lie apart in memory, and the Vita waited for each of them: the next two are asked for
+        ('text', '''        index = node->x2;
+        output[index] = func_00206E48__c35(''', '''        index = node->x2;
+#ifdef PS2_VITA_ARM
+        if (count > 1) {
+            const char *next = (const char *)node - (indices[0] + indices[1]) * 4;
+            __builtin_prefetch(next - 16);
+            __builtin_prefetch(next + 16);
+        }
+#endif
+        output[index] = func_00206E48__c35('''),
         ('re', (r'(\bfunc_\w+\()((?:struct )?(?:Handle|Arg)\w*)(\s+\w+)?(?=\s*[,\)])', 7),
                r'\1const \2 &\3')],
+    # A trail's box goes over all its points each tick. On the Vita it stays in registers, not in vf30 and vf31 in memory;
+    # its bits, turned for negative numbers (KEY, its own inverse), are in the order of the VU's vmini and vmax.
+    'unsorted/00239178.c': [
+        ('text', """    LoadBox(src, src);
+    if (start != 0) {
+""", """#ifdef PS2_VITA_ARM
+    {
+        typedef int Lanes __attribute__((vector_size(16)));
+#define KEY(v) ((v) ^ (((v) >> 31) & 0x7fffffff))
+        Lanes low[1], high[1], p = *(Lanes *)src, least = KEY(p), most = least;
+        dst = obj->x2830;
+        dstv = obj->x2838;
+        for (i = start; i < old; i++) {
+            __builtin_prefetch((char *)src + 160);
+            p = *(Lanes *)src++;
+            const Lanes key = KEY(p);
+            least = __builtin_elementwise_min(least, key);
+            most = __builtin_elementwise_max(most, key);
+            if (start != 0) {
+                *(Lanes *)dst++ = p;
+                *dstv++ = *srcv++;
+            }
+        }
+        *low = KEY(least);
+        *high = KEY(most);
+#undef KEY
+        LoadBox(low, high);
+        if (start < old) AddPoint(src - 1);   /* the last one, for vf11 */
+    }
+#else
+    LoadBox(src, src);
+    if (start != 0) {
+"""),
+        ('text', """            AddPoint(src);
+            src++;
+        }
+    }
+""", """            AddPoint(src);
+            src++;
+        }
+    }
+#endif
+""")],
     # Loading-screen geometry uses a scratch buffer below the mapped low view.
     'unsorted/001829C0.c': [('text', 'func_0020D250(D_004D0380,0x100000);',
                             'func_0020D250(D_004D0380,PS2_RAM(0x100000));')],

@@ -6,7 +6,9 @@
    Once every eighth has been seen the same, only one turn in BLOCK_REST compares: a race found one change in all.
    shortcut: a change of a few words shows up to BLOCK_PARTS * BLOCK_REST turns late (a second); DHD_VITA_BLOCKS=2 hashes everything. */
 enum { BLOCK_SOURCES = 8192, BLOCK_STEADY = 8, SOURCE_READY = 1000, SOURCE_COPIED = 1001, BLOCK_PARTS = 8, BLOCK_REST = 4, BLOCK_GONE = 600 };
-typedef struct { uint32_t at, words, hash[2], part[BLOCK_PARTS], used, store; uint16_t kept; uint8_t known, turn, texture; _Atomic uint8_t direct; _Atomic uint32_t state; } BlockSource;   /* state: times the same, or SOURCE_*; kept, store, direct: draw_node.inc's */
+typedef struct {   /* what the game's thread asks for each mesh is in the first line of the cache */
+    _Alignas(64) uint32_t at, words; _Atomic uint16_t state; _Atomic uint8_t direct; uint8_t known; uint16_t kept; uint8_t turn, texture; uint32_t hash[2], used, store, part[BLOCK_PARTS];
+} BlockSource;   /* state: times the same, or SOURCE_*; kept, store, direct: draw_node.inc's */
 enum { NODE_FITS = 1, NODE_NOT = 2, NODE_LIT = 3, NODE_BONES = 4, NODE_TREES = 5, NODE_SPRITES = 6 };
 static BlockSource block_sources[BLOCK_SOURCES];
 static uint32_t block_now;   /* pictures shown: a place not used for BLOCK_GONE of them is given to another block */
@@ -25,7 +27,8 @@ int vita_block_steady(uint32_t at, uint32_t words)
     if (on < 0) { const char *v = getenv("DHD_VITA_BY_ADDRESS"); on = !v || atoi(v); }
     if (!on) return 0;
     BlockSource *s = block_source(at, words);
-    return atomic_load_explicit(&s->state, memory_order_acquire) == SOURCE_READY && s->at == at && s->words == words;
+    /* no barrier: the VU thread looks at the block and its record again, a stale answer only costs that look */
+    return atomic_load_explicit(&s->state, memory_order_relaxed) == SOURCE_READY && s->at == at && s->words == words;
 }
 static void block_hash(const uint32_t *words, uint32_t n, uint32_t out[2])
 {

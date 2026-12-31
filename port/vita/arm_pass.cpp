@@ -622,6 +622,7 @@ struct ArmPass : PassInfoMixin<ArmPass> {
                     else if (isa<MemIntrinsic>(call) || call->getIntrinsicID() == Intrinsic::prefetch) translate(m, call, 0);
                     continue;
                 }
+                if (to && to->isDeclaration() && to->getName() == "host_vu0_run") continue;   /* the console's own, thousands of times a picture: not by way of the core's import */
                 IRBuilder<> at(call);
                 FunctionType *type = with_instance(call->getFunctionType());
                 Value *first = instance, *callee;
@@ -716,15 +717,16 @@ struct ArmPass : PassInfoMixin<ArmPass> {
             n->splice(n->begin(), f);
             for (unsigned i = 0; i < f->arg_size(); i++) { f->getArg(i)->replaceAllUsesWith(n->getArg(i + 1)); n->getArg(i + 1)->takeName(f->getArg(i)); }
         }
-        /* in recompiled MIPS units and ps2asm AOT routines, guest loads/stores never alias the emulator's ps2 register file */
+        /* In the game's own code, compiled or recompiled, and ps2asm.c, guest loads and stores never reach the register file ps2.
+           The scopes have the same names in each unit: they hold after a routine of ps2asm.c went into the game's function. */
         ps2_base = 0; list_ps2 = list_mem = nullptr;
-        if (unit && (StringRef(unit).starts_with("recomp/") || StringRef(unit) == "port/runtime/ps2asm.c")) {
+        if (unit && (StringRef(unit).starts_with("recomp/") || StringRef(unit).starts_with("src/") || StringRef(unit) == "port/runtime/ps2asm.c")) {
             auto pit = table.data.find("|ps2");
             if (pit != table.data.end() && pit->second) {
                 ps2_base = pit->second;
-                MDNode *dom = MDNode::getDistinct(c, {MDString::get(c, "dhd.recomp")});
-                MDNode *sp = MDNode::getDistinct(c, {MDString::get(c, "ps2"), dom});
-                MDNode *sm = MDNode::getDistinct(c, {MDString::get(c, "mem"), dom});
+                MDNode *dom = MDNode::get(c, {MDString::get(c, "dhd.guest")});
+                MDNode *sp = MDNode::get(c, {MDString::get(c, "dhd.ps2"), dom});
+                MDNode *sm = MDNode::get(c, {MDString::get(c, "dhd.mem"), dom});
                 list_ps2 = MDNode::get(c, {sp});
                 list_mem = MDNode::get(c, {sm});
             }

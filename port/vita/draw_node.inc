@@ -60,7 +60,7 @@ static inline unsigned node_wants(uint32_t kind)
 }
 int vita_node_ready(uint32_t at, uint32_t words, uint32_t kind)
 {
-    const int ready = vita_block_steady(at, words) && atomic_load_explicit(&block_source(at, words)->direct, memory_order_acquire) == node_wants(kind);
+    const int ready = vita_block_steady(at, words) && atomic_load_explicit(&block_source(at, words)->direct, memory_order_relaxed) == node_wants(kind);
     vita_node_packets[0] += !ready;
     if (!ready) *(volatile uint8_t *)block_place(at, words) = 0;   /* a mesh, not a block that is new each time: no rest for it */
     return ready;

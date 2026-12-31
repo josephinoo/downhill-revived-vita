@@ -14,10 +14,11 @@ PASSES = "function(indirectbr-expand),always-inline,function(sroa,early-cse),dhd
 ARM = ["--target=thumbv7a-none-eabihf", "-mcpu=cortex-a9", "-mfpu=neon", "-mfloat-abi=hard", "-mthumb", "-ffp-contract=off",
        "-ffunction-sections", "-fdata-sections", "-fno-short-enums", "-w",
        "-mllvm", "-trap-unreachable", "-mllvm", "-no-trap-after-noreturn"]   # not on into the next function
-# written by hand in place of the recompiled ones (DHD_ARM_OLD=func_0021B8A8,...: those, to compare)
+# written by hand in place of the recompiled ones, or of the decompiled ones with VU0 assembly (DHD_ARM_OLD=func_0021B8A8,...: those, to compare)
 BY_HAND = {"func_0021B8A8": "scene_walk.c", "func_00213C08": "hit_mesh.c", "func_00213658": "hit_triangle.c",
            "func_00220DA0": "light_at.c", "func_0022B708": "particles.c", "func_0022B028": "particles_fade.c",
-           "func_002628A0": "curve_smooth.c", "func_002627A0": "curve_even.c"}
+           "func_002628A0": "curve_smooth.c", "func_002627A0": "curve_even.c",
+           "func_00221888": "turn_back.c", "func_00212500": "into_space.c"}
 HOT_UNITS = set()
 MERGED = set()   # the units the race runs most, optimised as one (merge)
 PROFILE = ROOT / "port/vita/core.profdata"   # pgo_profile.py made it from a training version's race
@@ -160,8 +161,13 @@ def units():
     base = [f for f in wasm.BASE if f != "-c"] + front + ["-DPS2_VITA_ARM"] + ["-DPS2_VITA_EXACT"] * bool(os.environ.get("DHD_ARM_EXACT"))
     game = ["-I", wasm.PORT_OUT + "/include", "-I", wasm.INC_OUT, "-I", str(ROOT / "include"), "-I", wasm.SHIM, "-DPS2_ASM_DIRECT",
             "-include", str(OUT / "float/ee_native_float_shim.h")]
+    port = ["-I", wasm.PORT_OUT + "/runtime", "-I", wasm.PORT_OUT + "/include", "-I", wasm.INC_OUT, "-I", wasm.SHIM]
     for p in sorted(pathlib.Path(wasm.SRC_OUT).rglob("*.c*")):
         if ".abi." in p.name:
+            continue
+        name = "func_" + p.stem
+        if name in BY_HAND and name not in os.environ.get("DHD_ARM_OLD", "") and not (WASM / "recomp" / (name + ".c")).exists():
+            yield "src/" + str(p.relative_to(wasm.SRC_OUT)), ROOT / "port/vita" / BY_HAND[name], base + port, False
             continue
         cpp = p.suffix != ".c"
         yield "src/" + str(p.relative_to(wasm.SRC_OUT)), p, base + (wasm.OPT_LANG_CPP if cpp else wasm.OPT_LANG_C) + game, True
@@ -169,7 +175,7 @@ def units():
         if ".abi." in p.name:
             continue
         by_hand = ROOT / "port/vita" / BY_HAND[p.stem] if p.stem in BY_HAND and p.stem not in os.environ.get("DHD_ARM_OLD", "") else p
-        yield "recomp/" + p.name, by_hand, base + ["-I", wasm.PORT_OUT + "/runtime", "-I", wasm.PORT_OUT + "/include", "-I", wasm.INC_OUT, "-I", wasm.SHIM], False
+        yield "recomp/" + p.name, by_hand, base + port, False
     for name in ("intra.c", "thunks.c"):
         yield "abi/" + name, WASM / "abi" / name, base, False
     for u in wasm.MODULE_UNITS:
