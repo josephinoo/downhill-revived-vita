@@ -7,10 +7,10 @@ It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived)
 a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
 hardware replaced by native code. It is not an emulator.
 
-**[Version 0.1.2](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
-early one. Drawn directly with sceGxm (no vitaGL) at full game detail (the load-based detail drop from 0.1.1 is gone), with
-even 30 fps frame pacing and ahead-of-time disc reading. On a real PS Vita races run at 28.7 to 29.4 fps in 30 s stretches
-(30.1 fps median, 2.5 % of pictures over 40 ms; 29 December 2026).
+**[Version 0.1.3](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
+early one. The scenery, riders, trees and particles are drawn straight on the GPU, the 30 fps limit is gone, and songs no longer
+stop the game. On a real PS Vita races run at about 34 fps (median; 22 of some 11,000 pictures over 50 ms; 31 December 2026,
+measured on test builds just before this version: its last changes to the game's own code are not timed on the console yet).
 
 ## State
 
@@ -19,7 +19,7 @@ even 30 fps frame pacing and ahead-of-time disc reading. On a real PS Vita races
 | Menus, rider and bike selection | Work with the console's buttons |
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
-| Speed on a PS Vita | Menus about 30 fps, less while they load; races 28.7 to 29.4 fps in 30 s stretches (30.1 fps median, 2.5 % of pictures over 40 ms). Speed in Vita3K says nothing about the console's |
+| Speed on a PS Vita | Menus about 30 fps, less while they load; races about 34 fps (median), measured just before 0.1.3. Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound | Works |
 | Memory card saves | Not tested |
@@ -68,6 +68,8 @@ DHD_SHADOWS=1
 DHD_PARTICLES=0
 ```
 
+`DHD_FPS=30` brings back the even 30 fps of 0.1.2, for who prefers it to a higher but less even rate.
+
 ## Building
 
 The Vita code is in [`port/vita`](port/vita):
@@ -81,6 +83,7 @@ The Vita code is in [`port/vita`](port/vita):
 | `mesh_blocks.inc` | Sends the geometry that comes again without unpacking it |
 | `vu0_native.c`, `../runtime/vu1_native_pass.h` | The physics' and the riders' vector programs, native |
 | `unpack_neon.inc` | Unpacks the game's geometry several values at a time |
+| `scene_walk.c`, `hit_mesh.c`, `turn_back.c`, `into_space.c` and others | Busy functions of the game written by hand for the Vita |
 | `profile.inc`, `profile.py` | Show where each thread's time goes on a real console |
 | `guest_memory_vita.c`, `host_vita.c` | The PS2's memory and the console's services |
 | `rust_vita.c` | The Vita's default settings |

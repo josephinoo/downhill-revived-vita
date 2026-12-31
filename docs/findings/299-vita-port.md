@@ -798,6 +798,9 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   10-12 ms/picture while Core 2 sat at 71 %. On the console (`hd15`): `gs` dropped ~2 ms/picture (0 `gs`-bound windows, down
   from 16), `game` dropped ~1.1-1.2 ms/picture, 30 s race stretches reached 28.7-29.4 fps (30.1 fps median, 2.5 % over 40 ms,
   max 98.2 ms). All 4,200 trace fields match in Vita3K.
+- Release 0.1.3 (31 December 2026): the direct nodes, no 30 fps limit, songs and texture decoding off the game's way, the scenery walk on the other
+  core, and the game thread's functions by hand. The console's figures (34 fps median) are those of the builds before the last of these;
+  the release itself has only run in Vita3K.
 
 - Direct nodes (31 December 2026, the owner's order: the engine draws without the PS2's format, piece by piece). An unlit node of the scenery goes
   from `scene_walk.c` (`mesh_direct`) into the queue as its mesh, matrix, colour and textures; `port/vita/draw_node.inc` draws it from the kept
@@ -844,7 +847,27 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
   `test_sound.c` plays from a slow disc: every sample in order, only silence between. **Not timed on the console.**
 - The short stops (50 to 90 ms) go with new textures: a log window in which 4 MB or more were sent has 4.5 to 7 pictures over 50 ms, one with less than 0.5 MB 0.1; `gs` takes some
   4.5 ms more a picture there. The likely cost is the decoding, which worked out an address and wrote four bytes for every index. `gs_image_bytes` takes PSMT8 and
-  PSMT4 a block at a time with NEON table lookups, straight into the texture: 5 to 9 times faster on the Mac, the same bytes in 6,000 random cases. **Not timed on the console.**
+  PSMT4 a block at a time with NEON table lookups, straight into the texture: 5 to 9 times faster on the Mac, the same bytes in 6,000 random cases.
+- Both on the console (31 December 2026, a race before and after, about 12,000 and 11,000 pictures): pictures over 50 ms 105 before, 22 now; the slowest 600 ms before, 118 now. In windows
+  with 4 MB of textures or more `gs` takes 14.0 ms, not 17.4, and 0.5 pictures are over 50 ms, not 4.9. The songs' part is not proven: the card's longest read in this race was 20 ms,
+  120 in the one before. The middle stays at 34.3 pictures a second and the game's thread at 27.2 ms.
+- Where those 27 ms may be: over 206 log windows of two races, a fit against what is in view gives some 20 ms that do not change with it and 7 that do (R2 0.30 to 0.45, so roughly).
+  In the console's last profile (29 December, before the direct nodes) recompiled assembly is 1 % of the game's thread, the decompiled C 21 % over 373 functions, and the 15 %
+  outside the program is nearly all one wait, not work. Finding a guest address's memory (`vita_pages`) is some 6 %. `profile.py` is of no use in Vita3K: it only sees system calls.
+- A pose's curves missed the cache (65 of `func_00204CE0`'s 305 samples right after a curve's first load): the next two are now asked for (`patches.py`, the Vita only).
+  Race state equal in 3,000 fields. On the console it gave nothing: 34.2 pictures a second, the game's thread 26.7 ms.
+- That race's profile (31 December 2026, 14,657 samples of the game's thread): decompiled C 35 %, C by hand 9 %, VU0 9 %, the draw queue 8 % (`feed_words` alone 6.7, on some 170 KB a
+  picture), waiting 5.5 %, the game's inline VU0 assembly 5 %, recompiled MIPS 1.6 %. The collision is some 12 % over its functions. What it led to, **not timed on the console**:
+  - A direct node is made in the queue itself, not made and copied (`node_room`, `node_sent`). `host_vu0_run` is called directly, not by way of the core's import, which looked the
+    thread up at each call. What the game's thread asks of a block is in one cache line, read without a barrier.
+  - Guest memory and `ps2` are told apart in the decompiled units too (`arm_pass.cpp`). It changed next to nothing: the ways out to `ps2_asm` keep the VU's registers in memory.
+    So the loops that matter are written with the registers in locals: the trails' box (`func_00239178`, `patches.py`), a vector by a matrix's rows (`turn_back.c`, 475 instructions, now 70)
+    and a point into a collider's space (`into_space.c`, 817, now 172). `BY_HAND` takes decompiled units as well.
+  - `func_00214BA0` gave two operations as a macro's argument, which is no literal template: each call was looked up and interpreted. They are literals now.
+  - Race state equal to the version before in 3,000 fields but for leftover registers in 18 of the menus'; six race pictures the same as the reference, pixel by pixel.
+- Tekken: Dark Resurrection for the Vita (github.com/Rinnegatamante/tekken5-vita, read, nothing copied) runs a PSP game at 60: recompiled MIPS with some ten hot functions by hand in NEON,
+  decoding on core 1, GL on core 2, sound on core 3 where a plugin opens it. That is what this port does. Two differences may be worth a try: its units are `-Os` but for the hot ones (the
+  instruction cache), and its matrix code leaves out the per-operand checks for infinities that `fin` in `vec.h` makes.
 - The scenery's walk on the VU thread's core (`walk_ahead.inc`): in a race the game's thread went through some 1,650 of its nodes a picture, 800 of them
   choices by distance, to draw some 290. A thread on that core now does the choosing and the tests against the view, by the same NEON code, and hands over what is
   in view; the game's thread draws that, and walks models, bones and other special nodes itself. It only reads the game's memory and is done before the walk ends.
