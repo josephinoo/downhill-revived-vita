@@ -19,7 +19,7 @@ __attribute__((constructor)) static void settings_first(void)
     static const char *const fixed[][2] = {
         {"DHD_ISO", DATA "/game.iso"}, {"DHD_DATA_DIR", DATA}, {"DHD_MEMCARD_DIR", DATA}, {"DHD_LAUNCHER", "0"},
         {"DHD_RENDER", "native"}, {"DHD_NATIVE_VU1", "on"}, {"DHD_SCALE", "1.5"}, {"DHD_WINDOW", "windowed"},
-        {"DHD_WINDOW_WIDTH", "960"}, {"DHD_WINDOW_HEIGHT", "544"}, {"DHD_WIDESCREEN", "960:544"}, {"DHD_ASPECT", "wide"}, {"DHD_FPS", "60"}, {"DHD_FPS_MAX", "60"},   /* as many as it can: the screen has 60 */
+        {"DHD_WINDOW_WIDTH", "960"}, {"DHD_WINDOW_HEIGHT", "544"}, {"DHD_WIDESCREEN", "960:544"}, {"DHD_ASPECT", "wide"}, {"DHD_FPS", "30"}, {"DHD_FPS_MAX", "30"},   /* even: the game's thread needs some 27 ms a picture (finding 299) */
         /* what a phone's Performance Mode leaves out, but the particles; the flare would also need the Z read back */
         {"DHD_SKIP_MOVIES", "1"}, {"DHD_SHADOWS", "0"}, {"DHD_LENS_FLARE", "0"}, {"DHD_DISCORD", "0"},
         {"DHD_PARTICLE_DENSITY", "70"},   /* a bit less dust and spray: VU1 programs run for them, not translated ones */

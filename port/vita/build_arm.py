@@ -240,9 +240,10 @@ def main():
     TABLE = "\n".join(table(prepared)) + "\n"
     source = pathlib.Path(__file__).with_name("arm_pass.cpp")
     key = hashlib.sha256(b"".join([" ".join(profile_flags()).encode(), PROFILE.read_bytes() if PROFILE.exists() else b"", pathlib.Path(__file__).read_bytes(), source.read_bytes(), *(source.with_name(n).read_bytes() for n in ("vec.h", "walk_ahead.h", *sorted(BY_HAND.values()))), os.environ.get("DHD_ARM_OLD", "").encode(), TABLE.encode(), float_shim().encode(), (WASM / "dhd_core.wasm").read_bytes(),
-                                   # all of the port's sources: what is there for PS2_VITA_ARM only leaves dhd_core.wasm as it was
+                                   # all of the port's sources and the game's as patched: what is there for PS2_VITA_ARM only leaves dhd_core.wasm as it was
                                    *(p.read_bytes() for p in sorted(p for p in pathlib.Path(wasm.PORT_OUT).rglob("*") if p.suffix in (".c", ".h", ".inc"))
-                                     + sorted((WASM / "recomp").glob("*.c")))])).hexdigest()
+                                     + sorted((WASM / "recomp").glob("*.c"))
+                                     + sorted(pathlib.Path(wasm.SRC_OUT).rglob("*.c*")))])).hexdigest()
     if (OUT / "key").exists() and (OUT / "key").read_text() == key:
         print("arm: up to date")
         return

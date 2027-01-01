@@ -7,19 +7,18 @@ It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived)
 a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
 hardware replaced by native code. It is not an emulator.
 
-**[Version 0.1.3](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
-early one. The scenery, riders, trees and particles are drawn straight on the GPU, the 30 fps limit is gone, and songs no longer
-stop the game. On a real PS Vita races run at about 34 fps (median; 22 of some 11,000 pictures over 50 ms; 31 December 2026,
-measured on test builds just before this version: its last changes to the game's own code are not timed on the console yet).
+**[Version 0.1.4](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
+early one. It goes back to an even 30 fps, which the game can hold, in place of a higher rate that rose and fell. On a real
+PS Vita, three minutes of racing ran at 29.7 to 30.0 fps in every half minute (1 January 2027).
 
 ## State
 
-| Area | State (December 2026) |
+| Area | State (January 2027) |
 |---|---|
 | Menus, rider and bike selection | Work with the console's buttons |
 | Races | Load and can be ridden; a whole race has not been tested |
 | Picture | Full width of the 960x544 screen; some colours and effects still differ from the original |
-| Speed on a PS Vita | Menus about 30 fps, less while they load; races about 34 fps (median), measured just before 0.1.3. Speed in Vita3K says nothing about the console's |
+| Speed on a PS Vita | Menus about 30 fps, less while they load; races an even 30 fps, with a short stop now and then (the longest seen 0.11 s). Speed in Vita3K says nothing about the console's |
 | Buttons | All of the PS2 pad's, see [Controls](#controls) |
 | Sound | Works |
 | Memory card saves | Not tested |
@@ -63,12 +62,13 @@ The shaders are in the package, so the port does not ask for `libshacccg.suprx`.
 Settings are optional lines in `ux0:data/downhill/vita.txt`:
 
 ```
-DHD_FPS=30
+DHD_FPS=60
+DHD_FPS_MAX=60
 DHD_SHADOWS=1
 DHD_PARTICLES=0
 ```
 
-`DHD_FPS=30` brings back the even 30 fps of 0.1.2, for who prefers it to a higher but less even rate.
+`DHD_FPS=60` with `DHD_FPS_MAX=60` takes the 30 fps limit away, as in 0.1.3: about 34 fps in races, less even.
 
 ## Building
 

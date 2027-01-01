@@ -801,6 +801,8 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - Release 0.1.3 (31 December 2026): the direct nodes, no 30 fps limit, songs and texture decoding off the game's way, the scenery walk on the other
   core, and the game thread's functions by hand. The console's figures (34 fps median) are those of the builds before the last of these;
   the release itself has only run in Vita3K.
+- Release 0.1.4 (1 January 2027): 30 pictures a second again. The console's figures are those of the build before it, the same but for the version: in six half minutes of
+  racing 29.7 to 30.0 fps, 99 % of the pictures on the screen for two refreshes, the slowest 107 ms, `game` 24.7 ms in the middle.
 
 - Direct nodes (31 December 2026, the owner's order: the engine draws without the PS2's format, piece by piece). An unlit node of the scenery goes
   from `scene_walk.c` (`mesh_direct`) into the queue as its mesh, matrix, colour and textures; `port/vita/draw_node.inc` draws it from the kept
@@ -868,6 +870,21 @@ Out of scope: the GXM renderer itself, online modes, frame-rate tuning, VPK rele
 - Tekken: Dark Resurrection for the Vita (github.com/Rinnegatamante/tekken5-vita, read, nothing copied) runs a PSP game at 60: recompiled MIPS with some ten hot functions by hand in NEON,
   decoding on core 1, GL on core 2, sound on core 3 where a plugin opens it. That is what this port does. Two differences may be worth a try: its units are `-Os` but for the hot ones (the
   instruction cache), and its matrix code leaves out the per-operand checks for infinities that `fin` in `vec.h` makes.
+- What 60 would take (1 January 2027, from the last console log, 102 race windows, build s7): `game` 26.8 ms of CPU a picture, `vu` 12.8, `gs` 12.8, `native` 10.8, sound 9.0. That is 73 ms,
+  18.3 on each of four cores if they were shared out evenly, against 16.7: moving work between cores cannot reach 60 alone. Rinnegatamante's GT3, GT4 and ICO ports promise
+  "up to 60" or 30, and only Tekken's source is there to read.
+- The guest's memory in bigger pages (`guest_memory_vita.c`): **no gain on the console**. The RAM and the module are 56 MiB; if the system maps them in 4 KiB pages, the Cortex-A9's TLB
+  reaches 0.5 MiB of them, and every thread would pay for it. No public source says what it does, so the log now does: `vita memory`, ns a read takes on another page and beside. The module
+  takes the contiguous memory (24 of 26 MiB; the GPU's pool gets plain memory instead), the RAM asks for 1 MiB alignment. `DHD_VITA_BIG_PAGES=0` is the old way.
+  The console says 116 ns on another page and 62 beside for the RAM, 124 and 62 for the module in contiguous memory: the same, so nothing was won. It stays only because 0.1.4 is what was raced with.
+  Race state equal to s8 in 3,000 fields and race picture 3,420 the same. Vita3K has no TLB to show a gain with.
+- 30 pictures a second again (1 January 2027, the owner's order, over that of 31 December): `DHD_FPS` and `DHD_FPS_MAX` are 30, each picture stays two refreshes (`screen_show`). In the s7 log
+  the game's thread takes 26.8 ms in the middle and over 31 in 5 of 102 race windows, of 33.3. `DHD_FPS=60` with `DHD_FPS_MAX=60` in `vita.txt` takes the limit away.
+- `func_002167C0` waits for its list's next object at a few loads (244 samples, 1.7 % of the game's thread): the next one is asked for (`patches.py`). Race state equal to s8 at 30 in 3,000
+  fields and picture 3,420 the same. Not timed by itself on the console. The first build left it out without a word: `build_arm.py`'s key did not have the game's patched sources, so a change
+  for `PS2_VITA_ARM` only was "up to date". It has them now.
+- A player's PCSX2 texture pack, made smaller and put on the console (1 January 2027): **rejected by the owner** for its look, and its code is not kept. The Vita stays with the disc's
+  own textures. For who tries again: `pack_scan` asks the card about each file, and with 6,181 in one folder the game had not started after two minutes; a list in a file took 88 ms.
 - The scenery's walk on the VU thread's core (`walk_ahead.inc`): in a race the game's thread went through some 1,650 of its nodes a picture, 800 of them
   choices by distance, to draw some 290. A thread on that core now does the choosing and the tests against the view, by the same NEON code, and hands over what is
   in view; the game's thread draws that, and walks models, bones and other special nodes itself. It only reads the game's memory and is done before the walk ends.

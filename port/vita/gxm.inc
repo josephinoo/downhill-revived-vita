@@ -214,6 +214,8 @@ static void *system_block(const char *name, unsigned type, uint32_t size, int us
 }
 static void memory_say(const char *when)
 {
+    extern char vita_page_costs[];
+    if (*vita_page_costs) { say("vita memory%s", vita_page_costs); *vita_page_costs = 0; }
     SceKernelFreeMemorySizeInfo m = {.size = sizeof m};
     sceKernelGetFreeMemorySize(&m);
     say("vita gxm: %s: free user %d KiB, CDRAM %d KiB, phycont %d KiB; pools %u %u %u KiB", when, m.size_user >> 10, m.size_cdram >> 10, m.size_phycont >> 10,

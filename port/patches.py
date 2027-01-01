@@ -254,6 +254,21 @@ PATCHES = {
         output[index] = func_00206E48__c35('''),
         ('re', (r'(\bfunc_\w+\()((?:struct )?(?:Handle|Arg)\w*)(\s+\w+)?(?=\s*[,\)])', 7),
                r'\1const \2 &\3')],
+    # The scene's objects lie apart in memory and the Vita waited for each: the next one is asked for, and the link after it.
+    'unsorted/00215B68.c': [
+        ('text', '''    for (it = ListBegin(&D_004D0318); end = ListEnd(&D_004D0318), IterNe(&it, &end); IterNext(&it)) {
+''', '''    for (it = ListBegin(&D_004D0318); end = ListEnd(&D_004D0318), IterNe(&it, &end); IterNext(&it)) {
+#ifdef PS2_VITA_ARM
+        {
+            const Node *next = it.node->next;
+            const char *object = (const char *)next->x0;
+            __builtin_prefetch(next->next);
+            __builtin_prefetch(object);
+            __builtin_prefetch(object + 64);
+            __builtin_prefetch(object + 96);
+        }
+#endif
+''')],
     # A trail's box goes over all its points each tick. On the Vita it stays in registers, not in vf30 and vf31 in memory;
     # its bits, turned for negative numbers (KEY, its own inverse), are in the order of the VU's vmini and vmax.
     'unsorted/00239178.c': [
