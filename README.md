@@ -7,9 +7,10 @@ It is built on [Downhill Revived](https://github.com/skuza-oss/downhill-revived)
 a matching decompilation: the game's own code, compiled for the Vita's ARM processor, with the PS2
 hardware replaced by native code. It is not an emulator.
 
-**[Version 0.1.4](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
-early one. It goes back to an even 30 fps, which the game can hold, in place of a higher rate that rose and fell. On a real
-PS Vita, three minutes of racing ran at 29.7 to 30.0 fps in every half minute (1 January 2027).
+**[Version 0.1.5](https://github.com/josephinoo/downhill-revived-vita/releases/latest) is the newest release**, still an
+early one. It keeps the even 30 fps of 0.1.4, saves in-game settings to `dhd.ini`, refreshes the
+PS Vita controls guide (`PSV_Layout.svg`) with cached pages, and enables sharp fonts and full
+particles by default.
 
 ## State
 
@@ -32,6 +33,14 @@ Shadows are off, to save time on the console.
 The buttons are the PS2 pad's. The Vita has four fewer, so L and R are L2 and R2 (the hop
 needs a real button) and the rear panel's quarters are the other four
 (its middle does nothing, nor does a finger that rests there, nor any of it in the menus):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="port/vita/guide/controls-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="port/vita/guide/controls-light.png">
+  <img alt="PS Vita controls: front buttons and rear touch panel" src="port/vita/guide/controls-dark.png">
+</picture>
+
+<sub>PS Vita drawing adapted from <a href="https://commons.wikimedia.org/wiki/File:PSV_Layout.svg">PSV Layout</a> by Tokyoship, Wikimedia Commons, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</sub>
 
 | PS Vita | PS2 pad | In a race |
 |---|---|---|
@@ -59,7 +68,9 @@ about 2.6 GB free and your own dump of the **USA disc (SCUS-97177)**.
 
 The shaders are in the package, so the port does not ask for `libshacccg.suprx`.
 
-Settings are optional lines in `ux0:data/downhill/vita.txt`:
+Changes in **OPTIONS > REVIVED SETTINGS** and **OPTIONS > AUDIO / OTHER** are saved to
+`ux0:data/downhill/dhd.ini`. Optional overrides go in `ux0:data/downhill/vita.txt` (they take
+precedence over `dhd.ini`):
 
 ```
 DHD_FPS=60
@@ -131,4 +142,6 @@ vitasdk, vitaShaRK (only to compile [its shaders](port/vita/shaders/README.md) o
 
 [GPL-3.0-or-later](LICENSE). The original game, its data, names and trademarks belong to their
 owners and are not covered by this licence. Code adapted from other projects keeps its own
-notice (see [Credits](docs/CREDITS.md)).
+notice (see [Credits](docs/CREDITS.md)). PS Vita drawing adapted from
+[PSV Layout](https://commons.wikimedia.org/wiki/File:PSV_Layout.svg) by Tokyoship, Wikimedia
+Commons, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).

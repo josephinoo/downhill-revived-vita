@@ -1,63 +1,176 @@
-"""Draws the pages of the Vita's How to Play screen (port/vita/guide.c) as 960 x 544 pictures: each page plain and
-with every step lit, and guide_pages.h: what part of a page each step lights, and for how long.
+"""Draws the pages of the Vita's How to Play screen (port/vita/gxm_render.c) as 960 x 544 pictures: each page plain and
+with every step lit, guide_pages.h (what part of a page each step lights, and for how long), and controls-dark.png /
+controls-light.png for README.md.
 
     python port/vita/guide/draw.py OUT          needs rsvg-convert, ImageMagick and the Geist font (OFL)
     python port/vita/guide/draw.py port/vita/guide/pages       what the package holds
 
-All of the art is drawn here; the console's from its measures (182 x 83.5 mm)."""
+PS Vita drawing adapted from PSV Layout by Tokyoship, Wikimedia Commons, CC BY 3.0 (port/vita/guide/psv_layout.svg).
+Changes: colors, callout lines, rear touchpad view, step highlights and labels added."""
+import copy
+import html
+import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 BACK, CARD, CARD_LIT, LINE, TEXT, DIM, ACCENT = '#12161d', '#1b212b', '#233146', '#3a4453', '#f2f5f8', '#8f9bab', '#ffb000'
-ON_ACCENT = '#1a1300'
+ON_ACCENT, WIRE, WIRE_DIM, LEADER, SHELL = '#1a1300', '#edf2f7', '#7b8899', '#98a6b8', '#171d26'
+
+# Element IDs in psv_layout.svg (1100 x 500) belonging to each highlightable control.
+PSV_CONTROL = {
+    'L': ('path6365-5',),
+    'R': ('path6365',),
+    'up': ('path6104', 'path7070-3'),
+    'down': ('path6104-13', 'path7070-4'),
+    'left': ('path6104-5', 'path7070'),
+    'right': ('path6104-23', 'path7070-2'),
+    'left stick': ('path6244', 'path6248'),
+    'right stick': ('path6244-6', 'path6248-3'),
+    'triangle': ('path6204-60', 'path7104'),
+    'circle': ('path6204-6', 'path7110'),
+    'cross': ('path6204-3', 'path7112', 'path7114'),
+    'square': ('path6204', 'rect7108'),
+    'START': ('path6274-9-6', 'path3478', 'path4248', 'path4252', 'path4254', 'path4256', 'path4248-4'),
+    'SELECT': ('path6274-9', 'path3478-1', 'path4248-4-3', 'path4250-1-8', 'path4250-1-4', 'path4250-1-4-4', 'path4250-1-4-3-2', 'path4250-1-4-38', 'path5474'),
+}
+# Outer shell paths reused for the rear touchpad view so front and back share identical proportions.
+PSV_REAR_SHELL = {'path6365-5', 'path6365', 'path6320-1', 'path3779-4-7-1', 'path6320-1-6'}
+PSV_FILLED_ON_LIT = {
+    'path6104', 'path6104-13', 'path6104-5', 'path6104-23',
+    'path6204-60', 'path6204-6', 'path6204-3', 'path6204',
+    'path6244', 'path6244-6', 'path6274-9', 'path6274-9-6',
+}
+PSV_INNER_ON_LIT = {
+    'path7070-3', 'path7070-4', 'path7070', 'path7070-2',
+    'path7104', 'path7110', 'path7112', 'path7114', 'rect7108',
+    'path6248', 'path6248-3',
+    'path3478', 'path4248', 'path4252', 'path4254', 'path4256', 'path4248-4',
+    'path3478-1', 'path4248-4-3', 'path4250-1-8', 'path4250-1-4', 'path4250-1-4-4', 'path4250-1-4-3-2', 'path4250-1-4-38', 'path5474',
+}
+PSV_PATH_TO_CONTROL = {eid: name for name, ids in PSV_CONTROL.items() for eid in ids}
+PSV_NS = '{http://www.w3.org/2000/svg}'
+PSV_SOURCE = None
 
 
-def text(x, y, s, size=18, fill=TEXT, weight=500, anchor='start'):
-    return f'<text x="{x}" y="{y}" font-family="Geist" font-size="{size}" font-weight="{weight}" fill="{fill}" text-anchor="{anchor}">{s}</text>'
+def load_psv():
+    global PSV_SOURCE
+    if PSV_SOURCE is None:
+        root = ET.parse(Path(__file__).parent / 'psv_layout.svg').getroot()
+        PSV_SOURCE = [el for el in root if el.tag in (f'{PSV_NS}path', f'{PSV_NS}rect', f'{PSV_NS}g')]
+    return PSV_SOURCE
 
 
-SHAPE = {'triangle': '<path d="M0-5.6 5.4 3.8H-5.4Z"/>', 'circle': '<circle r="4.9"/>', 'square': '<rect x="-4.5" y="-4.5" width="9" height="9"/>',
-         'cross': '<path d="M-4.4-4.4 4.4 4.4M4.4-4.4-4.4 4.4"/>'}
+def recolor_style(style, stroke, fill_val, width=None):
+    parts = {}
+    for item in style.split(';'):
+        if ':' in item:
+            k, v = item.split(':', 1)
+            parts[k.strip()] = v.strip()
+    parts.pop('filter', None)
+    if parts.get('stroke', 'none') != 'none':
+        parts['stroke'] = stroke
+    if parts.get('fill', 'none') != 'none':
+        parts['fill'] = fill_val
+    if width is not None:
+        parts['stroke-width'] = str(width)
+    return ';'.join(f'{k}:{v}' for k, v in parts.items())
 
 
-def face(name, x, y, r, lit):
-    return (f'<circle cx="{x}" cy="{y}" r="{r}" fill="{ACCENT if lit else "url(#key)"}" stroke="#05070a" stroke-width=".5"/>'
-            f'<g transform="translate({x} {y}) scale({r / 9.5})" fill="none" stroke="{ON_ACCENT if lit else "#dfe6ee"}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">{SHAPE[name]}</g>')
+def render_psv_elements(on=(), back=False, wire=WIRE, wire_dim=WIRE_DIM, body_fill=SHELL):
+    """Recolor psv_layout.svg elements into clean inline SVG markup inside the 1100 x 500 view."""
+    lit_names = set(on)
+    if 'dpad' in lit_names:
+        lit_names |= {'up', 'down', 'left', 'right'}
+    out = []
+    # Lit shoulder fills sit behind the body stroke so L/R glow cleanly like solid triggers.
+    if not back:
+        for name, d in (
+            ('L', 'M240.18,24.88 C183.70,24.88 144.85,42.47 118.02,69.30 C149.73,68.96 176.39,65.40 187.00,62.39 C215.99,52.76 219.95,28.31 236.59,24.80 Z'),
+            ('R', 'M863.56,25.12 C920.04,25.12 956.06,43.63 982.89,70.46 C951.19,70.12 924.58,66.55 913.88,63.44 C884.90,53.82 880.94,29.36 864.29,25.85 Z'),
+        ):
+            if name in lit_names:
+                out.append(f'<path d="{d}" fill="{ACCENT}" stroke="{ACCENT}" stroke-width="3.5" stroke-linejoin="round"/>')
+    for src in load_psv():
+        eid = src.get('id', '')
+        if back and eid not in PSV_REAR_SHELL:
+            continue
+        el = copy.deepcopy(src)
+        ctrl = PSV_PATH_TO_CONTROL.get(eid)
+        is_lit = (not back) and (ctrl in lit_names)
+        for node in el.iter():
+            # Strip inkscape/sodipodi namespace attributes and strip ns prefix from tags.
+            node.tag = node.tag.split('}', 1)[-1]
+            for attr in list(node.attrib):
+                if attr.startswith('{'):
+                    del node.attrib[attr]
+            nid = node.get('id', '')
+            st = node.get('style', '')
+            if not st:
+                continue
+            if nid == 'path3779-4-7-1':
+                node.set('style', f'fill:{body_fill};stroke:{wire};stroke-width:3.4;stroke-linejoin:round')
+            elif nid in ('path6320-1', 'path6320-1-6', 'path4406', 'path4408'):
+                node.set('style', recolor_style(st, wire_dim, 'none', 2.4))
+            elif nid in ('path6365-5', 'path6365'):
+                c = ACCENT if is_lit else (wire_dim if back else wire)
+                node.set('style', recolor_style(st, c, 'none', 4.0 if is_lit else 3.2))
+            elif nid == 'path7112':
+                node.set('style', f'fill:none;stroke:{ON_ACCENT if is_lit else wire};stroke-width:3.2;stroke-linecap:round')
+            elif nid == 'path7114':
+                node.set('style', f'fill:none;stroke:{ON_ACCENT if is_lit else wire};stroke-width:3.2;stroke-linecap:round')
+            elif is_lit and nid in PSV_FILLED_ON_LIT:
+                node.set('style', f'fill:{ACCENT};stroke:{ACCENT};stroke-width:3.2;stroke-linejoin:round')
+            elif is_lit and nid in PSV_INNER_ON_LIT:
+                w = 1.6 if nid in PSV_CONTROL['START'] + PSV_CONTROL['SELECT'] else 3.0
+                node.set('style', recolor_style(st, ON_ACCENT, ON_ACCENT, w))
+            else:
+                # Preserve original stroke widths on scaled child groups (bezels, sticks, speakers).
+                s_col = wire_dim if nid == 'path7142' else wire
+                node.set('style', recolor_style(st, s_col, wire))
+        out.append(ET.tostring(el, encoding='unicode'))
+    return ''.join(out)
 
 
-BODY = 'M36 0H146C150 0 151 3.4 155 4.4C171 8 182 23 182 42C182 62 169 78.5 151 82.2C148 83 147 83.5 144 83.5H38C35 83.5 34 83 31 82.2C13 78.5 0 62 0 42C0 23 11 8 27 4.4C31 3.4 32 0 36 0Z'
+def text(x, y, s, size=18, fill=TEXT, weight=500, anchor='start', extra=''):
+    return f'<text x="{x}" y="{y}" font-family="Geist" font-size="{size}" font-weight="{weight}" fill="{fill}" text-anchor="{anchor}"{extra}>{html.escape(str(s))}</text>'
 
 
-def vita(x, y, width, on=(), back=False):
-    """The console `width` wide; on: names of what is pressed."""
-    o = [f'<g transform="translate({x} {y}) scale({width / 182})">']
-    for name, mirror in (('L', ''), ('R', 'translate(182 0) scale(-1 1)')):
-        lit = name in on
-        o.append(f'<path transform="{mirror}" d="M6 17C10 8 19 1 30-2.2C33-3 35-2.4 36 0L30 8Z" fill="{ACCENT if lit else "#4a5362"}" stroke="#05070a" stroke-width=".5"/>')
-    o.append(f'<path d="{BODY}" fill="url(#rim)"/><path d="{BODY}" transform="translate(1.6 1.5) scale(.9824 .964)" fill="url(#shell)"/>')
-    if back:
-        o.append('<rect x="38" y="8" width="106" height="57" rx="5" fill="#0b0e13" stroke="#39424f" stroke-width=".6"/>')
-        for name, cx, cy in (('L1', 41, 11), ('R1', 101, 11), ('L3', 41, 41), ('R3', 101, 41)):
-            lit = name in on
-            o.append(f'<rect x="{cx}" y="{cy}" width="40" height="21" rx="3.5" fill="{ACCENT if lit else "#2a323e"}"/>'
-                     + text(cx + 20, cy + 14, name, 10, ON_ACCENT if lit else '#c3ccd8', 700, 'middle'))
-        o.append('<ellipse cx="20" cy="38" rx="9" ry="17" fill="#0f1319"/><ellipse cx="162" cy="38" rx="9" ry="17" fill="#0f1319"/>')
+SHAPE = {'triangle': '<path d="M0-5.4 5.2 3.7H-5.2Z"/>', 'circle': '<circle r="4.8"/>', 'square': '<rect x="-4.4" y="-4.4" width="8.8" height="8.8"/>',
+         'cross': '<path d="M-4.3-4.3 4.3 4.3M4.3-4.3-4.3 4.3"/>'}
+
+
+def face(name, x, y, r, lit, stroke=1.0):
+    return (f'<circle cx="{x}" cy="{y}" r="{r}" fill="{ACCENT if lit else SHELL}" stroke="{ACCENT if lit else WIRE}" stroke-width="{stroke}"/>'
+            f'<g transform="translate({x} {y}) scale({r / 9.4})" fill="none" stroke="{ON_ACCENT if lit else WIRE}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">{SHAPE[name]}</g>')
+
+
+def vita(x, y, width, on=(), back=False, theme='game'):
+    """The PS Vita `width` wide, adapted from PSV_Layout.svg (1100 x 500)."""
+    if theme == 'light':
+        wire, wire_dim, body_fill, pad_fill, zone_fill = '#1b222c', '#647285', 'none', '#f3f5f8', '#e6ebf1'
+        zone_text = '#1b222c'
+    elif theme == 'dark':
+        wire, wire_dim, body_fill, pad_fill, zone_fill = '#f2f5f8', '#98a6b8', 'none', 'rgba(18,22,29,0.28)', 'rgba(242,245,248,0.10)'
+        zone_text = '#f2f5f8'
     else:
-        o.append('<rect x="35" y="8.5" width="112" height="65" rx="1.6" fill="#06080b"/><rect x="36" y="9.5" width="110" height="63" fill="url(#glass)"/>')
-        o.append('<circle cx="19" cy="24" r="13.4" fill="#0d1016"/><circle cx="163" cy="24" r="13.4" fill="#0d1016"/>')
-        for name, turn in (('up', 0), ('right', 90), ('down', 180), ('left', 270)):
-            lit = name in on or 'dpad' in on
-            o.append(f'<path transform="translate(19 24) rotate({turn})" d="M-3.3-10.6Q-3.3-11.6-2.3-11.6H2.3Q3.3-11.6 3.3-10.6V-5.2L0-1.9L-3.3-5.2Z" fill="{ACCENT if lit else "url(#key)"}" stroke="#05070a" stroke-width=".4"/>')
-        for name, fx, fy in (('triangle', 163, 15.6), ('circle', 171.4, 24), ('cross', 163, 32.4), ('square', 154.6, 24)):
-            o.append(face(name, fx, fy, 4.3, name in on))
-        for name, sx in (('left stick', 21), ('right stick', 161)):
+        wire, wire_dim, body_fill, pad_fill, zone_fill = WIRE, WIRE_DIM, SHELL, '#0d1118', '#1d2532'
+        zone_text = WIRE
+    o = [f'<g transform="translate({x:.2f} {y:.2f}) scale({width / 1100:.6f})">']
+    o.append(render_psv_elements(on, back, wire, wire_dim, body_fill))
+    if back:
+        # Rear grip ovals + central rear touchpad with the four active quarters (L1, R1, L3, R3).
+        for gx in (152, 948):
+            o.append(f'<ellipse cx="{gx}" cy="248" rx="52" ry="104" fill="none" stroke="{wire}" stroke-width="3.2"/>'
+                     f'<ellipse cx="{gx}" cy="248" rx="40" ry="90" fill="none" stroke="{wire_dim}" stroke-width="1.8"/>')
+        o.append(f'<rect x="252" y="68" width="596" height="356" rx="28" fill="{pad_fill}" stroke="{wire}" stroke-width="3.4"/>')
+        o.append(f'<rect x="264" y="80" width="572" height="332" rx="20" fill="none" stroke="{wire_dim}" stroke-width="1.6"/>')
+        for name, cx, cy in (('L1', 280, 96), ('R1', 596, 96), ('L3', 280, 264), ('R3', 596, 264)):
             lit = name in on
-            o.append(f'<circle cx="{sx}" cy="48" r="8.4" fill="#07090d" stroke="#39424f" stroke-width=".6"/><circle cx="{sx}" cy="47.6" r="6.2" fill="{ACCENT if lit else "url(#key)"}"/>'
-                     f'<circle cx="{sx}" cy="47.6" r="4.2" fill="{"#e09a00" if lit else "#2b323d"}"/>')
-        for name, sx in (('SELECT', 155), ('START', 166)):
-            o.append(f'<rect x="{sx}" y="62" width="7.4" height="3.6" rx="1.8" fill="{ACCENT if name in on else "#4a5362"}"/>')
-        o.append('<circle cx="23" cy="64" r="2.8" fill="#2b323d"/>')
+            o.append(f'<rect x="{cx}" y="{cy}" width="224" height="132" rx="18" fill="{ACCENT if lit else zone_fill}" '
+                     f'stroke="{ACCENT if lit else wire}" stroke-width="3.0"/>'
+                     + text(cx + 112, cy + 84, name, 54, ON_ACCENT if lit else zone_text, 700, 'middle'))
     return ''.join(o) + '</g>'
 
 
@@ -89,7 +202,6 @@ def rider(x, y, scale, pose, turn=0, lit=True):
             f'<circle cx="{head[0]}" cy="{-head[1]}" r="7.6" fill="{man}"/><path d="M{head[0] + 3} {-head[1] - 5}L{head[0] + 12} {-head[1] - 4}" stroke="{man}" stroke-width="3"/></g>')
 
 
-# ---- the pages: (key, title, lead, items); a diagram's items are callouts, a move's are steps ----
 MOVES = [
     ('Bunny hop', 'Hold R to charge, let go to jump.', [
         ('Ride', 'Pick up speed', 'ride', 0, 0, ('cross',), 0, 60),
@@ -120,85 +232,121 @@ MOVES = [
         ('Triangle', 'Brake', 'brake', 0, -5, ('triangle',), 0, 80)]),
 ]
 NAMES = ['Buttons', 'Rear panel'] + [m[0] for m in MOVES]
-DEFS = ('<defs><linearGradient id="rim" x2="0" y2="1"><stop stop-color="#8a95a5"/><stop offset=".5" stop-color="#4b5564"/><stop offset="1" stop-color="#6d7888"/></linearGradient>'
-        '<linearGradient id="shell" x2="0" y2="1"><stop stop-color="#262d38"/><stop offset="1" stop-color="#151a22"/></linearGradient>'
-        '<linearGradient id="glass" x2="1" y2="1"><stop stop-color="#1c2735"/><stop offset=".45" stop-color="#0c1118"/><stop offset="1" stop-color="#0a0e14"/></linearGradient>'
-        '<linearGradient id="key" x2="0" y2="1"><stop stop-color="#59636f"/><stop offset="1" stop-color="#39424e"/></linearGradient></defs>')
 
 
 def frame(page):
-    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="960" height="544">{DEFS}<rect width="960" height="544" fill="{BACK}"/>']
-    o.append(text(40, 50, 'CONTROLS', 14, DIM, 600) + text(40, 82, NAMES[page], 30, TEXT, 700))
-    for i in range(len(NAMES)):   # where this page is among them
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="960" height="544"><rect width="960" height="544" fill="{BACK}"/>']
+    o.append(text(40, 50, 'CONTROLS', 14, DIM, 600, extra=' letter-spacing="1.2"') + text(40, 82, NAMES[page], 30, TEXT, 700))
+    for i in range(len(NAMES)):
         w = 26 if i == page else 8
-        x = 920 - (len(NAMES) - 1 - i) * 16 - 8 - (18 if i <= page else 0) + (18 if i == page else 0) * 0
+        x = 920 - (len(NAMES) - 1 - i) * 16 - 8 - (18 if i <= page else 0)
         o.append(f'<rect x="{x}" y="60" width="{w}" height="8" rx="4" fill="{ACCENT if i == page else LINE}"/>')
     o.append(f'<path d="M40 500H920" stroke="{LINE}"/>')
     o.append(f'<path d="M50 516 42 522 50 528ZM62 516 70 522 62 528Z" fill="{TEXT}"/>' + text(82, 528, 'Next page', 16, DIM))
-    o.append(face('triangle', 860, 522, 10, False) + text(920, 528, 'Back', 16, DIM, 500, 'end'))
+    o.append(face('triangle', 860, 522, 10, False, 1.3) + text(920, 528, 'Back', 16, DIM, 500, 'end'))
     return o
 
 
-def callout(x, y, w, title, sub, line, lit, icon=''):
-    o = f'<rect x="{x}" y="{y}" width="{w}" height="58" rx="8" fill="{CARD_LIT if lit else CARD}" stroke="{ACCENT if lit else LINE}" stroke-width="{2 if lit else 1}"/>'
-    o += text(x + 14, y + 25, title, 17, ACCENT if lit else TEXT, 700) + text(x + 14, y + 45, sub, 13.5, TEXT if lit else DIM)
-    pts, tone = ' '.join(f'{a},{b}' for a, b in line), ACCENT if lit else '#6b7686'
-    return o + f'<polyline points="{pts}" fill="none" stroke="{tone}" stroke-width="{2.5 if lit else 1.5}"/><circle cx="{line[-1][0]}" cy="{line[-1][1]}" r="{4 if lit else 3}" fill="{tone}"/>'
+# Place PSV_Layout.svg (1100 x 500, body 51..1050 x 24..476) centered on 960 x 544.
+VX, VY, VW = 212, 148, 536
+def at(sx, sy): return VX + sx * VW / 1100, VY + sy * VW / 1100
 
 
-VX, VY, VW = 250, 150, 460
-def at(mx, my): return VX + mx * VW / 182, VY + my * VW / 182
+def palette(theme):
+    if theme == 'light':
+        return dict(text='#141a22', dim='#576475', leader='#637286', casing='none', divider='#d0d7de')
+    if theme == 'dark':
+        return dict(text='#f2f5f8', dim='#b3bfce', leader='#a8b5c6', casing='none', divider='#303846')
+    return dict(text=TEXT, dim=DIM, leader=LEADER, casing=BACK, divider=LINE)
 
 
-FRONT = [   # what is lit, card, words, line's ends on the console
-    ('L', (40, 112), 'L', 'Tricks', (10, 9)),
-    ('dpad', (40, 192), 'D-pad', 'Steer and lean', (7.4, 24)),
-    ('left stick', (40, 272), 'Left stick', 'Steer and lean', (12.6, 48)),
-    ('R', (740, 112), 'R', 'Bunny hop: hold, let go', (172, 9)),
-    ('right stick', (740, 354), 'Right stick', 'Pedal, brake, combat', (169.4, 48)),
-    ('SELECT', (364, 416), 'SELECT', 'Camera. 2x: bail out', (158.7, 66)),
-    ('START', (556, 416), 'START', 'Pause', (169.7, 66)),
-]
-KEYS = [('triangle', 'Brake, superstyle'), ('circle', 'Combat right'), ('square', 'Combat left'), ('cross', 'Pedal, 2x: sprint')]
-
-
-def buttons(lit):
-    o = [vita(VX, VY, VW, ('L', 'R', 'dpad', 'left stick', 'right stick', 'SELECT', 'START', 'triangle', 'circle', 'square', 'cross') if lit else ())]
-    for name, (x, y), title, sub, (mx, my) in FRONT:
-        ex, ey = at(mx, my)
-        w = 180
-        if y > 400:
-            line = [(ex, y), (ex, ey)] if name == 'START' else [(x + 150, y), (x + 150, y - 22), (ex, y - 22), (ex, ey)]
-        elif name == 'right stick': line = [(x, y + 29), (x - 12, y + 29), (x - 12, ey), (ex, ey)]
-        elif x < 300: line = [(x + w, y + 29), (ex - 14 if ey != y + 29 else ex, y + 29), (ex, ey)]
-        else: line = [(x, y + 29), (ex + 14, y + 29), (ex, ey)]
-        LINES[name] = line
-        o.append(callout(x, y, w, title, sub, line, lit))
-    x, y = 740, 192
-    ex, ey = at(176.5, 24)
-    o.append(f'<rect x="{x}" y="{y}" width="180" height="140" rx="8" fill="{CARD}" stroke="{LINE}"/><polyline points="{x},{ey} {ex},{ey}" stroke="#6b7686" stroke-width="1.5"/>')
-    for i, (name, words) in enumerate(KEYS):
-        o.append(face(name, x + 22, y + 22 + i * 32, 10, lit) + text(x + 40, y + 27 + i * 32, words, 13.5 if i == 3 else 15, ACCENT if lit else TEXT, 600))
+def leader(side, y, tag, title, sub, pts, lit, line_tag=False, theme='game'):
+    """Minimal callout without boxes: crisp leader line, button tag, bold label."""
+    pal = palette(theme)
+    stroke = ACCENT if lit else pal['leader']
+    p = ' '.join(f'{a:.1f},{b:.1f}' for a, b in pts)
+    o = ''
+    if pal['casing'] != 'none':
+        o += f'<polyline points="{p}" fill="none" stroke="{pal["casing"]}" stroke-width="5.5" stroke-linejoin="round" stroke-linecap="round"/>'
+    o += (f'<polyline points="{p}" fill="none" stroke="{stroke}" stroke-width="{2.6 if lit else 1.8}" stroke-linejoin="round" stroke-linecap="round"/>'
+          f'<circle cx="{pts[-1][0]:.1f}" cy="{pts[-1][1]:.1f}" r="{3.6 if lit else 2.6}" fill="{stroke}"/>')
+    tx, anchor = (208, 'end') if side == 'left' else (750, 'start')
+    t_col = ACCENT if lit else pal['text']
+    d_col = (TEXT if lit else pal['dim']) if theme == 'game' else pal['dim']
+    tag_col = ACCENT if lit else pal['dim']
+    if tag and line_tag:
+        o += text(218 if side == 'left' else 740, y - 7, tag, 11.5, tag_col, 700,
+                  'start' if side == 'left' else 'end', ' letter-spacing="0.8"')
+    if tag and not line_tag:
+        o += text(tx, y - 7, tag, 11.5, tag_col, 700, anchor, ' letter-spacing="0.8"')
+        o += text(tx, y + 12, title, 18, t_col, 700, anchor)
+        if sub:
+            o += text(tx, y + 29, sub, 13, d_col, 500, anchor)
+    else:
+        o += text(tx, y + (2 if sub else 6), title, 18, t_col, 700, anchor)
+        if sub:
+            o += text(tx, y + 19, sub, 13, d_col, 500, anchor)
     return o
 
 
-REAR = [
-    ('L1', (40, 170), 'L1 upper left', 'Tricks', (41, 21)),
-    ('L3', (40, 256), 'L3 lower left', 'Powerslide', (41, 51)),
-    ('R1', (740, 170), 'R1 upper right', 'Tricks', (141, 21)),
-    ('R3', (740, 256), 'R3 lower right', 'Sprint', (141, 51)),
-]
+def front_specs():
+    """Front callouts routed to psv_layout.svg coordinates. Non-crossing so lit rects stay isolated."""
+    lx, rx = 216, 742
+    ex_l, ey_l = at(178, 37)
+    ex_dp, ey_dp = at(95, 174.5)
+    ex_ls, ey_ls = at(141, 296.4)
+    ex_r, ey_r = at(922, 37)
+    ex_tr, ey_tr = at(972, 122)
+    ex_ci, ey_ci = at(1023, 176.4)
+    ex_cr, ey_cr = at(978, 218.8)
+    ex_sq, ey_sq = at(912.3, 197)
+    ex_rs, ey_rs = at(966, 297.8)
+    ex_st, ey_st = at(968.9, 398)
+    ex_se, ey_se = at(914.7, 398)
+    return [
+        ('L', 'left', 130, 'L', True, 'Tricks', '', [(lx, 130), (272, 130), (ex_l, ey_l)]),
+        ('dpad', 'left', ey_dp, 'D-PAD', False, 'Steer & lean', '', [(lx, ey_dp), (ex_dp, ey_dp)]),
+        ('left stick', 'left', ey_ls, 'LEFT STICK', False, 'Steer & lean', '', [(lx, ey_ls), (ex_ls, ey_ls)]),
+        ('R', 'right', 130, 'R', True, 'Bunny hop', 'Hold, release', [(rx, 130), (688, 130), (ex_r, ey_r)]),
+        ('triangle', 'right', 194, '', False, 'Brake & tweak', '', [(rx, 194), (700, 194), (ex_tr, ey_tr)]),
+        ('circle', 'right', 228, '', False, 'Combat right', '', [(rx, 228), (718, 228), (ex_ci, ey_ci)]),
+        ('cross', 'right', 260, '', False, 'Pedal', '2x sprint', [(rx, 260), (696, 260), (ex_cr, ey_cr)]),
+        ('square', 'right', 300, '', False, 'Combat left', '', [(rx, 300), (734, 300), (722, 270), (ex_sq, 270), (ex_sq, ey_sq)]),
+        ('right stick', 'right', 344, 'RIGHT STICK', False, 'Pedal, brake', 'Combat left / right', [(rx, 344), (710, 344), (710, ey_rs), (ex_rs, ey_rs)]),
+        ('START', 'right', 402, 'START', True, 'Pause', '', [(rx, 402), (ex_st, 402), (ex_st, ey_st)]),
+        ('SELECT', 'right', 442, 'SELECT', True, 'Camera', '2x bail out', [(rx, 442), (ex_se, 442), (ex_se, ey_se)]),
+    ]
 
 
-def rear(lit):
-    o = [vita(VX, VY, VW, ('L1', 'L3', 'R1', 'R3') if lit else (), True)]
-    for name, (x, y), title, sub, (mx, my) in REAR:
-        ex, ey = at(mx, my)
-        line = [(x + 180 if x < 300 else x, y + 29), (ex + (-30 if x < 300 else 30), y + 29), (ex, ey)]
-        LINES[name] = line
-        o.append(callout(x, y, 180, title, sub, line, lit))
-    o.append(text(480, 412, 'Left is your left hand, as you hold the console.', 16, TEXT, 500, 'middle'))
-    o.append(text(480, 438, 'The dark strips between them do nothing: rest your fingers there.', 16, DIM, 500, 'middle'))
+def rear_specs():
+    lx, rx = 216, 742
+    ex_l1, ey_l1 = at(280, 162)
+    ex_l3, ey_l3 = at(280, 330)
+    ex_r1, ey_r1 = at(820, 162)
+    ex_r3, ey_r3 = at(820, 330)
+    return [
+        ('L1', 'left', ey_l1, 'L1 · UPPER LEFT', False, 'Tricks', '', [(lx, ey_l1), (ex_l1, ey_l1)]),
+        ('L3', 'left', ey_l3, 'L3 · LOWER LEFT', False, 'Powerslide', '', [(lx, ey_l3), (ex_l3, ey_l3)]),
+        ('R1', 'right', ey_r1, 'R1 · UPPER RIGHT', False, 'Tricks', '', [(rx, ey_r1), (ex_r1, ey_r1)]),
+        ('R3', 'right', ey_r3, 'R3 · LOWER RIGHT', False, 'Sprint', '', [(rx, ey_r3), (ex_r3, ey_r3)]),
+    ]
+
+
+def buttons(lit, theme='game'):
+    all_on = ('L', 'R', 'dpad', 'left stick', 'right stick', 'SELECT', 'START', 'triangle', 'circle', 'square', 'cross')
+    o = [vita(VX, VY, VW, all_on if lit else (), False, theme)]
+    for name, side, y, tag, line_tag, title, sub, pts in front_specs():
+        o.append(leader(side, y, tag, title, sub, pts, lit, line_tag, theme))
+    return o
+
+
+def rear(lit, theme='game'):
+    pal = palette(theme)
+    o = [vita(VX, VY, VW, ('L1', 'L3', 'R1', 'R3') if lit else (), True, theme)]
+    for name, side, y, tag, line_tag, title, sub, pts in rear_specs():
+        o.append(leader(side, y, tag, title, sub, pts, lit, line_tag, theme))
+    o.append(text(480, 424, 'Left is your left hand, as you hold the console.', 16, pal['text'], 500, 'middle'))
+    o.append(text(480, 450, 'The center strips between them do nothing: rest your fingers there.', 16, pal['dim'], 500, 'middle'))
     return o
 
 
@@ -217,17 +365,44 @@ def move(n, lit):
         if lift: o.append(f'<ellipse cx="{cx}" cy="{y + 150}" rx="{34}" ry="3.5" fill="#000" opacity=".35"/>')
         o.append(rider(cx, y + 149 - lift, 1.32, pose, turn, lit))
         o.append(f'<circle cx="{x + 22}" cy="{y + 22}" r="13" fill="{ACCENT if lit else LINE}"/>' + text(x + 22, y + 27.5, i + 1, 15, ON_ACCENT if lit else TEXT, 700, 'middle'))
-        o.append(vita(cx - 84, y + 184, 168, on if lit else (), bool(back)))
+        o.append(vita(cx - 94, y + 178, 188, on if lit else (), bool(back)))
         o.append(text(cx, y + 298, title, 18, ACCENT if lit else TEXT, 700, 'middle') + text(cx, y + 322, sub, 13.5, TEXT if lit else DIM, 500, 'middle'))
         o.append(f'<rect x="{x + 1}" y="{y + 1}" width="{w - 2}" height="{h - 2}" rx="9" fill="none" stroke="{ACCENT if lit else LINE}" stroke-width="{2 if lit else 1}"/>')
     return o
 
 
-LINES = {}
-PRESSED = {   # where a control is on the console, mm: x, y, w, h
-    'L': (4, -4, 34, 16), 'R': (144, -4, 34, 16), 'dpad': (6.5, 20, 25, 8), 'dpad 2': (15, 12, 8, 24.4), 'left stick': (12, 39, 18, 18), 'right stick': (152, 39, 18, 18),
-    'SELECT': (154, 61, 9.4, 6), 'START': (165, 61, 9.4, 6), 'triangle': (158.4, 11, 9.2, 9), 'circle': (167.6, 19.4, 8.6, 9.2),
-    'cross': (158.4, 28, 9.2, 9), 'square': (149.8, 19.4, 8.6, 9.2), 'L1': (40, 10, 42, 23), 'R1': (100, 10, 42, 23), 'L3': (40, 40, 42, 23), 'R3': (100, 40, 42, 23)}
+# Bounds of each control inside psv_layout.svg (1100 x 500) for step highlighting.
+PRESSED = {
+    'L': [(114, 20, 130, 53)],
+    'R': [(858, 20, 130, 53)],
+    'dpad': [(90, 116, 118, 117)],
+    'left stick': [(137, 258, 78, 78)],
+    'right stick': [(892, 259, 78, 78)],
+    'SELECT': [(890, 372, 49, 28)],
+    'START': [(944, 372, 49, 28)],
+    'triangle': [(935, 111, 46, 46)],
+    'circle': [(980, 153, 46, 46)],
+    'cross': [(935, 195, 46, 46)],
+    'square': [(889, 153, 46, 46)],
+    'L1': [(274, 90, 236, 144)],
+    'R1': [(590, 90, 236, 144)],
+    'L3': [(274, 258, 236, 144)],
+    'R3': [(590, 258, 236, 144)],
+}
+
+
+def console(name):
+    return [(*at(x, y), w * VW / 1100, h * VW / 1100) for x, y, w, h in PRESSED[name]]
+
+
+def label_box(side, y, tag, line_tag, sub):
+    top = y - (21 if tag else 15)
+    bot = y + (35 if (tag and not line_tag and sub) else 25 if sub else 18 if (tag and not line_tag) else 14)
+    if side == 'left':
+        x0, x1 = 40, (240 if line_tag else 214)
+    else:
+        x0, x1 = (686 if line_tag else 744), 936
+    return (x0, top, x1 - x0, bot - top)
 
 
 def steps(page):
@@ -237,45 +412,74 @@ def steps(page):
         w = (880 - 16 * (len(items) - 1)) / len(items)
         return [(s[-1], [(38 + i * (w + 16), 130, w + 4, 354)]) for i, s in enumerate(items)]
     out = []
-    for name, (x, y), *_ in FRONT if page == 0 else REAR:
-        line, areas = LINES[name], [(x - 2, y - 2, 184, 62)]
-        for (a, b), (c, d) in zip(line, line[1:]):
-            areas.append((min(a, c) - 5, min(b, d) - 5, abs(a - c) + 10, abs(b - d) + 10))
-        out.append((100, areas + [console(n) for n in (name, name + ' 2') if n in PRESSED]))
-    if page == 0:
-        out[4:4] = [(100, [(746, 198 + i * 32, 170, 32), console(name)]) for i, (name, _) in enumerate(KEYS)]
+    for name, side, y, tag, line_tag, _, sub, pts in front_specs() if page == 0 else rear_specs():
+        areas = [label_box(side, y, tag, line_tag, sub)]
+        for (a, b), (c, d) in zip(pts, pts[1:]):
+            areas.append((min(a, c) - 4, min(b, d) - 4, abs(a - c) + 8, abs(b - d) + 8))
+        areas.extend(console(name))
+        out.append((100, areas))
     return out
 
 
-def console(name):
-    x, y, w, h = PRESSED[name]
-    return (*at(x, y), w * VW / 182, h * VW / 182)
+def readme_svg(theme):
+    """Transparent Front + Rear controls diagram for README.md (dark or light theme)."""
+    pal = palette(theme)
+    defs = ('<defs><filter id="sh" x="-10%" y="-10%" width="120%" height="120%">'
+            '<feDropShadow dx="0" dy="1.5" stdDeviation="2.0" flood-color="#000" flood-opacity="0.7"/></filter></defs>'
+            if theme == 'dark' else '')
+    wrap = ' filter="url(#sh)"' if theme == 'dark' else ''
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="960" height="836">{defs}<g{wrap}>'
+            + text(40, 42, 'PS VITA CONTROLS', 13, pal['dim'], 600, extra=' letter-spacing="1.4"')
+            + text(40, 72, 'Front buttons', 26, pal['text'], 700)
+            + '<g transform="translate(0 -12)">' + ''.join(buttons(0, theme)) + '</g>'
+            + f'<path d="M40 462H920" stroke="{pal["divider"]}"/>'
+            + text(40, 504, 'Rear touch panel', 26, pal['text'], 700)
+            + '<g transform="translate(0 356)">' + ''.join(rear(0, theme)) + '</g>'
+            + '</g></svg>')
 
 
 def header():
+    all_steps = [steps(p) for p in range(len(NAMES))]
+    assert all(len(page) <= 12 for page in all_steps), 'exceeds GUIDE_STEPS'
+    max_areas = max(len(areas) for page in all_steps for _, areas in page)
     rows = []
-    for page in range(len(NAMES)):
-        rows.append('    {' + ', '.join('{%d, {%s}}' % (fields, ', '.join('{%d, %d, %d, %d}' % tuple(round(v) for v in a) for a in areas)) for fields, areas in steps(page)) + '},')
+    for page in all_steps:
+        rows.append('    {' + ', '.join('{%d, {%s}}' % (fields, ', '.join('{%d, %d, %d, %d}' % tuple(round(v) for v in a) for a in areas)) for fields, areas in page) + '},')
     return ('/* Written by port/vita/guide/draw.py; do not edit. The How to Play pages: each step\'s time (1/60 s) and the parts of\n'
-            '   the lit picture it shows, x, y, w, h. */\nenum { GUIDE_PAGES = %d, GUIDE_STEPS = 12, GUIDE_AREAS = 6 };\n'
-            'static const struct { short fields; short area[GUIDE_AREAS][4]; } guide_step[GUIDE_PAGES][GUIDE_STEPS] = {\n%s\n};\n' % (len(NAMES), '\n'.join(rows)))
+            '   the lit picture it shows, x, y, w, h. */\nenum { GUIDE_PAGES = %d, GUIDE_STEPS = 12, GUIDE_AREAS = %d };\n'
+            'static const struct { short fields; short area[GUIDE_AREAS][4]; } guide_step[GUIDE_PAGES][GUIDE_STEPS] = {\n%s\n};\n' % (len(NAMES), max_areas, '\n'.join(rows)))
+
+
+def render_svgs(svgs, png8=True):
+    jobs = [subprocess.Popen(['rsvg-convert', s, '-o', s.with_suffix('.png')]) for s in svgs]
+    if any(j.wait() for j in jobs):
+        sys.exit('rsvg-convert failed')
+    for svg in svgs:
+        picture = svg.with_suffix('.png')
+        if png8:
+            subprocess.run(['magick', picture, '-strip', '+dither', '-colors', '256', f'PNG8:{picture}'], check=True)
+        else:
+            subprocess.run(['magick', picture, '-strip', f'PNG:{picture}'], check=True)
+        svg.unlink()
 
 
 def main():
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    jobs = []
+    svgs = []
     for page in range(len(NAMES)):
         for lit in (0, 1):
             art = buttons(lit) if page == 0 else rear(lit) if page == 1 else move(page - 2, lit)
             svg = out / f'{page}{"ab"[lit]}.svg'
             svg.write_text(''.join(frame(page) + art) + '</svg>')
-            jobs.append(subprocess.Popen(['rsvg-convert', svg, '-o', svg.with_suffix('.png')]))
-    if any(j.wait() for j in jobs):
-        sys.exit('rsvg-convert failed')
-    for picture in out.glob('*.png'):   # 8 bits a pixel
-        subprocess.run(['magick', picture, '-strip', '+dither', '-colors', '256', f'PNG8:{picture}'], check=True)
-        picture.with_suffix('.svg').unlink()
+            svgs.append(svg)
+    render_svgs(svgs, png8=True)
+    readme_svgs = []
+    for theme in ('dark', 'light'):
+        svg = Path(__file__).parent / f'controls-{theme}.svg'
+        svg.write_text(readme_svg(theme))
+        readme_svgs.append(svg)
+    render_svgs(readme_svgs, png8=False)
     (Path(__file__).parents[1] / 'guide_pages.h').write_text(header())
 
 

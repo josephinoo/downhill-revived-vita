@@ -57,3 +57,14 @@ whose pictures are not used.
 The button icons in `port/res/buttons/` (A, B, X, Y, LB, RB, LT, RT, L, R, ZL, ZR) are the
 project's own art, made for it with an image generator: no brand logos or colours, no images from
 the game's disc. They are released with the project under its licence (GPL-3.0-or-later).
+
+## PS Vita port
+
+| Component | Use | Licence |
+|---|---|---|
+| [VitaSDK](https://vitasdk.org) | Toolchain, C runtime and system libraries | Various (open-source, see vitasdk) |
+| [vitaShaRK](https://github.com/Rinnegatamante/vitaShaRK) | Offline shader compilation (`port/vita/shaders/`) | LGPL-3.0 |
+| [vitaGL](https://github.com/Rinnegatamante/vitaGL) | Reference for sceGxm setup in `port/vita/gxm.inc` (no longer linked) | LGPL-3.0 |
+| [libpng](https://www.libpng.org) & [zlib](https://zlib.net) | Decoding the in-game How to Play PNG pages (`port/vita/gxm_render.c`) | libpng / zlib |
+| [Geist](https://vercel.com/font) | Typeface rendered into the How to Play guide PNGs (`port/vita/guide/draw.py`) | OFL-1.1 |
+| [PSV Layout](https://commons.wikimedia.org/wiki/File:PSV_Layout.svg) by Tokyoship | Adapted into `port/vita/guide/` (`controls-dark.png`, `controls-light.png` and `pages/`): colors, callout lines, rear touchpad view, step highlights and labels added | [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) |

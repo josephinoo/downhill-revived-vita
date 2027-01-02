@@ -1469,33 +1469,51 @@ static int guide_load(Picture *to, int page, int lit)
     free(pixels);
     return ok;
 }
+static void guide_drop(Picture picture[GUIDE_PAGES][2], int keep)
+{
+    for (int p = 0; p < GUIDE_PAGES; p++) {
+        if (p == keep) continue;
+        for (int i = 0; i < 2; i++) {
+            if (!picture[p][i].memory) continue;
+            block_later(picture[p][i].memory, scene_now);
+            picture[p][i].memory = NULL;
+        }
+    }
+}
 static void guide_draw(void)
 {
-    static Picture picture[2];
+    static Picture picture[GUIDE_PAGES][2];
     static int shown = -1, good;
     static uint64_t began;
     const int page = guide_asked;
     if (page < 0) {
-        if (shown >= 0) for (int i = 0; i < 2; i++) { block_later(picture[i].memory, scene_now); picture[i].memory = NULL; }
+        if (shown >= 0) guide_drop(picture, -1);
         shown = -1;
         return;
     }
     if (shown != page) {
-        good = guide_load(&picture[0], page, 0) && guide_load(&picture[1], page, 1);
+        good = picture[page][0].memory && picture[page][1].memory;
+        if (!good) {
+            good = guide_load(&picture[page][0], page, 0) && guide_load(&picture[page][1], page, 1);
+            if (!good) {   /* low GPU memory mid-race: free other cached pages and retry once */
+                guide_drop(picture, -1);
+                good = guide_load(&picture[page][0], page, 0) && guide_load(&picture[page][1], page, 1);
+            }
+        }
         shown = page;
         began = now_us();
         say("vita guide: page %d", page);
     }
     if (!good) return;
     project(SCREEN_W, SCREEN_H);
-    want.tex = picture[0].tex;
+    want.tex = picture[page][0].tex;
     sampler(1, 1, 0, 0);
     copy_quad(0, 0, SCREEN_W, SCREEN_H, 0, 0, 1, 1);
     int whole = 0, i = 0;
     for (int k = 0; k < GUIDE_STEPS; k++) whole += guide_step[page][k].fields;
     int at = (int)((now_us() - began) * 60 / 1000000 % (unsigned)whole);
     while (at >= guide_step[page][i].fields) at -= guide_step[page][i++].fields;
-    want.tex = picture[1].tex;
+    want.tex = picture[page][1].tex;
     sampler(1, 1, 0, 0);
     for (int k = 0; k < GUIDE_AREAS; k++) {
         const short *a = guide_step[page][i].area[k];

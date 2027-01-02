@@ -42,7 +42,7 @@ def code_gap(elf):
     return rest[2] - code[2] - code[5]
 
 
-VERSION = "0.1.4"   # the Vita port's own (port/include/version.h is the PC port's): the release's tag and the package's version
+VERSION = "0.1.5"   # the Vita port's own (port/include/version.h is the PC port's): the release's tag and the package's version
 
 def pack(tools):
     """game.elf -> game.vpk. ATTRIBUTE2=12: the extended memory budget, which the guest's memory needs."""
